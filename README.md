@@ -51,8 +51,11 @@ Raw CLI logs across 5 different agents have incompatible event schemas, missing 
 
 ### Builder Filter & Parameter Reference
 
+> **Non-Destructive Archive Guarantee:** PostgreSQL stores your canonical trajectories losslessly (native tool names, separate raw thinking, tool error flags, and all `1–5★` sessions stay intact). Trainer-specific projections are generated purely at export time so your collected corpus remains 100% general-purpose.
+
 | Option / API Key | Default | Purpose |
 | :--- | :--- | :--- |
+| `dataset_format` | `"sft"` | `"sft"`, `"preference"`, `"grpo"`, or `"online_rl"` (supports all `mlx-lm-lora` & NVIDIA TRL paradigms) |
 | `name` | `sft-export-<ts>` | Output folder under `./exports/<name>/` |
 | `filters.agent` | `"all"` | `"all"` or one of `claude-code`, `codex`, `opencode`, `omp`, `antigravity` |
 | `filters.model_prefix` | `""` | Filter teacher prefix (e.g. `"claude-opus"`, `"gpt-5"`) |
@@ -67,6 +70,7 @@ Raw CLI logs across 5 different agents have incompatible event schemas, missing 
 | `deduplicate_prefixes` | `true` | Drops shorter forked/resumed sessions whose turns are an exact prefix of a longer trajectory |
 | `student_context` | `32768` | Target student sequence length (`16384`, `32768`, `65536`, `131072`) |
 | `valid_ratio` | `0.05` | Holdout fraction written to `valid.jsonl` (`0.0` – `0.5`) |
+| `test_ratio` | `0.0` | Optional holdout fraction written to `test.jsonl` (`0.0` – `0.25`, for `mlx_lm_lora.train --test`) |
 
 ---
 
@@ -271,15 +275,38 @@ Pass `ds["train"]` and `ds["validation"]` directly into **Unsloth** (`FastLangua
   ```
 - **LLaMA-Factory (`formatting: openai`):** Point `dataset_info.json` at `train.jsonl` with `"formatting": "openai"`, `"columns": {"messages": "messages", "tools": "tools"}` and train with `cutoff_len: 32768`, `mask_history: false` (trains all assistant turns while masking user/tool observations).
 
-### 3. Apple Silicon — MLX LoRA (`mlx_lm.lora`)
+### 3. Apple Silicon — `Goekdeniz-Guelmez/mlx-lm-lora` (All 14 Training Modes) & `mlx_lm.lora`
+
+The Dataset Builder natively exports all four JSONL dataset schemas (`train.jsonl`, `valid.jsonl`, and optional `test.jsonl`) consumed by [`Goekdeniz-Guelmez/mlx-lm-lora`](https://github.com/Goekdeniz-Guelmez/mlx-lm-lora) (**and** the matching HuggingFace TRL trainers on NVIDIA CUDA):
+
+| `dataset_format` | JSONL Fields Emitted | Supported `mlx-lm-lora` Modes | Matching NVIDIA CUDA Trainers |
+| :--- | :--- | :--- | :--- |
+| **`sft`** | `{"messages": [...], "tools": [...], "metadata": {...}}` | `sft` (LoRA, DoRA, Full, QLoRA 4/6/8-bit, **QAT** `--qat-enable`, **DFT** `--sft-loss-type dft`) | TRL `SFTTrainer`, Unsloth, Axolotl, LLaMA-Factory |
+| **`preference`** | `{"system", "prompt", "chosen", "rejected", "preference_score"}` *(mined from real in-session error→recovery steps & retried prompts)* | `dpo`, `cpo`, `orpo`, `dsla` (`--dsla-loss dpo\|orpo\|cpo`), **QAT**, & custom judge (`python -m mlx_lm_lora.train_judge`) | TRL `DPOTrainer`, `ORPOTrainer`, `CPOTrainer`, `RewardTrainer` |
+| **`grpo`** | `{"system", "prompt", "answer", "type"}` | `grpo`, **GSPO** (`--importance-sampling-level sequence`), **Dr. GRPO** (`--grpo-loss-type dr_grpo`), **BNPO**, **DAPO** (`--epsilon-high`), & **KLPO** (`--train-mode klpo`) | TRL `GRPOTrainer`, Unsloth GRPO, veRL |
+| **`online_rl`** | `{"prompt": [{"role": "system", ...}, {"role": "user", ...}]}` | `online_dpo`, `xpo`, `rlhf-reinforce`, `ppo` | TRL `OnlineDPOTrainer`, `XPOTrainer`, `PPOTrainer`, `RLOOTrainer` |
+
+*(Note: `ftpo` / Liquid AI Antidoom requires single-token logit distributions from live doom-loop rollouts rather than static CLI transcripts.)*
 
 ```bash
-mlx_lm.lora \
-  --model <your-mlx-base-model> \
-  --train \
-  --data ~/src/agent-trace-collector/exports/<dataset-name> \
-  --mask-prompt \
+# 1. SFT (with Dynamic Fine-Tuning loss or QAT) — dataset_format="sft"
+mlx_lm_lora.train \
+  --model <your-model> \
+  --train --train-mode sft --sft-loss-type dft --mask-prompt \
+  --data ./exports/<sft-dataset> \
   --max-seq-length 32768
+
+# 2. Preference: ORPO / DPO / CPO / DSLA / Custom Judge — dataset_format="preference"
+mlx_lm_lora.train --model <your-model> --train --train-mode orpo --data ./exports/<pref-dataset> --beta 0.1
+mlx_lm_lora.train --model <your-model> --train --train-mode dsla --dsla-loss orpo --data ./exports/<pref-dataset> --batch-size 2
+python -m mlx_lm_lora.train_judge --model <judge-base> --data ./exports/<pref-dataset> --train-type lora
+
+# 3. Group & Critic-Free Policy RL: GRPO / GSPO / Dr. GRPO / DAPO / KLPO — dataset_format="grpo"
+mlx_lm_lora.train --model <your-model> --train --train-mode grpo --grpo-loss-type dr_grpo --group-size 4 --data ./exports/<grpo-dataset>
+mlx_lm_lora.train --model <your-model> --train --train-mode klpo --beta 0.1 --data ./exports/<grpo-dataset>
+
+# 4. Online Judge / Reward RL: Online DPO / XPO / PPO / RLHF — dataset_format="online_rl"
+mlx_lm_lora.train --model <your-model> --train --train-mode online_dpo --judge <judge-model> --alpha 1e-5 --data ./exports/<online-dataset>
 ```
 
 ---

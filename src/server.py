@@ -165,7 +165,12 @@ def create_handler(store: PostgresTraceStore):
                     if not run:
                         self._send_json(404, {"error": "export run not found"})
                         return
-                    fname_map = {"train": "train.jsonl", "valid": "valid.jsonl", "report": "report.json"}
+                    fname_map = {
+                        "train": "train.jsonl",
+                        "valid": "valid.jsonl",
+                        "test": "test.jsonl",
+                        "report": "report.json",
+                    }
                     fname = fname_map.get(which, "train.jsonl")
                     fpath = Path(run["output_dir"]) / fname
                     if not fpath.is_file():
@@ -270,6 +275,9 @@ def create_handler(store: PostgresTraceStore):
                     # Exclude quarantined sessions by default unless user explicitly unchecked it
                     if "exclude_quarantined" not in filters:
                         filters["exclude_quarantined"] = True
+                    dataset_format = str(body.get("dataset_format") or "sft")
+                    if dataset_format not in ("sft", "preference", "grpo", "online_rl"):
+                        dataset_format = "sft"
                     reasoning = str(body.get("reasoning_mode") or "drop")
                     if reasoning not in ("drop", "inline", "field"):
                         reasoning = "drop"
@@ -282,15 +290,26 @@ def create_handler(store: PostgresTraceStore):
                     deduplicate_prefixes = bool(body.get("deduplicate_prefixes", True))
                     student_context = int(body.get("student_context") or 32768)
                     valid_ratio = float(body.get("valid_ratio") if body.get("valid_ratio") is not None else 0.05)
+                    test_ratio = float(body.get("test_ratio") if body.get("test_ratio") is not None else 0.0)
                     seed = int(body.get("seed") or 42)
                     system_prompt = body.get("system_prompt") or None
 
                     ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-                    raw_name = str(body.get("name") or f"sft-{ts_slug}").strip()
-                    safe_name = SAFE_NAME_RE.sub("-", raw_name).strip("-") or f"sft-{ts_slug}"
+                    raw_name = str(body.get("name") or f"{dataset_format}-{ts_slug}").strip()
+                    safe_name = SAFE_NAME_RE.sub("-", raw_name).strip("-") or f"{dataset_format}-{ts_slug}"
                     out_dir = EXPORTS_DIR / safe_name
 
                     rows = store.fetch_sessions_for_export(filters)
+                    negative_rows = []
+                    if dataset_format == "preference":
+                        neg_filters = {
+                            **filters,
+                            "min_score": 1,
+                            "min_tool_calls": 0,
+                        }
+                        neg_filters.pop("has_verification", None)
+                        negative_rows = store.fetch_sessions_for_export(neg_filters)
+
                     report = export_sft_dataset(
                         rows,
                         output_dir=out_dir,
@@ -302,17 +321,22 @@ def create_handler(store: PostgresTraceStore):
                         tool_mode=tool_mode,
                         split_strategy=split_strategy,
                         deduplicate_prefixes=deduplicate_prefixes,
+                        dataset_format=dataset_format,
+                        negative_rows=negative_rows,
+                        test_ratio=test_ratio,
                     )
                     run_row = store.record_export_run(
                         name=safe_name,
                         filters=filters,
                         options={
+                            "dataset_format": dataset_format,
                             "reasoning_mode": reasoning,
                             "tool_mode": tool_mode,
                             "split_strategy": split_strategy,
                             "deduplicate_prefixes": deduplicate_prefixes,
                             "student_context": student_context,
                             "valid_ratio": valid_ratio,
+                            "test_ratio": test_ratio,
                             "seed": seed,
                         },
                         report=report,

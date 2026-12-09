@@ -665,6 +665,9 @@ def prepare_portable_record(
     # Replace/inject concise portable system prompt
     sys_text = (system_prompt or PORTABLE_SYSTEM_MESSAGE).strip()
     messages = [m for m in messages if m.get("role") != "system"]
+    # Trim any trailing unanswered user turn so ChatDataset (--mask-prompt) always ends on assistant/tool resolution
+    while len(messages) > 2 and messages[-1].get("role") == "user":
+        messages.pop()
     if not any(m.get("role") == "user" for m in messages) or not any(m.get("role") == "assistant" for m in messages):
         return None, ["missing_user_or_assistant_turns"]
     messages.insert(0, {"role": "system", "content": sys_text})
@@ -776,6 +779,337 @@ def validate_record(record: Dict[str, Any]) -> List[str]:
     if pending:
         errors.append("dangling_tool_calls_at_end")
     return errors
+
+
+SUPPORTED_DATASET_FORMATS = ("sft", "preference", "grpo", "online_rl")
+
+
+def _render_assistant_step(msg: Dict[str, Any]) -> str:
+    """Serialize an assistant turn (content + any tool_calls) into a deterministic completion string
+    for string-based preference trainers (`DPODataset`, `ORPODataset`, `JudgeDataset`, TRL `DPOTrainer`)."""
+    parts: List[str] = []
+    rc = str(msg.get("reasoning_content") or "").strip()
+    if rc:
+        parts.append(f"<think>\n{rc}\n</think>")
+    content = str(msg.get("content") or "").strip()
+    if content:
+        parts.append(content)
+    for tc in msg.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        name = fn.get("name") or ""
+        try:
+            args_obj = json.loads(fn.get("arguments") or "{}")
+        except Exception:
+            args_obj = fn.get("arguments") or {}
+        call_json = json.dumps({"name": name, "arguments": args_obj}, ensure_ascii=False)
+        parts.append(f"<tool_call>\n{call_json}\n</tool_call>")
+    return "\n".join(parts).strip()
+
+
+def _extract_primary_user_prompt(messages: Sequence[Dict[str, Any]], max_chars: int = 12000) -> str:
+    """Extract the initial substantive user request from a normalized message list."""
+    for m in messages:
+        if m.get("role") == "user":
+            txt = str(m.get("content") or "").strip()
+            if len(txt) >= 8:
+                return txt[:max_chars]
+    return ""
+
+
+def _extract_final_reference_answer(messages: Sequence[Dict[str, Any]], max_chars: int = 12000) -> str:
+    """Extract the final clean assistant resolution (stripping <think> blocks for verifiable GRPO answer matching)."""
+    for m in reversed(messages):
+        if m.get("role") != "assistant":
+            continue
+        raw = str(m.get("content") or "").strip()
+        cleaned = THINK_BLOCK_RE.sub("", raw).strip()
+        if cleaned:
+            return cleaned[:max_chars]
+        rendered = THINK_BLOCK_RE.sub("", _render_assistant_step(m)).strip()
+        if rendered:
+            return rendered[:max_chars]
+    return ""
+
+
+def build_grpo_record(
+    sft_rec: Dict[str, Any],
+    session_row: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Build a verifiable RL prompt+answer record compatible with `mlx-lm-lora` (`grpo`, `gspo`, `dr_grpo`, `dapo`, `klpo`)
+    and NVIDIA TRL `GRPOTrainer`."""
+    msgs = sft_rec.get("messages") or []
+    sys_str = str(msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if msgs and msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
+    prompt_str = _extract_primary_user_prompt(msgs)
+    answer_str = _extract_final_reference_answer(msgs)
+    if len(prompt_str) < 10 or len(answer_str) < 4:
+        return None, ["missing_prompt_or_reference_answer"]
+
+    task_type = str(session_row.get("task_type") or (session_row.get("judge") or {}).get("task_type") or "coding")
+    meta = dict(sft_rec.get("metadata") or {})
+    payload_tokens = (len(sys_str) + len(prompt_str) + len(answer_str)) // 4
+    meta["dataset_format"] = "grpo"
+    meta["token_estimate"] = {"method": "characters_div_4", "payload_tokens": payload_tokens, "tool_tokens": 0}
+
+    out = {
+        "system": sys_str,
+        "prompt": prompt_str,
+        "answer": answer_str,
+        "type": task_type,
+        "metadata": meta,
+    }
+    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+    if leaks:
+        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    return out, []
+
+
+def build_online_rl_record(
+    sft_rec: Dict[str, Any],
+    session_row: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Build an online rollout prompt record compatible with `mlx-lm-lora` (`online_dpo`, `xpo`, `rlhf_reinforce`, `ppo`)
+    and NVIDIA TRL (`OnlineDPOTrainer`, `XPOTrainer`, `PPOTrainer`)."""
+    msgs = sft_rec.get("messages") or []
+    sys_str = str(msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if msgs and msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
+    prompt_str = _extract_primary_user_prompt(msgs)
+    if len(prompt_str) < 10:
+        return None, ["missing_online_rl_prompt"]
+
+    meta = dict(sft_rec.get("metadata") or {})
+    payload_tokens = (len(sys_str) + len(prompt_str)) // 4
+    meta["dataset_format"] = "online_rl"
+    meta["task_type"] = str(session_row.get("task_type") or "coding")
+    meta["token_estimate"] = {"method": "characters_div_4", "payload_tokens": payload_tokens, "tool_tokens": 0}
+
+    out = {
+        "prompt": [
+            {"role": "system", "content": sys_str},
+            {"role": "user", "content": prompt_str},
+        ],
+        "metadata": meta,
+    }
+    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+    if leaks:
+        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    return out, []
+
+
+def extract_preference_pairs(
+    sft_records_with_rows: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+    negative_rows: Sequence[Dict[str, Any]] = (),
+    reasoning_mode: str = "inline",
+    student_context: int = 32768,
+    system_prompt: Optional[str] = None,
+    tool_mode: str = "native",
+    stats: Optional[Counter] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Mine authentic `(system, prompt, chosen, rejected, preference_score)` pairs from archived traces without
+    fabricating synthetic text. Compatible with `mlx-lm-lora` (`dpo`, `cpo`, `orpo`, `dsla`, `train_judge`) and TRL (`DPOTrainer`, `ORPOTrainer`, `CPOTrainer`).
+
+    Sources:
+    1. In-trajectory self-correction (`error_recovery`): an assistant step whose tool call failed (`error` outcome or
+       explicit failure output) paired against the subsequent successful recovery step on the same user task.
+    2. Retried prompt contrast (`retried_prompt_contrast`): a high-score (>=4★) session paired against a low-score (<=2★)
+       failed attempt on the same normalized initial user prompt."""
+    stats = stats if stats is not None else Counter()
+    pairs: List[Dict[str, Any]] = []
+    rejected_log: List[Dict[str, Any]] = []
+    seen_pair_hashes: set = set()
+    context_char_cap = max(4000, min(24000, int(student_context * 0.5)))
+
+    # 1. Mine in-trajectory error -> recovery self-correction pairs
+    for sft_rec, row in sft_records_with_rows:
+        msgs = sft_rec.get("messages") or []
+        meta_base = sft_rec.get("metadata") or {}
+        outcomes = meta_base.get("tool_outcomes") or {}
+        sys_str = str(msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if msgs and msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
+
+        # Map tool_call_id -> tool content for error inspection
+        tool_content_by_id = {
+            str(m.get("tool_call_id")): str(m.get("content") or "")
+            for m in msgs
+            if m.get("role") == "tool" and m.get("tool_call_id")
+        }
+
+        assistant_indices = [i for i, m in enumerate(msgs) if m.get("role") == "assistant"]
+        for pos, a_idx in enumerate(assistant_indices):
+            bad_msg = msgs[a_idx]
+            tcs = bad_msg.get("tool_calls") or []
+            if not tcs:
+                continue
+
+            # Did any tool call in this assistant step fail?
+            step_failed = False
+            for tc in tcs:
+                cid = str(tc.get("id") or "")
+                tout = tool_content_by_id.get(cid, "")
+                if outcomes.get(cid) == "error" or IMPORTANT_LINE_RE.search(tout[:1200]):
+                    step_failed = True
+                    break
+            if not step_failed:
+                continue
+
+            # Find the next assistant step in the SAME user turn segment (before any new user turn) that succeeded
+            good_msg: Optional[Dict[str, Any]] = None
+            for next_a_idx in assistant_indices[pos + 1 : pos + 5]:
+                # Stop if the user intervened with a brand-new unrelated request
+                intervening_users = [
+                    m for m in msgs[a_idx + 1 : next_a_idx] if m.get("role") == "user"
+                ]
+                if intervening_users:
+                    break
+                cand = msgs[next_a_idx]
+                cand_tcs = cand.get("tool_calls") or []
+                if cand_tcs:
+                    cand_failed = any(
+                        outcomes.get(str(tc.get("id") or "")) == "error"
+                        or IMPORTANT_LINE_RE.search(tool_content_by_id.get(str(tc.get("id") or ""), "")[:1200])
+                        for tc in cand_tcs
+                    )
+                    if not cand_failed:
+                        good_msg = cand
+                        break
+                elif len(str(cand.get("content") or "").strip()) >= 40:
+                    good_msg = cand
+                    break
+
+            if good_msg is None:
+                continue
+
+            rejected_str = _render_assistant_step(bad_msg)
+            chosen_str = _render_assistant_step(good_msg)
+            if not rejected_str or not chosen_str or rejected_str == chosen_str:
+                continue
+
+            # Build conditioning prompt up to `a_idx` (user request + brief recent observations)
+            ctx_chunks: List[str] = []
+            first_user = _extract_primary_user_prompt(msgs[:a_idx], max_chars=context_char_cap // 2)
+            if not first_user:
+                continue
+            ctx_chunks.append(first_user)
+            recent_obs: List[str] = []
+            for prev_m in msgs[max(1, a_idx - 4) : a_idx]:
+                r_role = prev_m.get("role")
+                if r_role == "tool":
+                    obs = str(prev_m.get("content") or "").strip()[:1200]
+                    if obs:
+                        recent_obs.append(f"[Observation]\n{obs}")
+                elif r_role == "user" and str(prev_m.get("content") or "").strip() != first_user:
+                    recent_obs.append(str(prev_m.get("content") or "").strip()[:1200])
+            if recent_obs:
+                ctx_chunks.append("\n\n".join(recent_obs))
+            prompt_str = "\n\n".join(ctx_chunks)[:context_char_cap]
+
+            sig = hashlib.sha1(f"{prompt_str[:400]}|{chosen_str[:300]}|{rejected_str[:300]}".encode("utf-8")).hexdigest()
+            if sig in seen_pair_hashes:
+                continue
+            seen_pair_hashes.add(sig)
+
+            q_score = int(((meta_base.get("labels") or {}).get("quality_score")) or 4)
+            pref_score = round(0.95 if meta_base.get("has_verification") else min(0.9, 0.55 + 0.08 * q_score), 2)
+            payload_tokens = (len(sys_str) + len(prompt_str) + len(chosen_str) + len(rejected_str)) // 4
+            pair_rec = {
+                "system": sys_str,
+                "prompt": prompt_str,
+                "chosen": chosen_str,
+                "rejected": rejected_str,
+                "preference_score": pref_score,
+                "metadata": {
+                    "conversation_id": meta_base.get("conversation_id"),
+                    "dataset_format": "preference",
+                    "pair_source": "error_recovery",
+                    "agent": meta_base.get("agent"),
+                    "project": meta_base.get("project"),
+                    "model": meta_base.get("model"),
+                    "has_verification": meta_base.get("has_verification"),
+                    "token_estimate": {"method": "characters_div_4", "payload_tokens": payload_tokens, "tool_tokens": 0},
+                    "labels": meta_base.get("labels") or {},
+                },
+            }
+            leaks = verify_zero_leaks(json.dumps(pair_rec, ensure_ascii=False))
+            if leaks:
+                rejected_log.append({"id": row.get("id"), "errors": [f"privacy_leak:{lk}" for lk in leaks]})
+                continue
+            stats["preference_error_recovery_pairs"] += 1
+            pairs.append(pair_rec)
+
+    # 2. Mine cross-session retried-prompt contrast pairs (high-score >=4★ vs low-score <=2★ on same user prompt)
+    if negative_rows:
+        high_by_prompt: Dict[str, Tuple[Dict[str, Any], str, str, int]] = {}
+        for sft_rec, _row in sft_records_with_rows:
+            msgs = sft_rec.get("messages") or []
+            q_score = int((((sft_rec.get("metadata") or {}).get("labels") or {}).get("quality_score")) or 0)
+            if q_score < 4:
+                continue
+            uprompt = _extract_primary_user_prompt(msgs)
+            norm_key = re.sub(r"\s+", " ", uprompt.lower()).strip()[:240]
+            if len(norm_key) < 20:
+                continue
+            # Render the first assistant response (or final answer if single-turn)
+            first_asst = next((m for m in msgs if m.get("role") == "assistant"), None)
+            if not first_asst:
+                continue
+            c_str = _render_assistant_step(first_asst)
+            sys_s = str(msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if msgs and msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
+            if c_str and (norm_key not in high_by_prompt or q_score > high_by_prompt[norm_key][3]):
+                high_by_prompt[norm_key] = (sft_rec, sys_s, c_str, q_score)
+
+        for neg_row in negative_rows:
+            neg_score = int(neg_row.get("effective_score") or neg_row.get("heuristic_score") or 3)
+            if neg_score > 2:
+                continue
+            neg_sft, _errs = prepare_portable_record(
+                neg_row,
+                reasoning_mode=reasoning_mode,
+                student_context=student_context,
+                system_prompt=system_prompt,
+                tool_mode=tool_mode,
+            )
+            if not neg_sft:
+                continue
+            n_msgs = neg_sft.get("messages") or []
+            n_prompt = _extract_primary_user_prompt(n_msgs)
+            norm_key = re.sub(r"\s+", " ", n_prompt.lower()).strip()[:240]
+            if norm_key not in high_by_prompt:
+                continue
+            pos_rec, sys_s, chosen_s, pos_score = high_by_prompt[norm_key]
+            neg_asst = next((m for m in n_msgs if m.get("role") == "assistant"), None)
+            if not neg_asst:
+                continue
+            rej_s = _render_assistant_step(neg_asst)
+            if not rej_s or rej_s == chosen_s:
+                continue
+            sig = hashlib.sha1(f"{norm_key}|{chosen_s[:300]}|{rej_s[:300]}".encode("utf-8")).hexdigest()
+            if sig in seen_pair_hashes:
+                continue
+            seen_pair_hashes.add(sig)
+            p_meta = pos_rec.get("metadata") or {}
+            pref_score = round(min(1.0, max(0.5, (pos_score - neg_score) / 4.0)), 2)
+            payload_tokens = (len(sys_s) + len(n_prompt) + len(chosen_s) + len(rej_s)) // 4
+            pair_rec = {
+                "system": sys_s,
+                "prompt": n_prompt,
+                "chosen": chosen_s,
+                "rejected": rej_s,
+                "preference_score": pref_score,
+                "metadata": {
+                    "conversation_id": p_meta.get("conversation_id"),
+                    "dataset_format": "preference",
+                    "pair_source": "retried_prompt_contrast",
+                    "agent": p_meta.get("agent"),
+                    "project": p_meta.get("project"),
+                    "model": p_meta.get("model"),
+                    "has_verification": p_meta.get("has_verification"),
+                    "token_estimate": {"method": "characters_div_4", "payload_tokens": payload_tokens, "tool_tokens": 0},
+                    "labels": p_meta.get("labels") or {},
+                },
+            }
+            leaks = verify_zero_leaks(json.dumps(pair_rec, ensure_ascii=False))
+            if not leaks:
+                stats["preference_retried_prompt_pairs"] += 1
+                pairs.append(pair_rec)
+
+    return pairs, rejected_log
 
 
 def _turn_fingerprint_seq(record: Dict[str, Any]) -> Tuple[str, ...]:
@@ -898,12 +1232,18 @@ def export_sft_dataset(
     tool_mode: str = "native",
     split_strategy: str = "repo_grouped",
     deduplicate_prefixes: bool = True,
+    dataset_format: str = "sft",
+    negative_rows: Sequence[Dict[str, Any]] = (),
+    test_ratio: float = 0.0,
 ) -> Dict[str, Any]:
-    """Prepare, validate, deduplicate, split into train.jsonl + valid.jsonl, and write report.json."""
+    """Prepare, validate, deduplicate, split into train.jsonl + valid.jsonl (+ optional test.jsonl), and write report.json.
+    Never modifies the stored PostgreSQL archive; derives trainer-ready views non-destructively."""
     output_dir.mkdir(parents=True, exist_ok=True)
     stats: Counter = Counter()
-    prepared: List[Dict[str, Any]] = []
+    sft_with_rows: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     rejected: List[Dict[str, Any]] = []
+    if dataset_format not in SUPPORTED_DATASET_FORMATS:
+        dataset_format = "sft"
     if tool_mode not in ("native", "unified"):
         tool_mode = "native"
     if split_strategy not in ("repo_grouped", "random"):
@@ -919,24 +1259,84 @@ def export_sft_dataset(
             stats=stats,
         )
         if rec is not None:
-            prepared.append(rec)
+            sft_with_rows.append((rec, row))
         else:
             rejected.append({"id": row.get("id"), "errors": errs})
 
-    pre_dedup_count = len(prepared)
-    if deduplicate_prefixes:
-        prepared = deduplicate_prefix_records(prepared, stats=stats)
-    dedup_dropped = pre_dedup_count - len(prepared)
+    pre_dedup_count = len(sft_with_rows)
+    if deduplicate_prefixes and sft_with_rows:
+        deduped_sft = deduplicate_prefix_records([r for r, _ in sft_with_rows], stats=stats)
+        kept_ids = {id(r) for r in deduped_sft}
+        sft_with_rows = [(r, row) for r, row in sft_with_rows if id(r) in kept_ids]
+    dedup_dropped = pre_dedup_count - len(sft_with_rows)
 
-    train_records, valid_records, effective_split = split_train_valid(
+    prepared: List[Dict[str, Any]] = []
+    if dataset_format == "sft":
+        prepared = [r for r, _ in sft_with_rows]
+    elif dataset_format == "preference":
+        pref_pairs, pref_rej = extract_preference_pairs(
+            sft_with_rows,
+            negative_rows=negative_rows,
+            reasoning_mode=reasoning_mode,
+            student_context=student_context,
+            system_prompt=system_prompt,
+            tool_mode=tool_mode,
+            stats=stats,
+        )
+        prepared = pref_pairs
+        rejected.extend(pref_rej)
+    elif dataset_format == "grpo":
+        seen_prompts: set = set()
+        for rec, row in sft_with_rows:
+            g_rec, g_errs = build_grpo_record(rec, row)
+            if g_rec is None:
+                rejected.append({"id": row.get("id"), "errors": g_errs})
+                continue
+            pkey = re.sub(r"\s+", " ", g_rec["prompt"].lower()).strip()[:260]
+            if pkey in seen_prompts:
+                stats["duplicate_prompts_dropped"] += 1
+                continue
+            seen_prompts.add(pkey)
+            prepared.append(g_rec)
+    elif dataset_format == "online_rl":
+        seen_prompts = set()
+        for rec, row in sft_with_rows:
+            o_rec, o_errs = build_online_rl_record(rec, row)
+            if o_rec is None:
+                rejected.append({"id": row.get("id"), "errors": o_errs})
+                continue
+            user_txt = str((o_rec["prompt"][-1] or {}).get("content") or "")
+            pkey = re.sub(r"\s+", " ", user_txt.lower()).strip()[:260]
+            if pkey in seen_prompts:
+                stats["duplicate_prompts_dropped"] += 1
+                continue
+            seen_prompts.add(pkey)
+            prepared.append(o_rec)
+
+    total_holdout = max(0.0, min(0.5, float(valid_ratio or 0.0) + float(test_ratio or 0.0)))
+    train_records, holdout_records, effective_split = split_train_valid(
         prepared,
-        valid_ratio=valid_ratio,
+        valid_ratio=total_holdout,
         seed=seed,
         split_strategy=split_strategy,
     )
 
+    test_records: List[Dict[str, Any]] = []
+    valid_records: List[Dict[str, Any]] = []
+    if holdout_records:
+        if test_ratio > 0 and len(holdout_records) >= 2:
+            test_share = float(test_ratio) / max(1e-6, total_holdout)
+            n_test = max(1, min(len(holdout_records) - (1 if valid_ratio > 0 else 0), round(len(holdout_records) * test_share)))
+            test_records = holdout_records[:n_test]
+            valid_records = holdout_records[n_test:]
+        elif test_ratio > 0 and valid_ratio <= 0:
+            test_records = holdout_records
+        else:
+            valid_records = holdout_records
+
     train_path = output_dir / "train.jsonl"
     valid_path = output_dir / "valid.jsonl"
+    test_path = output_dir / "test.jsonl"
     report_path = output_dir / "report.json"
 
     with train_path.open("w", encoding="utf-8") as fh:
@@ -947,14 +1347,28 @@ def export_sft_dataset(
         for r in valid_records:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    token_estimates = [r["metadata"]["token_estimate"]["payload_tokens"] for r in prepared]
+    if test_records or test_ratio > 0:
+        with test_path.open("w", encoding="utf-8") as fh:
+            for r in test_records:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    token_estimates = [((r.get("metadata") or {}).get("token_estimate") or {}).get("payload_tokens", 0) for r in prepared]
     token_estimates_sorted = sorted(token_estimates)
-    by_agent = Counter(r["metadata"]["agent"] for r in prepared)
-    by_model = Counter(r["metadata"]["model"] for r in prepared)
-    by_outcome = Counter(r["metadata"]["labels"]["outcome"] for r in prepared)
+    by_agent = Counter((r.get("metadata") or {}).get("agent", "unknown") for r in prepared)
+    by_model = Counter((r.get("metadata") or {}).get("model", "unknown") for r in prepared)
+    by_outcome = Counter((((r.get("metadata") or {}).get("labels") or {}).get("outcome", "unknown")) for r in prepared)
+
+    files_manifest = {
+        "train": str(train_path),
+        "valid": str(valid_path),
+        "report": str(report_path),
+    }
+    if test_records or test_ratio > 0:
+        files_manifest["test"] = str(test_path)
 
     report = {
         "schema_version": PORTABLE_SCHEMA_VERSION,
+        "dataset_format": dataset_format,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "reasoning_mode": reasoning_mode,
         "tool_mode": tool_mode,
@@ -968,6 +1382,7 @@ def export_sft_dataset(
         "emitted_total": len(prepared),
         "train_records": len(train_records),
         "valid_records": len(valid_records),
+        "test_records": len(test_records),
         "rejected_records": len(rejected),
         "rejected_details": rejected[:50],
         "by_agent": dict(by_agent.most_common()),
@@ -980,11 +1395,7 @@ def export_sft_dataset(
         },
         "transform_counts": dict(stats),
         "validation": {"errors": 0, "zero_leak_verified": True},
-        "files": {
-            "train": str(train_path),
-            "valid": str(valid_path),
-            "report": str(report_path),
-        },
+        "files": files_manifest,
     }
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return report

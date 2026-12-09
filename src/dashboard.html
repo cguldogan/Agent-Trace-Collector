@@ -308,7 +308,7 @@
       <span>Agent Trace Collector</span>
       <span class="badge b-opencode">PostgreSQL 16 JSONB</span>
     </div>
-    <div class="brand-sub">SFT-Safe Privacy Firewall • Multi-Agent Trajectory Archive • mlx_lm.lora Exporter</div>
+    <div class="brand-sub">Privacy-Safe Multi-Agent Trajectory Archive • SFT / DPO / ORPO / GRPO / RL Exporter (CUDA &amp; MLX-LM-LoRA)</div>
   </div>
   <div class="worker-bar">
     <div class="pill" id="workerPill">
@@ -333,7 +333,7 @@
 <div class="tabs">
   <button class="tab active" onclick="switchTab('overview', this)">Corpus Overview</button>
   <button class="tab" onclick="switchTab('explorer', this)">Trajectory Explorer & Privacy Review</button>
-  <button class="tab" onclick="switchTab('builder', this)">SFT Dataset Builder</button>
+  <button class="tab" onclick="switchTab('builder', this)">Dataset Builder (SFT / DPO / GRPO / RL)</button>
   <button class="tab" onclick="switchTab('llm', this)">Local LLM Judge & PII Config</button>
 </div>
 
@@ -441,22 +441,34 @@
   <!-- TAB 3: DATASET BUILDER -->
   <section id="tab-builder" class="hidden">
     <div class="card" style="margin-bottom:16px">
-      <h3>Build Clean SFT Training Dataset (opencode-sft/v2 • OpenAI Tool-Call Format • NVIDIA CUDA &amp; MLX Ready)</h3>
+      <h3 style="margin-bottom:4px">Multi-Paradigm Post-Training Dataset Builder (NVIDIA CUDA TRL/Unsloth &amp; MLX-LM-LoRA)</h3>
+      <div style="color:var(--muted);font-size:12px;margin-bottom:14px">
+        Non-destructive exporter: your archived trajectories in PostgreSQL always stay intact, lossless, and general-purpose (native tool names, separate raw thinking, and all 1–5★ runs preserved). Each export derives clean JSONL splits on demand.
+      </div>
       <div class="form-grid">
         <div class="field">
-          <label>Dataset Folder Name (under ./exports/) <span class="tip" tabindex="0" data-tip="Creates ./exports/<name>/train.jsonl, valid.jsonl, and report.json ready to point mlx_lm.lora --data at.">?</span></label>
-          <input type="text" id="exName" placeholder="e.g. opus-coding-sft-v1" />
+          <label>Training Paradigm / Dataset Format <span class="tip tip-right" tabindex="0" data-tip="Exports standard portable JSONL schemas compatible with both NVIDIA (HuggingFace TRL, Unsloth, Axolotl, veRL) and Apple Silicon (Goekdeniz-Guelmez/mlx-lm-lora): SFT (messages+tools), Preference (DPO/ORPO/CPO/DSLA/Judge), GRPO/GSPO/Dr.GRPO/DAPO/KLPO (prompt+answer+type), or Online RL (Online DPO/XPO/PPO/RLHF).">?</span></label>
+          <select id="exFormat">
+            <option value="sft" selected>SFT — Multi-Turn Chat &amp; Tool-Calls (SFT / QAT / DFT)</option>
+            <option value="preference">Preference Pairs — DPO / ORPO / CPO / DSLA / Judge</option>
+            <option value="grpo">Verifiable Policy RL — GRPO / GSPO / Dr.GRPO / DAPO / KLPO</option>
+            <option value="online_rl">Online Judge RL — Online DPO / XPO / PPO / RLHF</option>
+          </select>
         </div>
         <div class="field">
-          <label>Agent Source <span class="tip" tabindex="0" data-tip="Export trajectories from one coding CLI (e.g. claude-code only) or combine all 5 into a unified OpenAI tool-call dataset.">?</span></label>
+          <label>Dataset Folder Name (under ./exports/) <span class="tip" tabindex="0" data-tip="Creates ./exports/<name>/train.jsonl, valid.jsonl (+ optional test.jsonl), and report.json.">?</span></label>
+          <input type="text" id="exName" placeholder="e.g. opus-coding-v1" />
+        </div>
+        <div class="field">
+          <label>Agent Source <span class="tip" tabindex="0" data-tip="Export trajectories from one coding CLI (e.g. claude-code only) or combine all 5 into a unified dataset.">?</span></label>
           <select id="exAgent" onchange="previewExportCount()"><option value="all">All 5 Agents</option></select>
         </div>
         <div class="field">
-          <label>Teacher Model Prefix <span class="tip" tabindex="0" data-tip="Recommended: filter to strong frontier teachers (e.g. 'claude-opus' or 'gpt-6') so your student doesn't train on weaker local test runs.">?</span></label>
+          <label>Teacher Model Prefix <span class="tip" tabindex="0" data-tip="Recommended: filter to strong frontier teachers (e.g. 'claude-opus' or 'gpt-5') for chosen/positive trajectories.">?</span></label>
           <input type="text" id="exModelPrefix" placeholder="All models (or e.g. claude-opus)" oninput="previewExportCount()" />
         </div>
         <div class="field">
-          <label>Minimum Quality Score <span class="tip" tabindex="0" data-tip="Uses the Local LLM score when available (else heuristic score). ≥ 4 keeps completed, clean coding trajectories and filters out abandoned/flailing runs.">?</span></label>
+          <label>Minimum Quality Score (Positive / Chosen) <span class="tip" tabindex="0" data-tip="Uses Local LLM score when available. For Preference (DPO/ORPO/DSLA), ≥ 4 selects 'chosen' trajectories while real failed steps &amp; ≤ 2★ retries automatically supply 'rejected' pairs.">?</span></label>
           <select id="exMinScore" onchange="previewExportCount()">
             <option value="4" selected>≥ 4 (Completed / Verified — Recommended)</option>
             <option value="5">= 5 (Strictly Verified Only)</option>
@@ -465,18 +477,17 @@
           </select>
         </div>
         <div class="field">
-          <label>Thinking / Reasoning Policy (&lt;think&gt;) <span class="tip" tabindex="0" data-tip="Controls what happens to teacher 'thinking' blocks: 'drop' removes thinking for standard instruct models; 'inline' wraps reasoning in <think>...</think> inside assistant.content for reasoning models; 'field' emits a separate reasoning_content JSON key.">?</span></label>
+          <label>Thinking / Reasoning Policy (&lt;think&gt;) <span class="tip" tabindex="0" data-tip="Controls what happens to teacher 'thinking' blocks: 'drop' removes thinking for standard instruct models; 'inline' wraps reasoning in <think>...</think> inside assistant responses; 'field' emits a separate reasoning_content JSON key.">?</span></label>
           <select id="exReasoning">
-            <option value="drop">drop (Remove thinking — standard instruct SFT)</option>
+            <option value="drop">drop (Remove thinking — standard instruct)</option>
             <option value="inline" selected>inline (Wrap in &lt;think&gt;...&lt;/think&gt; for reasoning models)</option>
             <option value="field">field (Separate reasoning_content JSON field)</option>
           </select>
-          <div class="field-hint">Postgres archives raw thinking separately, so you can export both <code>drop</code> and <code>inline &lt;think&gt;</code> datasets anytime.</div>
         </div>
         <div class="field">
-          <label>Tool Vocabulary Schema <span class="tip" tabindex="0" data-tip="'native' preserves each agent's exact tool names (Bash, exec_command, run_command). 'unified' remaps all 5 agents onto one canonical toolset (bash, read_file, write_file, edit_file, grep, glob) — higher sample efficiency when deploying into a single agent harness.">?</span></label>
+          <label>Tool Vocabulary Schema <span class="tip" tabindex="0" data-tip="'native' preserves each agent's exact tool names (Bash, exec_command, run_command) for maximum generality. 'unified' remaps all 5 agents onto one canonical toolset (bash, read_file, write_file, edit_file, grep, glob).">?</span></label>
           <select id="exToolMode">
-            <option value="native" selected>native (Keep each agent's original tool names)</option>
+            <option value="native" selected>native (Preserve original tool names — General)</option>
             <option value="unified">unified (Canonical bash / read_file / edit_file / grep / glob)</option>
           </select>
         </div>
@@ -490,21 +501,22 @@
           </select>
         </div>
         <div class="field">
-          <label>Validation Holdout &amp; Split Strategy <span class="tip" tabindex="0" data-tip="Repo-Grouped holds out entire project repositories for valid.jsonl so validation loss measures generalization to unseen codebases rather than memorized repos.">?</span></label>
+          <label>Holdout Splits (valid / test) &amp; Strategy <span class="tip" tabindex="0" data-tip="Supports 2-way (train+valid) or 3-way (train+valid+test, matching mlx-lm-lora --test). Repo-Grouped holds out entire repositories so validation/test measures unseen-repo generalization.">?</span></label>
           <div style="display:flex;gap:6px">
-            <select id="exValidRatio" style="width:45%">
-              <option value="0.05" selected>5% valid</option>
-              <option value="0.10">10% valid</option>
-              <option value="0">0% valid</option>
+            <select id="exValidRatio" style="width:48%">
+              <option value="0.05|0" selected>95 / 5 / 0 (train/valid)</option>
+              <option value="0.05|0.05">90 / 5 / 5 (+ test.jsonl)</option>
+              <option value="0.10|0">90 / 10 / 0 (train/valid)</option>
+              <option value="0|0">100 / 0 / 0 (train only)</option>
             </select>
-            <select id="exSplitStrategy" style="width:55%">
+            <select id="exSplitStrategy" style="width:52%">
               <option value="repo_grouped" selected>Repo-Grouped (Unseen Repos)</option>
-              <option value="random">Random Session Shuffle</option>
+              <option value="random">Random Shuffle</option>
             </select>
           </div>
         </div>
         <div class="field">
-          <label>Minimum Tool Calls per Trajectory <span class="tip" tabindex="0" data-tip="Set ≥ 1 to train purely on agentic tool-using sessions (skipping plain chat Q&A with 0 tool calls).">?</span></label>
+          <label>Minimum Tool Calls per Trajectory <span class="tip" tabindex="0" data-tip="Set ≥ 1 to focus on agentic tool-using trajectories (skipping plain chat Q&A with 0 tool calls).">?</span></label>
           <input type="number" id="exMinTools" value="1" min="0" onchange="previewExportCount()" />
         </div>
       </div>
@@ -842,12 +854,13 @@ async function loadStats() {
     <tr>
       <td class="mono">#${e.id}</td>
       <td class="mono" style="font-weight:600">${esc(e.name)}</td>
-      <td class="mono">${fmtNum(e.train_records)} train / ${fmtNum(e.valid_records)} valid</td>
-      <td class="mono" style="font-size:11px;color:var(--muted)">reasoning=${esc((e.options||{}).reasoning_mode||'drop')}, tools=${esc((e.options||{}).tool_mode||'native')}, split=${esc((e.options||{}).split_strategy||'random')}, ctx=${fmtNum((e.options||{}).student_context||32768)}</td>
+      <td class="mono">${fmtNum(e.train_records)} train / ${fmtNum(e.valid_records)} valid${(e.report||{}).test_records ? ' / ' + fmtNum(e.report.test_records) + ' test' : ''}</td>
+      <td class="mono" style="font-size:11px;color:var(--muted)">fmt=${esc((e.options||{}).dataset_format||'sft')}, reasoning=${esc((e.options||{}).reasoning_mode||'drop')}, tools=${esc((e.options||{}).tool_mode||'native')}, split=${esc((e.options||{}).split_strategy||'random')}</td>
       <td class="mono" style="font-size:11px">./exports/${esc(e.name)}/</td>
       <td>
         <a href="/api/exports/${e.id}/download?file=train" style="color:var(--accent);margin-right:8px">train.jsonl</a>
         <a href="/api/exports/${e.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>
+        ${((e.report||{}).files||{}).test ? `<a href="/api/exports/${e.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}
         <a href="/api/exports/${e.id}/download?file=report" style="color:var(--muted)">report</a>
       </td>
       <td style="color:var(--muted);font-size:12px">${esc((e.created_at||'').slice(0,19).replace('T',' '))}</td>
@@ -1036,21 +1049,63 @@ async function previewExportCount() {
     `Matching corpus: <strong>${fmtNum(d.total)} trajectories</strong> (~<strong>${fmtTokens(d.total_estimated_sft_tokens)}</strong> tokens)`;
 }
 
+function renderModeTrainingSnippets(fmt, dirName, ctx) {
+  const dir = `./exports/${esc(dirName)}`;
+  if (fmt === 'preference') {
+    return `# Apple Silicon — MLX-LM-LoRA (DPO / ORPO / CPO / DSLA / Custom Judge):
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode orpo --data ${dir} --beta 0.1 --max-seq-length ${ctx}
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode dpo  --data ${dir} --beta 0.1 --dpo-cpo-loss-type sigmoid
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode dsla --dsla-loss orpo --data ${dir} --batch-size 2
+python -m mlx_lm_lora.train_judge --model &lt;judge-base&gt; --data ${dir} --train-type lora
+
+# NVIDIA CUDA — HuggingFace TRL (DPOTrainer / ORPOTrainer / CPOTrainer) &amp; Unsloth:
+# Columns {system, prompt, chosen, rejected, preference_score} load directly via load_dataset("json", ...)`;
+  }
+  if (fmt === 'grpo') {
+    return `# Apple Silicon — MLX-LM-LoRA (GRPO / GSPO / Dr.GRPO / DAPO / KLPO):
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode grpo --data ${dir} --group-size 4 --grpo-loss-type dr_grpo
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode grpo --data ${dir} --importance-sampling-level sequence --group-size 4  # GSPO
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode grpo --data ${dir} --epsilon 1e-4 --epsilon-high 1e-2 --group-size 4     # DAPO
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode klpo --data ${dir} --beta 0.1                                           # KLPO
+
+# NVIDIA CUDA — TRL GRPOTrainer / Unsloth GRPO / veRL:
+# Columns {system, prompt, answer, type} load directly via load_dataset("json", ...)`;
+  }
+  if (fmt === 'online_rl') {
+    return `# Apple Silicon — MLX-LM-LoRA (Online DPO / XPO / PPO / RLHF Reinforce):
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode online_dpo     --data ${dir} --judge &lt;judge-model&gt; --alpha 1e-5
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode xpo            --data ${dir} --judge &lt;judge-model&gt; --alpha 1e-5 --beta 0.1
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode ppo            --data ${dir} --judge &lt;reward-model&gt; --epsilon 0.2
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode rlhf-reinforce --data ${dir} --judge &lt;reward-model&gt; --alpha 1e-5 --beta 0.1
+
+# NVIDIA CUDA — TRL OnlineDPOTrainer / XPOTrainer / PPOTrainer:
+# Conversational {"prompt": [{"role": "system", ...}, {"role": "user", ...}]} loads directly`;
+  }
+  return `# Apple Silicon — MLX-LM-LoRA (SFT / DoRA / QLoRA / QAT / DFT loss) or mlx_lm.lora:
+mlx_lm_lora.train --model &lt;model&gt; --train --train-mode sft --sft-loss-type dft --mask-prompt --data ${dir} --max-seq-length ${ctx}
+
+# NVIDIA CUDA — HuggingFace TRL SFTTrainer / Unsloth / Axolotl / LLaMA-Factory:
+# Standard OpenAI {"messages": [...], "tools": [...]} loads directly with max_seq_length=${ctx}`;
+}
+
 async function runExport() {
   const btn = document.getElementById('exportBtn');
   const box = document.getElementById('exportResultBox');
   btn.disabled = true;
   btn.textContent = 'Preparing, Redacting & Validating...';
   try {
+    const [valRatioStr, testRatioStr] = (document.getElementById('exValidRatio').value || '0.05|0').split('|');
     const payload = {
       name: document.getElementById('exName').value.trim(),
+      dataset_format: document.getElementById('exFormat').value,
       filters: getBuilderFilters(),
       reasoning_mode: document.getElementById('exReasoning').value,
       tool_mode: document.getElementById('exToolMode').value,
       split_strategy: document.getElementById('exSplitStrategy').value,
       deduplicate_prefixes: document.getElementById('exDedupPrefixes').checked,
       student_context: Number(document.getElementById('exContext').value),
-      valid_ratio: Number(document.getElementById('exValidRatio').value),
+      valid_ratio: Number(valRatioStr || 0),
+      test_ratio: Number(testRatioStr || 0),
     };
     const r = await fetch('/api/export', {
       method: 'POST',
@@ -1061,26 +1116,26 @@ async function runExport() {
     if (!r.ok) throw new Error(d.error || 'Export failed');
     const rep = d.report || {};
     const run = d.export_run || {};
+    const hasTest = Boolean((rep.files || {}).test);
     box.classList.remove('hidden');
     box.innerHTML = `
       <div class="card" style="background:#0d1520;border-color:#238636">
         <div style="font-weight:700;color:var(--green);margin-bottom:6px">
-          ✓ Exported ${fmtNum(rep.train_records)} train + ${fmtNum(rep.valid_records)} valid trajectories (tools=${esc(rep.tool_mode||'native')}, split=${esc(rep.effective_split_strategy||'random')}, ${fmtNum(rep.prefix_duplicates_dropped||0)} prefix dupes dropped, 0 leaks)
+          ✓ Exported [${esc(rep.dataset_format||'sft')}] ${fmtNum(rep.train_records)} train + ${fmtNum(rep.valid_records)} valid${hasTest ? ' + ' + fmtNum(rep.test_records) + ' test' : ''} records (tools=${esc(rep.tool_mode||'native')}, split=${esc(rep.effective_split_strategy||'random')}, ${fmtNum(rep.prefix_duplicates_dropped||0)} prefix dupes dropped, 0 leaks)
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
           Download:
           <a href="/api/exports/${run.id}/download?file=train" style="color:var(--accent);margin:0 8px">train.jsonl</a>
           <a href="/api/exports/${run.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>
+          ${hasTest ? `<a href="/api/exports/${run.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}
           <a href="/api/exports/${run.id}/download?file=report" style="color:var(--accent)">report.json</a>
         </div>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:4px">1. Pull dataset onto an NVIDIA CUDA / DGX node (via LAN / Tailscale):</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:4px">1. Pull dataset onto a remote NVIDIA CUDA / DGX or Mac node (via LAN / Tailscale):</div>
         <pre>mkdir -p ./data/${esc(run.name)} &amp;&amp; \\
 curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=train" -o ./data/${esc(run.name)}/train.jsonl &amp;&amp; \\
-curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=valid" -o ./data/${esc(run.name)}/valid.jsonl</pre>
-        <div style="font-size:12px;color:var(--muted);margin:6px 0 4px">2. NVIDIA CUDA (TRL / Unsloth / Axolotl — OpenAI <code>messages</code> + <code>tools</code> schema) or Apple Silicon (<code>mlx_lm.lora</code>):</div>
-        <pre># NVIDIA (HuggingFace datasets / TRL / Unsloth / Axolotl): load_dataset("json", data_files={"train": "train.jsonl", "validation": "valid.jsonl"}) with max_seq_length=${rep.student_context}
-# Apple Silicon (MLX LoRA):
-mlx_lm.lora --model &lt;your-base-model&gt; --train --data ./exports/${esc(run.name)} --mask-prompt --max-seq-length ${rep.student_context}</pre>
+curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=valid" -o ./data/${esc(run.name)}/valid.jsonl${hasTest ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=test" -o ./data/${esc(run.name)}/test.jsonl` : ''}</pre>
+        <div style="font-size:12px;color:var(--muted);margin:6px 0 4px">2. Ready-to-run Training Commands (<code>mlx-lm-lora</code> &amp; NVIDIA CUDA TRL / Unsloth):</div>
+        <pre>${renderModeTrainingSnippets(rep.dataset_format || 'sft', run.name, rep.student_context)}</pre>
       </div>
     `;
     loadStats();

@@ -658,6 +658,160 @@ class CollectorTestSuite(unittest.TestCase):
             self.assertTrue(len(valid_projects) >= 1)
             self.assertEqual(train_projects & valid_projects, set())
 
+    def test_mlx_lm_lora_and_trl_multi_paradigm_exports_non_destructive(self) -> None:
+        """Verify `preference` (DPO/ORPO/CPO/DSLA/Judge), `grpo` (GRPO/GSPO/Dr.GRPO/DAPO/KLPO),
+        and `online_rl` (Online DPO/XPO/PPO/RLHF) exports + 3-way test.jsonl split without mutating input rows."""
+        err_recovery_session = {
+            "id": "cc:rec-1",
+            "agent": "claude-code",
+            "raw_session_id": "rec-1",
+            "project": "repo-core",
+            "primary_model": "claude-opus-4-6",
+            "task_type": "bugfix",
+            "has_verification": True,
+            "effective_score": 5,
+            "messages": [
+                {"role": "user", "content": "Fix division bug in calc.py and run pytest"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Try running pytest on wrong path first.",
+                    "content": "",
+                    "tool_calls": [{"id": "bad_1", "type": "function", "function": {"name": "Bash", "arguments": '{"command":"pytest tests/nonexistent.py"}'}}],
+                },
+                {"role": "tool", "tool_call_id": "bad_1", "is_error": True, "content": "ERROR: file or directory not found: tests/nonexistent.py"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Run pytest on tests/test_calc.py instead.",
+                    "content": "",
+                    "tool_calls": [{"id": "good_1", "type": "function", "function": {"name": "Bash", "arguments": '{"command":"pytest tests/test_calc.py"}'}}],
+                },
+                {"role": "tool", "tool_call_id": "good_1", "is_error": False, "content": "4 passed in 0.05s"},
+                {"role": "assistant", "reasoning_content": "All pass.", "content": "Fixed division edge case in calc.py and verified all 4 tests pass."},
+            ],
+        }
+        high_retry = {
+            "id": "cc:high-2",
+            "agent": "claude-code",
+            "raw_session_id": "high-2",
+            "project": "repo-api",
+            "primary_model": "claude-opus-4-6",
+            "task_type": "feature",
+            "has_verification": True,
+            "effective_score": 5,
+            "messages": [
+                {"role": "user", "content": "Implement healthcheck route /healthz returning JSON status ok"},
+                {"role": "assistant", "content": "Added GET /healthz returning {\"ok\": true} with HTTP 200."},
+            ],
+        }
+        low_retry = {
+            "id": "cc:low-2",
+            "agent": "claude-code",
+            "raw_session_id": "low-2",
+            "project": "repo-api",
+            "primary_model": "claude-sonnet-4",
+            "task_type": "feature",
+            "effective_score": 1,
+            "messages": [
+                {"role": "user", "content": "Implement healthcheck route /healthz returning JSON status ok"},
+                {"role": "assistant", "content": "Sorry, I could not find the server file."},
+            ],
+        }
+        extra_clean = {
+            "id": "cc:clean-3",
+            "agent": "codex",
+            "raw_session_id": "clean-3",
+            "project": "repo-cli",
+            "primary_model": "gpt-5.3-codex",
+            "task_type": "refactor",
+            "effective_score": 4,
+            "messages": [
+                {"role": "user", "content": "Refactor CLI parser flags into subcommands"},
+                {"role": "assistant", "content": "Refactored argparse setup into modular subcommands."},
+                {"role": "user", "content": "Unanswered trailing user message that should be trimmed in SFT"},
+            ],
+        }
+
+        snapshot_before = json.dumps([err_recovery_session, high_retry, low_retry, extra_clean], sort_keys=True)
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            base = Path(tmpd)
+
+            # 1. SFT + 3-way split (train.jsonl + valid.jsonl + test.jsonl) + trailing user turn trim
+            rep_sft = export_sft_dataset(
+                [err_recovery_session, high_retry, extra_clean],
+                output_dir=base / "sft",
+                dataset_format="sft",
+                reasoning_mode="inline",
+                valid_ratio=0.34,
+                test_ratio=0.33,
+                split_strategy="random",
+            )
+            self.assertEqual(rep_sft["dataset_format"], "sft")
+            self.assertTrue((base / "sft" / "test.jsonl").is_file())
+            self.assertEqual(rep_sft["train_records"] + rep_sft["valid_records"] + rep_sft["test_records"], 3)
+            all_sft = [
+                json.loads(line)
+                for fn in ("train.jsonl", "valid.jsonl", "test.jsonl")
+                for line in (base / "sft" / fn).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            for rec in all_sft:
+                self.assertEqual(rec["messages"][-1]["role"], "assistant")
+
+            # 2. Preference (DPO / ORPO / CPO / DSLA / Judge): mines BOTH error_recovery and retried_prompt_contrast
+            rep_pref = export_sft_dataset(
+                [err_recovery_session, high_retry],
+                negative_rows=[low_retry],
+                output_dir=base / "pref",
+                dataset_format="preference",
+                reasoning_mode="inline",
+                valid_ratio=0.5,
+            )
+            self.assertEqual(rep_pref["emitted_total"], 2)
+            pref_rows = [
+                json.loads(line)
+                for fn in ("train.jsonl", "valid.jsonl")
+                for line in (base / "pref" / fn).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            for pr in pref_rows:
+                for req_key in ("system", "prompt", "chosen", "rejected", "preference_score"):
+                    self.assertIn(req_key, pr)
+                self.assertIsInstance(pr["prompt"], str)
+                self.assertIsInstance(pr["chosen"], str)
+                self.assertIsInstance(pr["rejected"], str)
+                self.assertNotEqual(pr["chosen"], pr["rejected"])
+
+            # 3. GRPO / GSPO / Dr.GRPO / DAPO / KLPO (`{system, prompt, answer, type}`)
+            rep_grpo = export_sft_dataset(
+                [err_recovery_session, high_retry, extra_clean],
+                output_dir=base / "grpo",
+                dataset_format="grpo",
+                valid_ratio=0.34,
+            )
+            self.assertEqual(rep_grpo["emitted_total"], 3)
+            grpo_sample = json.loads((base / "grpo" / "train.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            for req_key in ("system", "prompt", "answer", "type"):
+                self.assertIn(req_key, grpo_sample)
+            self.assertNotIn("<think>", grpo_sample["answer"])
+
+            # 4. Online RL (`online_dpo`, `xpo`, `ppo`, `rlhf_reinforce` -> `{"prompt": [{"role": ...}]}`)
+            rep_online = export_sft_dataset(
+                [err_recovery_session, high_retry, extra_clean],
+                output_dir=base / "online",
+                dataset_format="online_rl",
+                valid_ratio=0.34,
+            )
+            self.assertEqual(rep_online["emitted_total"], 3)
+            online_sample = json.loads((base / "online" / "train.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertIsInstance(online_sample["prompt"], list)
+            self.assertEqual(online_sample["prompt"][0]["role"], "system")
+            self.assertEqual(online_sample["prompt"][1]["role"], "user")
+
+        # Confirm source session rows were 100% untouched (non-destructive)
+        snapshot_after = json.dumps([err_recovery_session, high_retry, low_retry, extra_clean], sort_keys=True)
+        self.assertEqual(snapshot_before, snapshot_after)
+
 
 if __name__ == "__main__":
     unittest.main()
