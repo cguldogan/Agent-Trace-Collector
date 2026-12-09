@@ -808,6 +808,107 @@ class CollectorTestSuite(unittest.TestCase):
             self.assertEqual(online_sample["prompt"][0]["role"], "system")
             self.assertEqual(online_sample["prompt"][1]["role"], "user")
 
+            # 5. KTO (`kto` -> unpaired binary `{prompt, completion, label: bool}`)
+            rep_kto = export_sft_dataset(
+                [err_recovery_session, high_retry, extra_clean],
+                negative_rows=[low_retry],
+                output_dir=base / "kto",
+                dataset_format="kto",
+                valid_ratio=0.25,
+            )
+            kto_rows = [
+                json.loads(line)
+                for fn in ("train.jsonl", "valid.jsonl")
+                for line in (base / "kto" / fn).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertGreaterEqual(rep_kto["emitted_total"], 5)  # 3 positives + 1 failed_step + 1 negative_session
+            self.assertTrue(any(r["label"] is True for r in kto_rows))
+            self.assertTrue(any(r["label"] is False for r in kto_rows))
+            for kr in kto_rows:
+                self.assertIsInstance(kr["prompt"], list)
+                self.assertIsInstance(kr["completion"], list)
+                self.assertIsInstance(kr["label"], bool)
+
+            # 6. veRL / OpenRLHF RLVR (`verl` -> `{data_source, prompt, ability, reward_model, extra_info.verification_commands}`)
+            rep_verl = export_sft_dataset(
+                [err_recovery_session, high_retry, extra_clean],
+                output_dir=base / "verl",
+                dataset_format="verl",
+                valid_ratio=0.34,
+            )
+            self.assertEqual(rep_verl["emitted_total"], 3)
+            verl_rows = [
+                json.loads(line)
+                for fn in ("train.jsonl", "valid.jsonl")
+                for line in (base / "verl" / fn).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            rec_with_cmd = next(r for r in verl_rows if r["extra_info"]["verification_commands"])
+            self.assertEqual(rec_with_cmd["ability"], "code")
+            self.assertEqual(rec_with_cmd["reward_model"]["style"], "rule")
+            self.assertIn("pytest tests/test_calc.py", rec_with_cmd["extra_info"]["verification_commands"])
+
+            # 7. LLaMA-Factory ShareGPT Agent Tools (`llama_factory` + `dataset_info.json` + strict even/odd alternation)
+            rep_lf = export_sft_dataset(
+                [err_recovery_session, high_retry, extra_clean],
+                output_dir=base / "lf_agent",
+                dataset_format="llama_factory",
+                valid_ratio=0.34,
+            )
+            self.assertEqual(rep_lf["emitted_total"], 3)
+            self.assertTrue((base / "lf_agent" / "dataset_info.json").is_file())
+            ds_info = json.loads((base / "lf_agent" / "dataset_info.json").read_text(encoding="utf-8"))
+            self.assertIn("lf_agent_train", ds_info)
+            self.assertIn("lf_agent_valid", ds_info)
+            lf_rows = [
+                json.loads(line)
+                for fn in ("train.jsonl", "valid.jsonl")
+                for line in (base / "lf_agent" / fn).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            for lfr in lf_rows:
+                convs = lfr["conversations"]
+                self.assertEqual(len(convs) % 2, 0)
+                for idx, turn in enumerate(convs):
+                    if idx % 2 == 0:
+                        self.assertIn(turn["from"], ("human", "observation"))
+                    else:
+                        self.assertIn(turn["from"], ("gpt", "function_call"))
+                        if turn["from"] == "function_call":
+                            fc_parsed = json.loads(turn["value"])
+                            self.assertIn("name", fc_parsed)
+                            self.assertIn("arguments", fc_parsed)
+
+            # 8. Step-Level Process Reward Model (`prm` -> TRL `PRMTrainer` `{prompt, completions, labels}`)
+            rep_prm = export_sft_dataset(
+                [err_recovery_session, high_retry],
+                output_dir=base / "prm",
+                dataset_format="prm",
+                valid_ratio=0.0,
+            )
+            self.assertEqual(rep_prm["emitted_total"], 2)
+            prm_rows = [json.loads(l) for l in (base / "prm" / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+            multi_step_prm = next(r for r in prm_rows if len(r["completions"]) == 3)
+            # Step 1 errored (False), Step 2 succeeded (True), Step 3 verified final summary (True)!
+            self.assertEqual(multi_step_prm["labels"], [False, True, True])
+
+            # 9. NVIDIA NeMo-Aligner / SteerLM (`nemo_steerlm` -> attribute-conditioned `conversations`)
+            rep_nemo = export_sft_dataset(
+                [err_recovery_session, high_retry],
+                output_dir=base / "nemo",
+                dataset_format="nemo_steerlm",
+                valid_ratio=0.0,
+            )
+            self.assertEqual(rep_nemo["emitted_total"], 2)
+            nemo_sample = json.loads((base / "nemo" / "train.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(nemo_sample["mask"], "User")
+            self.assertEqual(nemo_sample["type"], "VALUE_TO_TEXT")
+            asst_turns = [t for t in nemo_sample["conversations"] if t["from"] == "Assistant"]
+            self.assertTrue(len(asst_turns) >= 1)
+            self.assertIn("quality:5", asst_turns[0]["label"])
+            self.assertIn("correctness:5", asst_turns[0]["label"])
+
         # Confirm source session rows were 100% untouched (non-destructive)
         snapshot_after = json.dumps([err_recovery_session, high_retry, low_retry, extra_clean], sort_keys=True)
         self.assertEqual(snapshot_before, snapshot_after)

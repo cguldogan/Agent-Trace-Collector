@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .curation import DEFAULT_BASE_URL, JudgeClient
 from .db import PostgresTraceStore
 from .parsers import finalize_session
-from .sft_pipeline import export_sft_dataset, prepare_portable_record
+from .sft_pipeline import SUPPORTED_DATASET_FORMATS, export_sft_dataset, prepare_portable_record
 
 log = logging.getLogger("trace_web")
 
@@ -169,6 +169,7 @@ def create_handler(store: PostgresTraceStore):
                         "train": "train.jsonl",
                         "valid": "valid.jsonl",
                         "test": "test.jsonl",
+                        "dataset_info": "dataset_info.json",
                         "report": "report.json",
                     }
                     fname = fname_map.get(which, "train.jsonl")
@@ -276,7 +277,7 @@ def create_handler(store: PostgresTraceStore):
                     if "exclude_quarantined" not in filters:
                         filters["exclude_quarantined"] = True
                     dataset_format = str(body.get("dataset_format") or "sft")
-                    if dataset_format not in ("sft", "preference", "grpo", "online_rl"):
+                    if dataset_format not in SUPPORTED_DATASET_FORMATS:
                         dataset_format = "sft"
                     reasoning = str(body.get("reasoning_mode") or "drop")
                     if reasoning not in ("drop", "inline", "field"):
@@ -301,7 +302,7 @@ def create_handler(store: PostgresTraceStore):
 
                     rows = store.fetch_sessions_for_export(filters)
                     negative_rows = []
-                    if dataset_format == "preference":
+                    if dataset_format in ("preference", "kto"):
                         neg_filters = {
                             **filters,
                             "min_score": 1,

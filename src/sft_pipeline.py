@@ -781,7 +781,58 @@ def validate_record(record: Dict[str, Any]) -> List[str]:
     return errors
 
 
-SUPPORTED_DATASET_FORMATS = ("sft", "preference", "grpo", "online_rl")
+SUPPORTED_DATASET_FORMATS = (
+    "sft",
+    "preference",
+    "grpo",
+    "online_rl",
+    "kto",
+    "verl",
+    "llama_factory",
+    "prm",
+    "nemo_steerlm",
+)
+
+VERIFICATION_CMD_RE = re.compile(
+    r"(?i)\b(?:pytest|python3?\s+-m\s+unittest|cargo\s+(?:test|check|clippy)|"
+    r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|typecheck|lint)|"
+    r"vitest|jest|go\s+test|ruff\s+check|mypy|tsc\b|swift\s+test|xcodebuild\b.*\btest|"
+    r"make\s+test|\./gradlew\s+test|mvn\s+test)\b"
+)
+
+
+def _extract_verification_commands(
+    messages: Sequence[Dict[str, Any]],
+    outcomes: Dict[str, str],
+) -> List[str]:
+    """Extract real test/build/lint commands that executed cleanly during the trajectory."""
+    shell_names = {"bash", "exec_command", "shell", "shell_command", "run_command", "execute_command", "terminal"}
+    cmds: List[str] = []
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        for tc in m.get("tool_calls") or []:
+            cid = str(tc.get("id") or "")
+            if outcomes.get(cid) == "error":
+                continue
+            fn = tc.get("function") or {}
+            if str(fn.get("name") or "").lower() not in shell_names:
+                continue
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except Exception:
+                args = {}
+            if not isinstance(args, dict):
+                continue
+            raw_cmd = args.get("command") or args.get("cmd") or args.get("CommandLine") or ""
+            if isinstance(raw_cmd, list):
+                raw_cmd = " ".join(str(x) for x in raw_cmd)
+            cmd_str = str(raw_cmd).strip()
+            if cmd_str and VERIFICATION_CMD_RE.search(cmd_str) and cmd_str not in cmds:
+                cmds.append(cmd_str[:240])
+            if len(cmds) >= 8:
+                return cmds
+    return cmds
 
 
 def _render_assistant_step(msg: Dict[str, Any]) -> str:
@@ -1112,6 +1163,394 @@ def extract_preference_pairs(
     return pairs, rejected_log
 
 
+def extract_kto_records(
+    sft_records_with_rows: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+    negative_rows: Sequence[Dict[str, Any]] = (),
+    reasoning_mode: str = "inline",
+    student_context: int = 32768,
+    system_prompt: Optional[str] = None,
+    tool_mode: str = "native",
+    stats: Optional[Counter] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Build unpaired binary-feedback records (`{prompt, completion, label}`) for NVIDIA TRL `KTOTrainer`,
+    Unsloth KTO, and LLaMA-Factory KTO — allowing 100% of high-score (`label: true`) AND low-score/errored
+    (`label: false`) trajectories to be leveraged without requiring paired prompts."""
+    stats = stats if stats is not None else Counter()
+    out: List[Dict[str, Any]] = []
+    rejected_log: List[Dict[str, Any]] = []
+    seen_sigs: set = set()
+    context_char_cap = max(4000, min(24000, int(student_context * 0.5)))
+
+    def _emit(sys_s: str, user_s: str, comp_s: str, label: bool, meta_base: Dict[str, Any], source_tag: str, row_id: Any) -> None:
+        if len(user_s) < 8 or len(comp_s) < 4:
+            return
+        sig = hashlib.sha1(f"{label}|{user_s[:300]}|{comp_s[:300]}".encode("utf-8")).hexdigest()
+        if sig in seen_sigs:
+            return
+        seen_sigs.add(sig)
+        ptoks = (len(sys_s) + len(user_s) + len(comp_s)) // 4
+        rec = {
+            "prompt": [
+                {"role": "system", "content": sys_s},
+                {"role": "user", "content": user_s[:context_char_cap]},
+            ],
+            "completion": [
+                {"role": "assistant", "content": comp_s[:context_char_cap]},
+            ],
+            "label": bool(label),
+            "metadata": {
+                "conversation_id": meta_base.get("conversation_id"),
+                "dataset_format": "kto",
+                "kto_source": source_tag,
+                "agent": meta_base.get("agent") or "unknown",
+                "project": meta_base.get("project") or "",
+                "model": meta_base.get("model") or "unknown",
+                "has_verification": bool(meta_base.get("has_verification")),
+                "token_estimate": {"method": "characters_div_4", "payload_tokens": ptoks, "tool_tokens": 0},
+                "labels": meta_base.get("labels") or {},
+            },
+        }
+        leaks = verify_zero_leaks(json.dumps(rec, ensure_ascii=False))
+        if leaks:
+            rejected_log.append({"id": row_id, "errors": [f"privacy_leak:{lk}" for lk in leaks]})
+            return
+        stats["kto_positive" if label else "kto_negative"] += 1
+        out.append(rec)
+
+    # 1. Positive sessions (and any in-trajectory failed steps as bonus hard negatives!)
+    for sft_rec, row in sft_records_with_rows:
+        msgs = sft_rec.get("messages") or []
+        meta_base = sft_rec.get("metadata") or {}
+        outcomes = meta_base.get("tool_outcomes") or {}
+        q_score = int(((meta_base.get("labels") or {}).get("quality_score")) or 4)
+        sys_s = str(msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if msgs and msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
+        user_s = _extract_primary_user_prompt(msgs, max_chars=context_char_cap)
+
+        # Final clean resolution or primary assistant action
+        final_asst = next((m for m in reversed(msgs) if m.get("role") == "assistant"), None)
+        if final_asst and q_score >= 3:
+            _emit(sys_s, user_s, _render_assistant_step(final_asst), True, meta_base, "positive_session", row.get("id"))
+
+        # Harvest errored tool steps as hard negatives (`label: False`)
+        tool_content_by_id = {
+            str(m.get("tool_call_id")): str(m.get("content") or "")
+            for m in msgs
+            if m.get("role") == "tool" and m.get("tool_call_id")
+        }
+        for idx, m in enumerate(msgs):
+            if m.get("role") != "assistant" or not m.get("tool_calls"):
+                continue
+            failed = any(
+                outcomes.get(str(tc.get("id") or "")) == "error"
+                or IMPORTANT_LINE_RE.search(tool_content_by_id.get(str(tc.get("id") or ""), "")[:1200])
+                for tc in (m.get("tool_calls") or [])
+            )
+            if failed:
+                obs_ctx = [user_s]
+                for pm in msgs[max(1, idx - 3) : idx]:
+                    if pm.get("role") == "tool":
+                        obs_ctx.append(f"[Observation]\n{str(pm.get('content') or '')[:1000]}")
+                _emit(sys_s, "\n\n".join(x for x in obs_ctx if x), _render_assistant_step(m), False, meta_base, "failed_step", row.get("id"))
+
+    # 2. Unpaired low-score sessions (<= 2★) from negative_rows -> `label: False`
+    for neg_row in negative_rows or ():
+        neg_score = int(neg_row.get("effective_score") or neg_row.get("heuristic_score") or 3)
+        if neg_score > 2:
+            continue
+        neg_sft, _errs = prepare_portable_record(
+            neg_row,
+            reasoning_mode=reasoning_mode,
+            student_context=student_context,
+            system_prompt=system_prompt,
+            tool_mode=tool_mode,
+        )
+        if not neg_sft:
+            continue
+        n_msgs = neg_sft.get("messages") or []
+        n_meta = neg_sft.get("metadata") or {}
+        sys_s = str(n_msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if n_msgs and n_msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
+        user_s = _extract_primary_user_prompt(n_msgs, max_chars=context_char_cap)
+        neg_asst = next((m for m in reversed(n_msgs) if m.get("role") == "assistant"), None)
+        if neg_asst:
+            _emit(sys_s, user_s, _render_assistant_step(neg_asst), False, n_meta, "negative_session", neg_row.get("id"))
+
+    return out, rejected_log
+
+
+def build_verl_record(
+    sft_rec: Dict[str, Any],
+    session_row: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Build an NVIDIA `veRL` (`volcengine/verl`) / `OpenRLHF` / `SkyRL` RLVR record with extracted
+    executable verification commands (`pytest`, `cargo test`, `go test`, etc.) in `extra_info`."""
+    msgs = sft_rec.get("messages") or []
+    meta = dict(sft_rec.get("metadata") or {})
+    outcomes = meta.get("tool_outcomes") or {}
+    sys_str = str(msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if msgs and msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
+    prompt_str = _extract_primary_user_prompt(msgs)
+    answer_str = _extract_final_reference_answer(msgs)
+    if len(prompt_str) < 10 or len(answer_str) < 4:
+        return None, ["missing_verl_prompt_or_ground_truth"]
+
+    verif_cmds = _extract_verification_commands(msgs, outcomes)
+    task_type = str(session_row.get("task_type") or (session_row.get("judge") or {}).get("task_type") or "coding")
+    agent = str(meta.get("agent") or "agent")
+    payload_tokens = (len(sys_str) + len(prompt_str) + len(answer_str)) // 4
+    meta["dataset_format"] = "verl"
+    meta["token_estimate"] = {"method": "characters_div_4", "payload_tokens": payload_tokens, "tool_tokens": 0}
+
+    out = {
+        "data_source": f"agent_trace_collector/{agent}",
+        "prompt": [
+            {"role": "system", "content": sys_str},
+            {"role": "user", "content": prompt_str},
+        ],
+        "ability": "code",
+        "reward_model": {
+            "style": "rule",
+            "ground_truth": answer_str,
+        },
+        "extra_info": {
+            "split": "train",
+            "index": 0,
+            "project": str(meta.get("project") or ""),
+            "task_type": task_type,
+            "has_verification": bool(meta.get("has_verification")),
+            "verification_commands": verif_cmds,
+        },
+        "metadata": meta,
+    }
+    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+    if leaks:
+        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    return out, []
+
+
+def build_llama_factory_record(
+    sft_rec: Dict[str, Any],
+    session_row: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Convert an `opencode-sft/v2` trajectory into LLaMA-Factory's native ShareGPT multi-turn agent schema
+    (`human` / `gpt` / `function_call` / `observation` with strict even/odd turn alternation and stringified `tools`)."""
+    msgs = sft_rec.get("messages") or []
+    sys_str = str(msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if msgs and msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
+    tool_Map: Dict[str, str] = {
+        str(m.get("tool_call_id")): str(m.get("content") or "")
+        for m in msgs
+        if m.get("role") == "tool" and m.get("tool_call_id")
+    }
+
+    conversations: List[Dict[str, str]] = []
+    even_roles = {"human", "observation"}
+    odd_roles = {"gpt", "function_call"}
+
+    for m in msgs:
+        role = m.get("role")
+        if role in ("system", "tool"):
+            continue
+        if role == "user":
+            txt = str(m.get("content") or "").strip()
+            if not txt:
+                continue
+            if not conversations:
+                conversations.append({"from": "human", "value": txt})
+            elif conversations[-1]["from"] in odd_roles:
+                conversations.append({"from": "human", "value": txt})
+            else:
+                # Merge consecutive even-parity user input cleanly
+                conversations[-1]["value"] = f"{conversations[-1]['value']}\n\n{txt}"
+        elif role == "assistant":
+            txt = str(m.get("content") or "").strip()
+            rc = str(m.get("reasoning_content") or "").strip()
+            if rc and not txt.startswith("<think>"):
+                txt = f"<think>\n{rc}\n</think>\n{txt}".strip()
+            tcs = m.get("tool_calls") or []
+            if not conversations:
+                continue  # wait for initial human prompt
+
+            if tcs:
+                for tc in tcs:
+                    fn = tc.get("function") or {}
+                    name = str(fn.get("name") or "").strip()
+                    cid = str(tc.get("id") or "")
+                    if not name or cid not in tool_Map:
+                        continue
+                    try:
+                        args_obj = json.loads(fn.get("arguments") or "{}")
+                    except Exception:
+                        args_obj = {}
+                    # `function_call` value MUST be pure JSON (`{"name": ..., "arguments": {...}}`) for LLaMA-Factory `FunctionFormatter`
+                    fc_json = json.dumps({"name": name, "arguments": args_obj}, ensure_ascii=False)
+                    if conversations[-1]["from"] in odd_roles:
+                        # Maintain strict even/odd alternation if a preceding gpt text turn was emitted
+                        conversations.append({"from": "observation", "value": "[Continuing tool execution]"})
+                    conversations.append({"from": "function_call", "value": fc_json})
+                    conversations.append({"from": "observation", "value": tool_Map[cid]})
+                if txt:
+                    # Emit trailing assistant thought/commentary only if followed or at odd position
+                    if conversations[-1]["from"] in even_roles:
+                        conversations.append({"from": "gpt", "value": txt})
+            elif txt:
+                if conversations[-1]["from"] in even_roles:
+                    conversations.append({"from": "gpt", "value": txt})
+                elif conversations[-1]["from"] == "gpt":
+                    conversations[-1]["value"] = f"{conversations[-1]['value']}\n\n{txt}"
+
+    # LLaMA-Factory ShareGPT converter requires ending on an odd turn (`gpt` or `function_call`)
+    while conversations and conversations[-1]["from"] in even_roles:
+        conversations.pop()
+    if len(conversations) < 2 or conversations[0]["from"] != "human":
+        return None, ["insufficient_llama_factory_turns"]
+
+    # LLaMA-Factory expects `"tools"` to be a JSON-encoded list of inner function specs
+    lf_tools = [t["function"] for t in (sft_rec.get("tools") or []) if isinstance(t, dict) and isinstance(t.get("function"), dict)]
+    tools_str = json.dumps(lf_tools, ensure_ascii=False)
+
+    meta = dict(sft_rec.get("metadata") or {})
+    meta["dataset_format"] = "llama_factory"
+    out = {
+        "system": sys_str,
+        "tools": tools_str,
+        "conversations": conversations,
+        "metadata": meta,
+    }
+    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+    if leaks:
+        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    return out, []
+
+
+def build_prm_record(
+    sft_rec: Dict[str, Any],
+    session_row: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Build a step-level Process Reward Model record (`{prompt, completions, labels}`) for NVIDIA TRL `PRMTrainer`."""
+    msgs = sft_rec.get("messages") or []
+    meta = dict(sft_rec.get("metadata") or {})
+    outcomes = meta.get("tool_outcomes") or {}
+    q_score = int(((meta.get("labels") or {}).get("quality_score")) or 3)
+    has_verif = bool(meta.get("has_verification"))
+
+    sys_str = str(msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if msgs and msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
+    user_str = _extract_primary_user_prompt(msgs)
+    if len(user_str) < 10:
+        return None, ["missing_prm_prompt"]
+
+    tool_content_by_id = {
+        str(m.get("tool_call_id")): str(m.get("content") or "")
+        for m in msgs
+        if m.get("role") == "tool" and m.get("tool_call_id")
+    }
+
+    completions: List[str] = []
+    labels: List[bool] = []
+    for m in msgs:
+        if m.get("role") != "assistant":
+            continue
+        step_txt = _render_assistant_step(m)[:4000]
+        if not step_txt:
+            continue
+        tcs = m.get("tool_calls") or []
+        if tcs:
+            step_errored = any(
+                outcomes.get(str(tc.get("id") or "")) == "error"
+                or IMPORTANT_LINE_RE.search(tool_content_by_id.get(str(tc.get("id") or ""), "")[:1000])
+                for tc in tcs
+            )
+            step_ok = (not step_errored) and (q_score >= 3 or has_verif)
+        else:
+            step_ok = bool(q_score >= 4 or (q_score == 3 and has_verif))
+        completions.append(step_txt)
+        labels.append(step_ok)
+
+    if not completions:
+        return None, ["no_assistant_steps_for_prm"]
+
+    prompt_full = f"{sys_str}\n\n{user_str}"
+    ptoks = (len(prompt_full) + sum(len(c) for c in completions)) // 4
+    meta["dataset_format"] = "prm"
+    meta["step_count"] = len(completions)
+    meta["positive_steps"] = sum(1 for x in labels if x)
+    meta["negative_steps"] = sum(1 for x in labels if not x)
+    meta["token_estimate"] = {"method": "characters_div_4", "payload_tokens": ptoks, "tool_tokens": 0}
+
+    out = {
+        "prompt": prompt_full,
+        "completions": completions,
+        "labels": labels,
+        "metadata": meta,
+    }
+    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+    if leaks:
+        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    return out, []
+
+
+def build_nemo_steerlm_record(
+    sft_rec: Dict[str, Any],
+    session_row: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Build an NVIDIA NeMo-Aligner / SteerLM attribute-conditioned multi-turn JSONL record."""
+    msgs = sft_rec.get("messages") or []
+    meta = dict(sft_rec.get("metadata") or {})
+    q_score = max(1, min(5, int(((meta.get("labels") or {}).get("quality_score")) or 3)))
+    has_verif = bool(meta.get("has_verification"))
+    err_cnt = int(meta.get("tool_error_count") or 0)
+    diff_raw = str(session_row.get("difficulty") or (session_row.get("judge") or {}).get("difficulty") or "medium").lower()
+    complexity = {"easy": 2, "medium": 3, "hard": 4}.get(diff_raw, 3)
+    correctness = 5 if has_verif else (4 if q_score >= 4 else max(1, q_score - 1))
+    cleanliness = max(0, 5 - min(5, err_cnt))
+    attr_label = f"quality:{q_score},helpfulness:{q_score},correctness:{correctness},complexity:{complexity},tool_cleanliness:{cleanliness}"
+
+    sys_str = str(msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if msgs and msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
+    conversations: List[Dict[str, str]] = []
+    for m in msgs:
+        role = m.get("role")
+        if role == "system":
+            continue
+        if role == "user":
+            txt = str(m.get("content") or "").strip()
+            if not txt:
+                continue
+            if conversations and conversations[-1]["from"] == "User":
+                conversations[-1]["value"] = f"{conversations[-1]['value']}\n\n{txt}"
+            else:
+                conversations.append({"from": "User", "value": txt})
+        elif role == "tool":
+            obs = f"[Tool Result]\n{str(m.get('content') or '').strip()}"
+            if conversations and conversations[-1]["from"] == "User":
+                conversations[-1]["value"] = f"{conversations[-1]['value']}\n\n{obs}"
+            else:
+                conversations.append({"from": "User", "value": obs})
+        elif role == "assistant":
+            step_txt = _render_assistant_step(m)
+            if not step_txt or not conversations:
+                continue
+            if conversations[-1]["from"] == "Assistant":
+                conversations[-1]["value"] = f"{conversations[-1]['value']}\n\n{step_txt}"
+            else:
+                conversations.append({"from": "Assistant", "value": step_txt, "label": attr_label})
+
+    while conversations and conversations[-1]["from"] != "Assistant":
+        conversations.pop()
+    if len(conversations) < 2:
+        return None, ["insufficient_nemo_turns"]
+
+    meta["dataset_format"] = "nemo_steerlm"
+    meta["steerlm_attributes"] = attr_label
+    out = {
+        "system": sys_str,
+        "mask": "User",
+        "type": "VALUE_TO_TEXT",
+        "conversations": conversations,
+        "metadata": meta,
+    }
+    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+    if leaks:
+        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    return out, []
+
+
 def _turn_fingerprint_seq(record: Dict[str, Any]) -> Tuple[str, ...]:
     """Build a per-turn digest sequence (excluding system message) to detect forked/resumed prefix duplicates."""
     digests: List[str] = []
@@ -1312,6 +1751,53 @@ def export_sft_dataset(
                 continue
             seen_prompts.add(pkey)
             prepared.append(o_rec)
+    elif dataset_format == "kto":
+        kto_rows, kto_rej = extract_kto_records(
+            sft_with_rows,
+            negative_rows=negative_rows,
+            reasoning_mode=reasoning_mode,
+            student_context=student_context,
+            system_prompt=system_prompt,
+            tool_mode=tool_mode,
+            stats=stats,
+        )
+        prepared = kto_rows
+        rejected.extend(kto_rej)
+    elif dataset_format == "verl":
+        seen_prompts = set()
+        for rec, row in sft_with_rows:
+            v_rec, v_errs = build_verl_record(rec, row)
+            if v_rec is None:
+                rejected.append({"id": row.get("id"), "errors": v_errs})
+                continue
+            user_txt = str((v_rec["prompt"][-1] or {}).get("content") or "")
+            pkey = re.sub(r"\s+", " ", user_txt.lower()).strip()[:260]
+            if pkey in seen_prompts:
+                stats["duplicate_prompts_dropped"] += 1
+                continue
+            seen_prompts.add(pkey)
+            prepared.append(v_rec)
+    elif dataset_format == "llama_factory":
+        for rec, row in sft_with_rows:
+            lf_rec, lf_errs = build_llama_factory_record(rec, row)
+            if lf_rec is None:
+                rejected.append({"id": row.get("id"), "errors": lf_errs})
+                continue
+            prepared.append(lf_rec)
+    elif dataset_format == "prm":
+        for rec, row in sft_with_rows:
+            prm_rec, prm_errs = build_prm_record(rec, row)
+            if prm_rec is None:
+                rejected.append({"id": row.get("id"), "errors": prm_errs})
+                continue
+            prepared.append(prm_rec)
+    elif dataset_format == "nemo_steerlm":
+        for rec, row in sft_with_rows:
+            nm_rec, nm_errs = build_nemo_steerlm_record(rec, row)
+            if nm_rec is None:
+                rejected.append({"id": row.get("id"), "errors": nm_errs})
+                continue
+            prepared.append(nm_rec)
 
     total_holdout = max(0.0, min(0.5, float(valid_ratio or 0.0) + float(test_ratio or 0.0)))
     train_records, holdout_records, effective_split = split_train_valid(
@@ -1334,9 +1820,17 @@ def export_sft_dataset(
         else:
             valid_records = holdout_records
 
+    if dataset_format == "verl":
+        for split_label, split_list in (("train", train_records), ("valid", valid_records), ("test", test_records)):
+            for idx, r in enumerate(split_list):
+                if isinstance(r.get("extra_info"), dict):
+                    r["extra_info"]["split"] = split_label
+                    r["extra_info"]["index"] = idx
+
     train_path = output_dir / "train.jsonl"
     valid_path = output_dir / "valid.jsonl"
     test_path = output_dir / "test.jsonl"
+    dataset_info_path = output_dir / "dataset_info.json"
     report_path = output_dir / "report.json"
 
     with train_path.open("w", encoding="utf-8") as fh:
@@ -1352,6 +1846,32 @@ def export_sft_dataset(
             for r in test_records:
                 fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
+    if dataset_format == "llama_factory":
+        ds_base = output_dir.name
+        lf_entry_template = {
+            "formatting": "sharegpt",
+            "columns": {
+                "messages": "conversations",
+                "system": "system",
+                "tools": "tools",
+            },
+            "tags": {
+                "role_tag": "from",
+                "content_tag": "value",
+                "user_tag": "human",
+                "assistant_tag": "gpt",
+                "observation_tag": "observation",
+                "function_tag": "function_call",
+            },
+        }
+        lf_manifest: Dict[str, Any] = {
+            f"{ds_base}_train": {"file_name": "train.jsonl", **lf_entry_template},
+            f"{ds_base}_valid": {"file_name": "valid.jsonl", **lf_entry_template},
+        }
+        if test_records or test_ratio > 0:
+            lf_manifest[f"{ds_base}_test"] = {"file_name": "test.jsonl", **lf_entry_template}
+        dataset_info_path.write_text(json.dumps(lf_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
     token_estimates = [((r.get("metadata") or {}).get("token_estimate") or {}).get("payload_tokens", 0) for r in prepared]
     token_estimates_sorted = sorted(token_estimates)
     by_agent = Counter((r.get("metadata") or {}).get("agent", "unknown") for r in prepared)
@@ -1365,6 +1885,8 @@ def export_sft_dataset(
     }
     if test_records or test_ratio > 0:
         files_manifest["test"] = str(test_path)
+    if dataset_format == "llama_factory":
+        files_manifest["dataset_info"] = str(dataset_info_path)
 
     report = {
         "schema_version": PORTABLE_SCHEMA_VERSION,

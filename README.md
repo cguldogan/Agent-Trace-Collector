@@ -55,7 +55,7 @@ Raw CLI logs across 5 different agents have incompatible event schemas, missing 
 
 | Option / API Key | Default | Purpose |
 | :--- | :--- | :--- |
-| `dataset_format` | `"sft"` | `"sft"`, `"preference"`, `"grpo"`, or `"online_rl"` (supports all `mlx-lm-lora` & NVIDIA TRL paradigms) |
+| `dataset_format` | `"sft"` | `"sft"`, `"preference"`, `"grpo"`, `"online_rl"`, `"kto"`, `"verl"`, `"llama_factory"`, `"prm"`, or `"nemo_steerlm"` |
 | `name` | `sft-export-<ts>` | Output folder under `./exports/<name>/` |
 | `filters.agent` | `"all"` | `"all"` or one of `claude-code`, `codex`, `opencode`, `omp`, `antigravity` |
 | `filters.model_prefix` | `""` | Filter teacher prefix (e.g. `"claude-opus"`, `"gpt-5"`) |
@@ -273,9 +273,19 @@ Pass `ds["train"]` and `ds["validation"]` directly into **Unsloth** (`FastLangua
   flash_attention: true
   sample_packing: false
   ```
-- **LLaMA-Factory (`formatting: openai`):** Point `dataset_info.json` at `train.jsonl` with `"formatting": "openai"`, `"columns": {"messages": "messages", "tools": "tools"}` and train with `cutoff_len: 32768`, `mask_history: false` (trains all assistant turns while masking user/tool observations).
+- **LLaMA-Factory Native Multi-Turn Agent Format (`dataset_format="llama_factory"`):** Exports strict even/odd alternating `human` / `function_call` / `observation` / `gpt` turns, stringified `tools`, and an auto-generated `dataset_info.json` sidecar so `llamafactory-cli train --dataset_dir ./data/<name> --dataset <name>_train --eval_dataset <name>_valid` runs with zero glue code.
 
-### 3. Apple Silicon — `Goekdeniz-Guelmez/mlx-lm-lora` (All 14 Training Modes) & `mlx_lm.lora`
+### 3. Specialized NVIDIA CUDA / DGX Post-Training Formats (`kto`, `verl`, `llama_factory`, `prm`, `nemo_steerlm`)
+
+| `dataset_format` | JSONL Schema Emitted | Target NVIDIA CUDA Framework |
+| :--- | :--- | :--- |
+| **`kto`** | `{"prompt": [...], "completion": [...], "label": true\|false}` *(uses 100% of unpaired `4–5★` positives + `1–2★`/errored-step negatives)* | HuggingFace TRL `KTOTrainer`, Unsloth KTO, LLaMA-Factory KTO |
+| **`verl`** | `{"data_source", "prompt", "ability": "code", "reward_model": {"style": "rule", "ground_truth"}, "extra_info": {"verification_commands": [...]}}` | [`veRL`](https://github.com/volcengine/verl) (vLLM/SGLang + FSDP/Megatron), `OpenRLHF`, `SkyRL` |
+| **`llama_factory`** | `{"system", "tools": "[...]", "conversations": [{"from": "human\|function_call\|observation\|gpt", "value": "..."}]}` + **`dataset_info.json`** | `LLaMA-Factory` multi-turn ShareGPT agent tool-use SFT |
+| **`prm`** | `{"prompt": str, "completions": [step_1, step_2, ...], "labels": [true, false, ...]}` *(step-level binary tool-outcome & verification supervision)* | HuggingFace TRL `PRMTrainer` (Process Reward Models for test-time Best-of-N / search) |
+| **`nemo_steerlm`** | `{"system", "mask": "User", "type": "VALUE_TO_TEXT", "conversations": [..., {"from": "Assistant", "value": "...", "label": "quality:5,helpfulness:5,correctness:5,complexity:3,tool_cleanliness:5"}]}` | NVIDIA `NeMo-Aligner` / `SteerLM` (`nvcr.io/nvidia/nemo`) |
+
+### 4. Apple Silicon — `Goekdeniz-Guelmez/mlx-lm-lora` (All 14 Training Modes) & `mlx_lm.lora`
 
 The Dataset Builder natively exports all four JSONL dataset schemas (`train.jsonl`, `valid.jsonl`, and optional `test.jsonl`) consumed by [`Goekdeniz-Guelmez/mlx-lm-lora`](https://github.com/Goekdeniz-Guelmez/mlx-lm-lora) (**and** the matching HuggingFace TRL trainers on NVIDIA CUDA):
 

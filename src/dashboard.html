@@ -449,10 +449,19 @@
         <div class="field">
           <label>Training Paradigm / Dataset Format <span class="tip tip-right" tabindex="0" data-tip="Exports standard portable JSONL schemas compatible with both NVIDIA (HuggingFace TRL, Unsloth, Axolotl, veRL) and Apple Silicon (Goekdeniz-Guelmez/mlx-lm-lora): SFT (messages+tools), Preference (DPO/ORPO/CPO/DSLA/Judge), GRPO/GSPO/Dr.GRPO/DAPO/KLPO (prompt+answer+type), or Online RL (Online DPO/XPO/PPO/RLHF).">?</span></label>
           <select id="exFormat">
-            <option value="sft" selected>SFT — Multi-Turn Chat &amp; Tool-Calls (SFT / QAT / DFT)</option>
-            <option value="preference">Preference Pairs — DPO / ORPO / CPO / DSLA / Judge</option>
-            <option value="grpo">Verifiable Policy RL — GRPO / GSPO / Dr.GRPO / DAPO / KLPO</option>
-            <option value="online_rl">Online Judge RL — Online DPO / XPO / PPO / RLHF</option>
+            <optgroup label="Cross-Platform (NVIDIA CUDA TRL/Unsloth &amp; Apple MLX-LM-LoRA)">
+              <option value="sft" selected>SFT — Multi-Turn Chat &amp; Tool-Calls (SFT / QAT / DFT)</option>
+              <option value="preference">Preference Pairs — DPO / ORPO / CPO / DSLA / Judge</option>
+              <option value="grpo">Verifiable Policy RL — GRPO / GSPO / Dr.GRPO / DAPO / KLPO</option>
+              <option value="online_rl">Online Judge RL — Online DPO / XPO / PPO / RLHF</option>
+            </optgroup>
+            <optgroup label="NVIDIA CUDA / DGX Specialized Formats">
+              <option value="kto">KTO — Unpaired Binary Feedback (TRL KTOTrainer / Unsloth / LLaMA-Factory)</option>
+              <option value="verl">veRL / OpenRLHF / SkyRL — Multi-GPU RLVR + Verification Commands</option>
+              <option value="llama_factory">LLaMA-Factory — Native ShareGPT Agent Tools + dataset_info.json</option>
+              <option value="prm">Process Reward Model (PRM) — Step-Level Labels (TRL PRMTrainer)</option>
+              <option value="nemo_steerlm">NVIDIA NeMo-Aligner / SteerLM — Multi-Attribute Conditioned SFT</option>
+            </optgroup>
           </select>
         </div>
         <div class="field">
@@ -861,6 +870,7 @@ async function loadStats() {
         <a href="/api/exports/${e.id}/download?file=train" style="color:var(--accent);margin-right:8px">train.jsonl</a>
         <a href="/api/exports/${e.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>
         ${((e.report||{}).files||{}).test ? `<a href="/api/exports/${e.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}
+        ${((e.report||{}).files||{}).dataset_info ? `<a href="/api/exports/${e.id}/download?file=dataset_info" style="color:var(--purple);margin-right:8px">dataset_info.json</a>` : ''}
         <a href="/api/exports/${e.id}/download?file=report" style="color:var(--muted)">report</a>
       </td>
       <td style="color:var(--muted);font-size:12px">${esc((e.created_at||'').slice(0,19).replace('T',' '))}</td>
@@ -1081,6 +1091,36 @@ mlx_lm_lora.train --model &lt;model&gt; --train --train-mode rlhf-reinforce --da
 # NVIDIA CUDA — TRL OnlineDPOTrainer / XPOTrainer / PPOTrainer:
 # Conversational {"prompt": [{"role": "system", ...}, {"role": "user", ...}]} loads directly`;
   }
+  if (fmt === 'kto') {
+    return `# NVIDIA CUDA — HuggingFace TRL KTOTrainer / Unsloth KTO (uses 100% of unpaired 4-5★ positives &amp; 1-2★/error negatives):
+# Dataset columns: {"prompt": [...], "completion": [...], "label": true|false}
+python -c 'from datasets import load_dataset; from trl import KTOConfig, KTOTrainer; ds = load_dataset("json", data_files={"train": "./data/${esc(dirName)}/train.jsonl", "eval": "./data/${esc(dirName)}/valid.jsonl"})'`;
+  }
+  if (fmt === 'verl') {
+    return `# NVIDIA CUDA / DGX — veRL (volcengine/verl) / OpenRLHF / SkyRL with vLLM/SGLang Rollouts:
+# Convert JSONL to veRL Parquet (or pass JSONL directly) — includes extra_info.verification_commands:
+python3 -c 'from datasets import load_dataset; ds=load_dataset("json", data_files={"train":"./data/${esc(dirName)}/train.jsonl","val":"./data/${esc(dirName)}/valid.jsonl"}); ds["train"].to_parquet("./data/${esc(dirName)}/train.parquet"); ds["val"].to_parquet("./data/${esc(dirName)}/valid.parquet")'
+python3 -m verl.trainer.main_ppo algorithm.adv_estimator=grpo data.train_files=./data/${esc(dirName)}/train.parquet data.val_files=./data/${esc(dirName)}/valid.parquet data.max_prompt_length=8192 data.max_response_length=16384`;
+  }
+  if (fmt === 'llama_factory') {
+    return `# NVIDIA CUDA — LLaMA-Factory Native Multi-Turn Agent SFT (auto-generated dataset_info.json included!):
+llamafactory-cli train \\
+  --stage sft --do_train --finetuning_type lora \\
+  --model_name_or_path &lt;your-cuda-model&gt; \\
+  --dataset_dir ./data/${esc(dirName)} \\
+  --dataset ${esc(dirName)}_train --eval_dataset ${esc(dirName)}_valid \\
+  --cutoff_len ${ctx} --flash_attn fa2 --output_dir ./saves/${esc(dirName)}`;
+  }
+  if (fmt === 'prm') {
+    return `# NVIDIA CUDA — HuggingFace TRL PRMTrainer (Step-Level Coding Process Reward Model):
+# Dataset columns: {"prompt": str, "completions": [step1, step2, ...], "labels": [true, false, ...]}
+python3 -c 'from datasets import load_dataset; from trl import PRMConfig, PRMTrainer; ds = load_dataset("json", data_files={"train": "./data/${esc(dirName)}/train.jsonl", "eval": "./data/${esc(dirName)}/valid.jsonl"})'`;
+  }
+  if (fmt === 'nemo_steerlm') {
+    return `# NVIDIA CUDA / DGX — NeMo-Aligner SteerLM / Multi-Attribute SFT (nvcr.io/nvidia/nemo):
+# Includes per-turn SteerLM attributes: quality, helpfulness, correctness, complexity, tool_cleanliness
+# Point model.data.train_ds.file_paths=[./data/${esc(dirName)}/train.jsonl] and validation_ds.file_paths=[./data/${esc(dirName)}/valid.jsonl]`;
+  }
   return `# Apple Silicon — MLX-LM-LoRA (SFT / DoRA / QLoRA / QAT / DFT loss) or mlx_lm.lora:
 mlx_lm_lora.train --model &lt;model&gt; --train --train-mode sft --sft-loss-type dft --mask-prompt --data ${dir} --max-seq-length ${ctx}
 
@@ -1117,6 +1157,7 @@ async function runExport() {
     const rep = d.report || {};
     const run = d.export_run || {};
     const hasTest = Boolean((rep.files || {}).test);
+    const hasDsInfo = Boolean((rep.files || {}).dataset_info);
     box.classList.remove('hidden');
     box.innerHTML = `
       <div class="card" style="background:#0d1520;border-color:#238636">
@@ -1128,12 +1169,13 @@ async function runExport() {
           <a href="/api/exports/${run.id}/download?file=train" style="color:var(--accent);margin:0 8px">train.jsonl</a>
           <a href="/api/exports/${run.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>
           ${hasTest ? `<a href="/api/exports/${run.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}
+          ${hasDsInfo ? `<a href="/api/exports/${run.id}/download?file=dataset_info" style="color:var(--purple);margin-right:8px">dataset_info.json</a>` : ''}
           <a href="/api/exports/${run.id}/download?file=report" style="color:var(--accent)">report.json</a>
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:4px">1. Pull dataset onto a remote NVIDIA CUDA / DGX or Mac node (via LAN / Tailscale):</div>
         <pre>mkdir -p ./data/${esc(run.name)} &amp;&amp; \\
 curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=train" -o ./data/${esc(run.name)}/train.jsonl &amp;&amp; \\
-curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=valid" -o ./data/${esc(run.name)}/valid.jsonl${hasTest ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=test" -o ./data/${esc(run.name)}/test.jsonl` : ''}</pre>
+curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=valid" -o ./data/${esc(run.name)}/valid.jsonl${hasTest ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=test" -o ./data/${esc(run.name)}/test.jsonl` : ''}${hasDsInfo ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=dataset_info" -o ./data/${esc(run.name)}/dataset_info.json` : ''}</pre>
         <div style="font-size:12px;color:var(--muted);margin:6px 0 4px">2. Ready-to-run Training Commands (<code>mlx-lm-lora</code> &amp; NVIDIA CUDA TRL / Unsloth):</div>
         <pre>${renderModeTrainingSnippets(rep.dataset_format || 'sft', run.name, rep.student_context)}</pre>
       </div>
