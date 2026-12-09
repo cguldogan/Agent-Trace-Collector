@@ -68,11 +68,23 @@ class FakeMemoryStore:
             row = asdict(s)
             row["effective_score"] = s.heuristic_score
             row["source_deleted"] = False
+            row["llm_score"] = None
+            row["judged_by_model"] = None
             prev = self.sessions.get(s.id)
-            if prev and prev["message_count"] > row["message_count"]:
-                # Monotonic anti-truncation guard
-                row["messages"] = prev["messages"]
-                row["message_count"] = prev["message_count"]
+            if prev:
+                if row["message_count"] < prev["message_count"]:
+                    # Monotonic anti-truncation guard (<)
+                    row = dict(prev)
+                    row["source_deleted"] = False
+                elif row["message_count"] == prev["message_count"]:
+                    # Same-length re-scan (=): preserve in-place LLM semantic PII scrubs & existing LLM Judge score
+                    row = dict(prev)
+                    row["source_deleted"] = False
+                else:
+                    # Live session grew (>): take new turns and reset llm_score so background worker re-judges!
+                    row["llm_score"] = None
+                    row["judged_by_model"] = None
+                    row["effective_score"] = s.heuristic_score
             self.sessions[s.id] = row
 
         self.sources[source_key] = {
@@ -500,6 +512,151 @@ class CollectorTestSuite(unittest.TestCase):
         # Empty/blank system_prompt safely falls back to JUDGE_SYSTEM
         client_blank = JudgeClient.from_config({**cfg, "system_prompt": "   "})
         self.assertEqual(client_blank.system_prompt, JUDGE_SYSTEM)
+
+    def test_live_growth_rejudge_unified_tools_dedup_and_repo_split(self) -> None:
+        # 1. Live session growth invalidates stale mid-session LLM score, while same-length re-scan preserves LLM scrubs
+        store = FakeMemoryStore()
+        s_short = NormalizedSession(
+            id="claude-code:live-1",
+            agent="claude-code",
+            raw_session_id="live-1",
+            source_key="/tmp/live-1.jsonl",
+            project="repo-alpha",
+            cwd="/workspace/project",
+            title="Fix parser",
+            primary_model="claude-opus-4-6",
+            message_count=2,
+            user_turn_count=1,
+            assistant_turn_count=1,
+            heuristic_score=2,
+            messages=[
+                {"role": "user", "content": "Fix parser for RealClientName"},
+                {"role": "assistant", "content": "Looking into it..."},
+            ],
+        )
+        store.upsert_source_and_sessions(source_key="/tmp/live-1.jsonl", agent="claude-code", mtime_ns=1, size_bytes=100, sessions=[s_short])
+        # Simulate mid-flight LLM judge & semantic PII scrub
+        store.sessions["claude-code:live-1"]["llm_score"] = 2
+        store.sessions["claude-code:live-1"]["judged_by_model"] = "GLM-5.3-Flash-EXL3"
+        store.sessions["claude-code:live-1"]["messages"][0]["content"] = "Fix parser for ExampleCorp"
+
+        # Force re-scan with unchanged message_count == 2 -> preserves ExampleCorp scrub AND llm_score=2
+        store.upsert_source_and_sessions(source_key="/tmp/live-1.jsonl", agent="claude-code", mtime_ns=2, size_bytes=100, sessions=[s_short])
+        self.assertEqual(store.sessions["claude-code:live-1"]["llm_score"], 2)
+        self.assertIn("ExampleCorp", store.sessions["claude-code:live-1"]["messages"][0]["content"])
+
+        # Now session grows to 4 turns -> updates turns and resets llm_score=None for automatic re-judging!
+        s_grown = NormalizedSession(
+            id="claude-code:live-1",
+            agent="claude-code",
+            raw_session_id="live-1",
+            source_key="/tmp/live-1.jsonl",
+            project="repo-alpha",
+            cwd="/workspace/project",
+            title="Fix parser",
+            primary_model="claude-opus-4-6",
+            message_count=4,
+            user_turn_count=1,
+            assistant_turn_count=2,
+            tool_call_count=1,
+            tool_success_count=1,
+            has_verification=True,
+            heuristic_score=5,
+            messages=[
+                {"role": "user", "content": "Fix parser"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": '{"command":"pytest -q"}'}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "4 passed"},
+                {"role": "assistant", "content": "Fixed and verified."},
+            ],
+        )
+        store.upsert_source_and_sessions(source_key="/tmp/live-1.jsonl", agent="claude-code", mtime_ns=3, size_bytes=250, sessions=[s_grown])
+        self.assertIsNone(store.sessions["claude-code:live-1"]["llm_score"])
+        self.assertEqual(store.sessions["claude-code:live-1"]["message_count"], 4)
+
+        # 2. Unified tool vocabulary across Claude (Bash/Read), Codex (exec_command), and Antigravity (run_command/edit_file)
+        multi_agent_row = {
+            "id": "agy:u1",
+            "agent": "antigravity",
+            "raw_session_id": "u1",
+            "project": "repo-alpha",
+            "primary_model": "gemini-3-pro",
+            "effective_score": 5,
+            "messages": [
+                {"role": "user", "content": "Inspect app.py and run tests"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": '{"Path":"app.py","StartLine":1,"EndLine":20}'}},
+                        {"id": "t2", "type": "function", "function": {"name": "edit_file", "arguments": '{"Path":"app.py","Target":"old()","Replacement":"new()"}'}},
+                        {"id": "t3", "type": "function", "function": {"name": "run_command", "arguments": '{"CommandLine":"pytest -q","BypassSandbox":false,"WaitMsBeforeAsync":5000}'}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "t1", "content": "def old(): pass"},
+                {"role": "tool", "tool_call_id": "t2", "content": "Edited"},
+                {"role": "tool", "tool_call_id": "t3", "content": "1 passed"},
+                {"role": "assistant", "content": "Updated app.py and tests pass."},
+            ],
+        }
+        rec_uni, errs_uni = prepare_portable_record(multi_agent_row, tool_mode="unified")
+        self.assertEqual(errs_uni, [])
+        assert rec_uni is not None
+        tcs = rec_uni["messages"][2]["tool_calls"]
+        self.assertEqual([tc["function"]["name"] for tc in tcs], ["read_file", "edit_file", "bash"])
+        self.assertEqual(json.loads(tcs[0]["function"]["arguments"]), {"path": "app.py", "offset": 1, "limit": 20})
+        self.assertEqual(json.loads(tcs[1]["function"]["arguments"]), {"path": "app.py", "old_string": "old()", "new_string": "new()"})
+        self.assertEqual(json.loads(tcs[2]["function"]["arguments"]), {"command": "pytest -q"})
+
+        # 3. Prefix deduplication + Repo-grouped train/valid split
+        full_alpha = {
+            "id": "cc:a-full",
+            "agent": "claude-code",
+            "raw_session_id": "a-full",
+            "project": "repo-alpha",
+            "primary_model": "claude-opus-4-6",
+            "effective_score": 5,
+            "messages": [
+                {"role": "user", "content": "Step 1"},
+                {"role": "assistant", "content": "Done step 1."},
+                {"role": "user", "content": "Step 2"},
+                {"role": "assistant", "content": "Done step 2."},
+            ],
+        }
+        prefix_alpha = {
+            **full_alpha,
+            "id": "cc:a-prefix",
+            "raw_session_id": "a-prefix",
+            "messages": full_alpha["messages"][:2],
+        }
+        beta_1 = {**full_alpha, "id": "cc:b1", "raw_session_id": "b1", "project": "repo-beta", "messages": [{"role": "user", "content": "Beta task 1"}, {"role": "assistant", "content": "Beta done 1."}]}
+        beta_2 = {**full_alpha, "id": "cc:b2", "raw_session_id": "b2", "project": "repo-beta", "messages": [{"role": "user", "content": "Beta task 2"}, {"role": "assistant", "content": "Beta done 2."}]}
+        gamma_1 = {**full_alpha, "id": "cc:g1", "raw_session_id": "g1", "project": "repo-gamma", "messages": [{"role": "user", "content": "Gamma task"}, {"role": "assistant", "content": "Gamma done."}]}
+        delta_1 = {**full_alpha, "id": "cc:d1", "raw_session_id": "d1", "project": "repo-delta", "messages": [{"role": "user", "content": "Delta task"}, {"role": "assistant", "content": "Delta done."}]}
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            rep = export_sft_dataset(
+                [multi_agent_row, full_alpha, prefix_alpha, beta_1, beta_2, gamma_1, delta_1],
+                output_dir=Path(tmpd),
+                tool_mode="unified",
+                split_strategy="repo_grouped",
+                deduplicate_prefixes=True,
+                valid_ratio=0.2,
+                seed=7,
+            )
+            self.assertEqual(rep["prefix_duplicates_dropped"], 1)
+            self.assertEqual(rep["emitted_total"], 6)
+            self.assertEqual(rep["effective_split_strategy"], "repo_grouped")
+            train_projects = {
+                json.loads(line)["metadata"]["project"]
+                for line in (Path(tmpd) / "train.jsonl").read_text(encoding="utf-8").splitlines()
+            }
+            valid_projects = {
+                json.loads(line)["metadata"]["project"]
+                for line in (Path(tmpd) / "valid.jsonl").read_text(encoding="utf-8").splitlines()
+            }
+            # Zero repo overlap between train.jsonl and valid.jsonl!
+            self.assertTrue(len(valid_projects) >= 1)
+            self.assertEqual(train_projects & valid_projects, set())
 
 
 if __name__ == "__main__":

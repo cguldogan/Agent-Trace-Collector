@@ -142,7 +142,14 @@ def create_handler(store: PostgresTraceStore):
                         self._send_json(404, {"error": "session not found"})
                         return
                     reasoning = (qs.get("reasoning") or ["inline"])[0]
-                    sft_preview, sft_errors = prepare_portable_record(row, reasoning_mode=reasoning)
+                    tool_mode = (qs.get("tool_mode") or ["native"])[0]
+                    if tool_mode not in ("native", "unified"):
+                        tool_mode = "native"
+                    sft_preview, sft_errors = prepare_portable_record(
+                        row,
+                        reasoning_mode=reasoning,
+                        tool_mode=tool_mode,
+                    )
                     self._send_json(200, {
                         "session": row,
                         "sft_preview": sft_preview,
@@ -266,6 +273,13 @@ def create_handler(store: PostgresTraceStore):
                     reasoning = str(body.get("reasoning_mode") or "drop")
                     if reasoning not in ("drop", "inline", "field"):
                         reasoning = "drop"
+                    tool_mode = str(body.get("tool_mode") or "native")
+                    if tool_mode not in ("native", "unified"):
+                        tool_mode = "native"
+                    split_strategy = str(body.get("split_strategy") or "repo_grouped")
+                    if split_strategy not in ("repo_grouped", "random"):
+                        split_strategy = "repo_grouped"
+                    deduplicate_prefixes = bool(body.get("deduplicate_prefixes", True))
                     student_context = int(body.get("student_context") or 32768)
                     valid_ratio = float(body.get("valid_ratio") if body.get("valid_ratio") is not None else 0.05)
                     seed = int(body.get("seed") or 42)
@@ -285,12 +299,18 @@ def create_handler(store: PostgresTraceStore):
                         valid_ratio=valid_ratio,
                         seed=seed,
                         system_prompt=system_prompt,
+                        tool_mode=tool_mode,
+                        split_strategy=split_strategy,
+                        deduplicate_prefixes=deduplicate_prefixes,
                     )
                     run_row = store.record_export_run(
                         name=safe_name,
                         filters=filters,
                         options={
                             "reasoning_mode": reasoning,
+                            "tool_mode": tool_mode,
+                            "split_strategy": split_strategy,
+                            "deduplicate_prefixes": deduplicate_prefixes,
                             "student_context": student_context,
                             "valid_ratio": valid_ratio,
                             "seed": seed,

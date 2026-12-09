@@ -355,43 +355,52 @@ class PostgresTraceStore:
                             source_key = COALESCE(EXCLUDED.source_key, sessions.source_key),
                             source_deleted = FALSE,
                             source_deleted_at = NULL,
-                            project = CASE WHEN EXCLUDED.project <> '' THEN EXCLUDED.project ELSE sessions.project END,
-                            title = CASE WHEN EXCLUDED.message_count >= sessions.message_count AND EXCLUDED.title <> '' THEN EXCLUDED.title ELSE sessions.title END,
+                            project = CASE WHEN EXCLUDED.project <> '' AND (sessions.project = '' OR EXCLUDED.message_count > sessions.message_count) THEN EXCLUDED.project ELSE sessions.project END,
+                            title = CASE WHEN EXCLUDED.message_count > sessions.message_count AND EXCLUDED.title <> '' THEN EXCLUDED.title ELSE sessions.title END,
                             primary_model = CASE WHEN EXCLUDED.primary_model <> 'unknown' THEN EXCLUDED.primary_model ELSE sessions.primary_model END,
-                            models_used = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.models_used ELSE sessions.models_used END,
+                            models_used = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.models_used ELSE sessions.models_used END,
                             updated_at = GREATEST(sessions.updated_at, EXCLUDED.updated_at),
                             ingested_at = NOW(),
-                            -- Monotonic anti-truncation guard: never overwrite a richer stored trajectory with fewer turns!
-                            messages = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.messages ELSE sessions.messages END,
-                            tool_definitions = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.tool_definitions ELSE sessions.tool_definitions END,
-                            tools_used = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.tools_used ELSE sessions.tools_used END,
-                            metadata = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.metadata ELSE sessions.metadata END,
+                            -- Monotonic & scrub-preserving guard:
+                            -- 1) Never overwrite a richer stored trajectory with fewer turns (<).
+                            -- 2) Preserve in-place LLM semantic PII scrubs when turn count is unchanged (=).
+                            -- 3) Update messages & invalidate stale mid-session LLM Judge scores when new turns arrive (>).
+                            messages = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.messages ELSE sessions.messages END,
+                            tool_definitions = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tool_definitions ELSE sessions.tool_definitions END,
+                            tools_used = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tools_used ELSE sessions.tools_used END,
+                            metadata = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.metadata ELSE sessions.metadata END,
                             message_count = GREATEST(sessions.message_count, EXCLUDED.message_count),
-                            user_turn_count = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.user_turn_count ELSE sessions.user_turn_count END,
-                            assistant_turn_count = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.assistant_turn_count ELSE sessions.assistant_turn_count END,
-                            tool_call_count = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.tool_call_count ELSE sessions.tool_call_count END,
-                            tool_success_count = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.tool_success_count ELSE sessions.tool_success_count END,
-                            tool_error_count = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.tool_error_count ELSE sessions.tool_error_count END,
+                            user_turn_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.user_turn_count ELSE sessions.user_turn_count END,
+                            assistant_turn_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.assistant_turn_count ELSE sessions.assistant_turn_count END,
+                            tool_call_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tool_call_count ELSE sessions.tool_call_count END,
+                            tool_success_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tool_success_count ELSE sessions.tool_success_count END,
+                            tool_error_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tool_error_count ELSE sessions.tool_error_count END,
                             has_thinking = sessions.has_thinking OR EXCLUDED.has_thinking,
-                            has_verification = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.has_verification ELSE sessions.has_verification END,
-                            outcome = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.outcome ELSE sessions.outcome END,
-                            heuristic_score = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.heuristic_score ELSE sessions.heuristic_score END,
-                            privacy_quarantine = EXCLUDED.privacy_quarantine OR COALESCE(sessions.llm_pii_clean = FALSE, FALSE),
+                            has_verification = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.has_verification ELSE sessions.has_verification END,
+                            outcome = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.outcome ELSE sessions.outcome END,
+                            heuristic_score = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.heuristic_score ELSE sessions.heuristic_score END,
+                            llm_score = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN NULL ELSE sessions.llm_score END,
+                            judged_by_model = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN NULL ELSE sessions.judged_by_model END,
+                            judged_at = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN NULL ELSE sessions.judged_at END,
+                            llm_pii_clean = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN NULL ELSE sessions.llm_pii_clean END,
+                            llm_pii_findings = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN '[]'::jsonb ELSE sessions.llm_pii_findings END,
+                            privacy_quarantine = CASE
+                                WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.privacy_quarantine
+                                ELSE sessions.privacy_quarantine
+                            END,
                             privacy_risk = CASE
-                                WHEN EXCLUDED.privacy_quarantine OR COALESCE(sessions.llm_pii_clean = FALSE, FALSE) THEN 'quarantined'
-                                WHEN EXCLUDED.privacy_risk = 'scrubbed' OR sessions.privacy_risk = 'scrubbed' THEN 'scrubbed'
-                                ELSE 'clean'
+                                WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.privacy_risk
+                                ELSE sessions.privacy_risk
                             END,
                             judge = CASE
-                                WHEN sessions.llm_score IS NOT NULL THEN sessions.judge
-                                WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.judge
+                                WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.judge
                                 ELSE sessions.judge
                             END,
                             input_tokens = GREATEST(sessions.input_tokens, EXCLUDED.input_tokens),
                             output_tokens = GREATEST(sessions.output_tokens, EXCLUDED.output_tokens),
                             cache_read_tokens = GREATEST(sessions.cache_read_tokens, EXCLUDED.cache_read_tokens),
                             cache_write_tokens = GREATEST(sessions.cache_write_tokens, EXCLUDED.cache_write_tokens),
-                            estimated_sft_tokens = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.estimated_sft_tokens ELSE sessions.estimated_sft_tokens END
+                            estimated_sft_tokens = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.estimated_sft_tokens ELSE sessions.estimated_sft_tokens END
                         """,
                         {
                             "id": s.id,

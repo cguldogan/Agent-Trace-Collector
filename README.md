@@ -62,6 +62,9 @@ Raw CLI logs across 5 different agents have incompatible event schemas, missing 
 | `filters.include_subagents` | `false` | Whether to include delegated subagent trajectories |
 | `filters.has_verification` | `unset` | Set `true` to keep only trajectories with test/build/lint verification |
 | `reasoning_mode` | `"inline"` | `"inline"` (`<think>...</think>`), `"drop"`, or `"field"` (`reasoning_content`) |
+| `tool_mode` | `"native"` | `"native"` (keep per-agent tool names) or `"unified"` (canonical `bash`, `read_file`, `write_file`, `edit_file`, `grep`, `glob`, `web_search`, `web_fetch`) |
+| `split_strategy` | `"repo_grouped"` | `"repo_grouped"` (hold out whole repos for `valid.jsonl`) or `"random"` (session shuffle) |
+| `deduplicate_prefixes` | `true` | Drops shorter forked/resumed sessions whose turns are an exact prefix of a longer trajectory |
 | `student_context` | `32768` | Target student sequence length (`16384`, `32768`, `65536`, `131072`) |
 | `valid_ratio` | `0.05` | Holdout fraction written to `valid.jsonl` (`0.0` – `0.5`) |
 

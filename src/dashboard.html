@@ -474,7 +474,14 @@
           <div class="field-hint">Postgres archives raw thinking separately, so you can export both <code>drop</code> and <code>inline &lt;think&gt;</code> datasets anytime.</div>
         </div>
         <div class="field">
-          <label>Student Model Context Window <span class="tip" tabindex="0" data-tip="Scales smart tool-output truncation (35% head + key error lines + 25% tail) so giant terminal dumps don't blow past your student's --max-seq-length.">?</span></label>
+          <label>Tool Vocabulary Schema <span class="tip" tabindex="0" data-tip="'native' preserves each agent's exact tool names (Bash, exec_command, run_command). 'unified' remaps all 5 agents onto one canonical toolset (bash, read_file, write_file, edit_file, grep, glob) — higher sample efficiency when deploying into a single agent harness.">?</span></label>
+          <select id="exToolMode">
+            <option value="native" selected>native (Keep each agent's original tool names)</option>
+            <option value="unified">unified (Canonical bash / read_file / edit_file / grep / glob)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Student Model Context Window <span class="tip" tabindex="0" data-tip="Scales smart tool-output truncation (35% head + key error lines + 25% tail) to match your trainer's max_seq_length / cutoff_len.">?</span></label>
           <select id="exContext">
             <option value="16384">16,384 tokens</option>
             <option value="32768" selected>32,768 tokens</option>
@@ -483,12 +490,18 @@
           </select>
         </div>
         <div class="field">
-          <label>Validation Holdout Ratio <span class="tip" tabindex="0" data-tip="Seeded random session split between train.jsonl and valid.jsonl so mlx_lm.lora can measure validation loss without data leakage.">?</span></label>
-          <select id="exValidRatio">
-            <option value="0.05" selected>5% valid.jsonl / 95% train.jsonl</option>
-            <option value="0.10">10% valid.jsonl / 90% train.jsonl</option>
-            <option value="0">0% (all in train.jsonl)</option>
-          </select>
+          <label>Validation Holdout &amp; Split Strategy <span class="tip" tabindex="0" data-tip="Repo-Grouped holds out entire project repositories for valid.jsonl so validation loss measures generalization to unseen codebases rather than memorized repos.">?</span></label>
+          <div style="display:flex;gap:6px">
+            <select id="exValidRatio" style="width:45%">
+              <option value="0.05" selected>5% valid</option>
+              <option value="0.10">10% valid</option>
+              <option value="0">0% valid</option>
+            </select>
+            <select id="exSplitStrategy" style="width:55%">
+              <option value="repo_grouped" selected>Repo-Grouped (Unseen Repos)</option>
+              <option value="random">Random Session Shuffle</option>
+            </select>
+          </div>
         </div>
         <div class="field">
           <label>Minimum Tool Calls per Trajectory <span class="tip" tabindex="0" data-tip="Set ≥ 1 to train purely on agentic tool-using sessions (skipping plain chat Q&A with 0 tool calls).">?</span></label>
@@ -497,6 +510,7 @@
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin-bottom:14px">
         <label class="chk"><input type="checkbox" id="exExcludeQuarantined" checked onchange="previewExportCount()" /> Exclude Privacy-Quarantined Sessions (Recommended)</label>
+        <label class="chk"><input type="checkbox" id="exDedupPrefixes" checked /> Deduplicate Forked / Resumed Prefixes <span class="tip" tabindex="0" data-tip="Drops shorter forked/resumed sessions whose turn history is an exact prefix of a longer completed trajectory so early turns aren't overweighted.">?</span></label>
         <label class="chk"><input type="checkbox" id="exIncludeSub" onchange="previewExportCount()" /> Include Subagent Runs</label>
         <label class="chk"><input type="checkbox" id="exVerifOnly" onchange="previewExportCount()" /> Verified Trajectories Only</label>
       </div>
@@ -643,7 +657,8 @@
       <div style="display:flex;gap:8px;align-items:center">
         <select id="dMode" onchange="reloadDrawer()">
           <option value="archive">Archived Surrogate-Scrubbed Turns</option>
-          <option value="inline">SFT Export Preview (inline &lt;think&gt;)</option>
+          <option value="inline">SFT Export Preview (inline &lt;think&gt; • native tools)</option>
+          <option value="unified">SFT Export Preview (inline &lt;think&gt; • unified tools)</option>
           <option value="drop">SFT Export Preview (reasoning dropped)</option>
         </select>
         <button onclick="closeDrawer()">Close</button>
@@ -828,7 +843,7 @@ async function loadStats() {
       <td class="mono">#${e.id}</td>
       <td class="mono" style="font-weight:600">${esc(e.name)}</td>
       <td class="mono">${fmtNum(e.train_records)} train / ${fmtNum(e.valid_records)} valid</td>
-      <td class="mono" style="font-size:11px;color:var(--muted)">reasoning=${esc((e.options||{}).reasoning_mode||'drop')}, ctx=${fmtNum((e.options||{}).student_context||32768)}</td>
+      <td class="mono" style="font-size:11px;color:var(--muted)">reasoning=${esc((e.options||{}).reasoning_mode||'drop')}, tools=${esc((e.options||{}).tool_mode||'native')}, split=${esc((e.options||{}).split_strategy||'random')}, ctx=${fmtNum((e.options||{}).student_context||32768)}</td>
       <td class="mono" style="font-size:11px">./exports/${esc(e.name)}/</td>
       <td>
         <a href="/api/exports/${e.id}/download?file=train" style="color:var(--accent);margin-right:8px">train.jsonl</a>
@@ -927,7 +942,8 @@ async function reloadDrawer() {
   if (!activeSessionId) return;
   const mode = document.getElementById('dMode').value;
   const reasoning = mode === 'drop' ? 'drop' : 'inline';
-  const r = await fetch(`/api/sessions/${activeSessionId}?reasoning=${reasoning}`);
+  const toolMode = mode === 'unified' ? 'unified' : 'native';
+  const r = await fetch(`/api/sessions/${activeSessionId}?reasoning=${reasoning}&tool_mode=${toolMode}`);
   const data = await r.json();
   const s = data.session || {};
   document.getElementById('dTitle').textContent = s.title || s.id;
@@ -1030,6 +1046,9 @@ async function runExport() {
       name: document.getElementById('exName').value.trim(),
       filters: getBuilderFilters(),
       reasoning_mode: document.getElementById('exReasoning').value,
+      tool_mode: document.getElementById('exToolMode').value,
+      split_strategy: document.getElementById('exSplitStrategy').value,
+      deduplicate_prefixes: document.getElementById('exDedupPrefixes').checked,
       student_context: Number(document.getElementById('exContext').value),
       valid_ratio: Number(document.getElementById('exValidRatio').value),
     };
@@ -1046,7 +1065,7 @@ async function runExport() {
     box.innerHTML = `
       <div class="card" style="background:#0d1520;border-color:#238636">
         <div style="font-weight:700;color:var(--green);margin-bottom:6px">
-          ✓ Exported ${fmtNum(rep.train_records)} train + ${fmtNum(rep.valid_records)} valid trajectories (0 validation errors, zero-leak verified)
+          ✓ Exported ${fmtNum(rep.train_records)} train + ${fmtNum(rep.valid_records)} valid trajectories (tools=${esc(rep.tool_mode||'native')}, split=${esc(rep.effective_split_strategy||'random')}, ${fmtNum(rep.prefix_duplicates_dropped||0)} prefix dupes dropped, 0 leaks)
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
           Download:
