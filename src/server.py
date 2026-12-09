@@ -1,0 +1,401 @@
+"""HTTP API & Single-File Dark-Mode Dashboard Server (`agent-trace-web`)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict
+from urllib.parse import parse_qs, unquote, urlparse
+
+from .curation import DEFAULT_BASE_URL, JudgeClient
+from .db import PostgresTraceStore
+from .parsers import finalize_session
+from .sft_pipeline import export_sft_dataset, prepare_portable_record
+
+log = logging.getLogger("trace_web")
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+PORT = int(os.environ.get("PORT", "8430"))
+EXPORTS_DIR = Path(os.environ.get("EXPORTS_DIR", "/app/exports"))
+INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
+SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    return str(obj)
+
+
+def _to_json_bytes(payload: Any) -> bytes:
+    return json.dumps(payload, default=_json_default, ensure_ascii=False).encode("utf-8")
+
+
+def _parse_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).lower() in ("1", "true", "yes", "on")
+
+
+def _query_to_filters(qs: Dict[str, Any]) -> Dict[str, Any]:
+    def first(k: str, default: Any = None) -> Any:
+        v = qs.get(k)
+        return v[0] if isinstance(v, list) and v else default
+
+    filters: Dict[str, Any] = {}
+    if first("agent"):
+        filters["agent"] = first("agent")
+    if first("model"):
+        filters["model"] = first("model")
+    if first("model_prefix"):
+        filters["model_prefix"] = first("model_prefix")
+    if first("min_score") not in (None, "", "all"):
+        filters["min_score"] = int(first("min_score"))
+    if first("outcome"):
+        filters["outcome"] = first("outcome")
+    if first("task_type"):
+        filters["task_type"] = first("task_type")
+    if first("tool"):
+        filters["tool"] = first("tool")
+    if first("min_tool_calls") not in (None, ""):
+        filters["min_tool_calls"] = int(first("min_tool_calls"))
+    if first("q"):
+        filters["q"] = first("q")
+    filters["include_subagents"] = _parse_bool(first("include_subagents"), False)
+    filters["only_rescued"] = _parse_bool(first("only_rescued"), False)
+    filters["only_quarantined"] = _parse_bool(first("only_quarantined"), False)
+    filters["exclude_quarantined"] = _parse_bool(first("exclude_quarantined"), False)
+    if first("has_thinking") in ("1", "true"):
+        filters["has_thinking"] = True
+    if first("has_verification") in ("1", "true"):
+        filters["has_verification"] = True
+    return filters
+
+
+def create_handler(store: PostgresTraceStore):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _send(self, code: int, body: bytes, ctype: str = "application/json", extra_headers: Dict[str, str] | None = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(hk, hv)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, code: int, payload: Any) -> None:
+            self._send(code, _to_json_bytes(payload), "application/json; charset=utf-8")
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            try:
+                if path in ("/", "/index.html"):
+                    html_path = os.path.join(APP_DIR, "dashboard.html")
+                    with open(html_path, "rb") as fh:
+                        self._send(200, fh.read(), "text/html; charset=utf-8")
+                    return
+
+                if path == "/healthz":
+                    with store.connect() as conn:
+                        conn.execute("SELECT 1").fetchone()
+                    self._send(200, b"ok", "text/plain")
+                    return
+
+                if path == "/api/stats":
+                    self._send_json(200, store.get_dashboard_stats())
+                    return
+
+                if path == "/api/llm/config":
+                    self._send_json(200, store.get_llm_config(mask_secret=True))
+                    return
+
+                if path == "/api/llm/models":
+                    cfg = store.get_llm_config(mask_secret=False)
+                    models = JudgeClient.from_config(cfg).list_models()
+                    self._send_json(200, {"models": models, "active_model": cfg.get("model")})
+                    return
+
+                if path == "/api/sessions":
+                    filters = _query_to_filters(qs)
+                    limit = min(500, max(1, int((qs.get("limit") or ["100"])[0])))
+                    offset = max(0, int((qs.get("offset") or ["0"])[0]))
+                    self._send_json(200, store.list_sessions(filters, limit=limit, offset=offset))
+                    return
+
+                if path.startswith("/api/sessions/"):
+                    sid = unquote(path[len("/api/sessions/") :])
+                    row = store.get_session(sid)
+                    if not row:
+                        self._send_json(404, {"error": "session not found"})
+                        return
+                    reasoning = (qs.get("reasoning") or ["inline"])[0]
+                    sft_preview, sft_errors = prepare_portable_record(row, reasoning_mode=reasoning)
+                    self._send_json(200, {
+                        "session": row,
+                        "sft_preview": sft_preview,
+                        "sft_validation_errors": sft_errors,
+                    })
+                    return
+
+                if path.startswith("/api/exports/") and path.endswith("/download"):
+                    parts = path.strip("/").split("/")
+                    run_id = int(parts[2])
+                    which = (qs.get("file") or ["train"])[0]
+                    run = store.get_export_run(run_id)
+                    if not run:
+                        self._send_json(404, {"error": "export run not found"})
+                        return
+                    fname_map = {"train": "train.jsonl", "valid": "valid.jsonl", "report": "report.json"}
+                    fname = fname_map.get(which, "train.jsonl")
+                    fpath = Path(run["output_dir"]) / fname
+                    if not fpath.is_file():
+                        self._send_json(404, {"error": f"{fname} not found on disk"})
+                        return
+                    data = fpath.read_bytes()
+                    dl_name = f"{run['name']}-{fname}"
+                    self._send(
+                        200,
+                        data,
+                        "application/octet-stream",
+                        {"Content-Disposition": f'attachment; filename="{dl_name}"'},
+                    )
+                    return
+
+                self._send_json(404, {"error": "not found"})
+            except Exception as exc:
+                log.exception("GET %s failed: %s", path, exc)
+                self._send_json(500, {"error": str(exc)})
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                length = 0
+            raw_body = self.rfile.read(length) if length > 0 else b""
+
+            try:
+                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                if not isinstance(body, dict):
+                    raise ValueError("JSON body must be an object")
+            except Exception as exc:
+                self._send_json(400, {"error": f"invalid JSON body: {exc}"})
+                return
+
+            try:
+                if path in ("/api/wake", "/api/refresh"):
+                    reason = "force_scan" if body.get("force") else "manual_scan"
+                    store.notify_wake(reason=reason)
+                    self._send_json(200, {"ok": True, "notified": reason})
+                    return
+
+                if path == "/api/worker/config":
+                    interval = int(body.get("scan_interval_sec") or 3600)
+                    saved = store.set_scan_interval(interval)
+                    self._send_json(200, {"ok": True, "scan_interval_sec": saved})
+                    return
+
+                if path == "/api/llm/config":
+                    saved_cfg = store.set_llm_config(body)
+                    self._send_json(200, {"ok": True, "llm_config": saved_cfg})
+                    return
+
+                if path == "/api/llm/models":
+                    stored = store.get_llm_config(mask_secret=False)
+                    merged = {
+                        **stored,
+                        "base_url": body.get("base_url") or stored["base_url"],
+                        "api_key": body.get("api_key") if (isinstance(body.get("api_key"), str) and body["api_key"].strip()) else stored["api_key"],
+                    }
+                    models = JudgeClient.from_config(merged).list_models()
+                    self._send_json(200, {"ok": True, "models": models})
+                    return
+
+                if path == "/api/llm/test":
+                    stored = store.get_llm_config(mask_secret=False)
+                    merged = {
+                        **stored,
+                        **{k: v for k, v in body.items() if v is not None and k != "api_key"},
+                        "api_key": body.get("api_key") if (isinstance(body.get("api_key"), str) and body["api_key"].strip()) else stored["api_key"],
+                    }
+                    res = JudgeClient.from_config(merged).test_connection()
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/llm/run":
+                    if body.get("config") and isinstance(body["config"], dict):
+                        store.set_llm_config(body["config"])
+                    store.notify_wake(reason="run_llm_judge")
+                    self._send_json(200, {"ok": True, "notified": "run_llm_judge"})
+                    return
+
+                if path == "/api/privacy/auto-scrub":
+                    store.notify_wake(reason="auto_scrub_quarantined")
+                    self._send_json(200, {"ok": True, "notified": "auto_scrub_quarantined"})
+                    return
+
+                if path.startswith("/api/sessions/") and path.endswith("/privacy"):
+                    sid = unquote(path[len("/api/sessions/") : -len("/privacy")])
+                    approved = bool(body.get("approved", False))
+                    ok = store.set_privacy_approval(sid, approved)
+                    if not ok:
+                        self._send_json(404, {"error": "session not found"})
+                        return
+                    self._send_json(200, {"ok": True, "id": sid, "privacy_approved": approved})
+                    return
+
+                if path == "/api/export":
+                    filters = body.get("filters") if isinstance(body.get("filters"), dict) else {}
+                    # Exclude quarantined sessions by default unless user explicitly unchecked it
+                    if "exclude_quarantined" not in filters:
+                        filters["exclude_quarantined"] = True
+                    reasoning = str(body.get("reasoning_mode") or "drop")
+                    if reasoning not in ("drop", "inline", "field"):
+                        reasoning = "drop"
+                    student_context = int(body.get("student_context") or 32768)
+                    valid_ratio = float(body.get("valid_ratio") if body.get("valid_ratio") is not None else 0.05)
+                    seed = int(body.get("seed") or 42)
+                    system_prompt = body.get("system_prompt") or None
+
+                    ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                    raw_name = str(body.get("name") or f"sft-{ts_slug}").strip()
+                    safe_name = SAFE_NAME_RE.sub("-", raw_name).strip("-") or f"sft-{ts_slug}"
+                    out_dir = EXPORTS_DIR / safe_name
+
+                    rows = store.fetch_sessions_for_export(filters)
+                    report = export_sft_dataset(
+                        rows,
+                        output_dir=out_dir,
+                        reasoning_mode=reasoning,
+                        student_context=student_context,
+                        valid_ratio=valid_ratio,
+                        seed=seed,
+                        system_prompt=system_prompt,
+                    )
+                    run_row = store.record_export_run(
+                        name=safe_name,
+                        filters=filters,
+                        options={
+                            "reasoning_mode": reasoning,
+                            "student_context": student_context,
+                            "valid_ratio": valid_ratio,
+                            "seed": seed,
+                        },
+                        report=report,
+                        output_dir=str(out_dir),
+                    )
+                    self._send_json(200, {"ok": True, "export_run": run_row, "report": report})
+                    return
+
+                if path == "/api/judge":
+                    filters = body.get("filters") if isinstance(body.get("filters"), dict) else {}
+                    limit = min(100, max(1, int(body.get("limit") or 20)))
+                    client = JudgeClient(
+                        base_url=str(body.get("base_url") or DEFAULT_BASE_URL),
+                        model=str(body.get("model") or "qwen3-coder-30b"),
+                        api_key=body.get("api_key") or os.environ.get("LITELLM_MASTER_KEY") or os.environ.get("OPENAI_API_KEY"),
+                    )
+                    rows = store.fetch_sessions_for_export(filters, limit=limit)
+                    scored = 0
+                    failed = 0
+                    for r in rows:
+                        try:
+                            verdict = client.judge_messages(
+                                r["messages"],
+                                tool_error_count=int((r.get("metadata") or {}).get("tool_error_count") or 0),
+                            )
+                            if verdict:
+                                store.save_llm_verdict(r["id"], verdict)
+                                scored += 1
+                            else:
+                                failed += 1
+                        except Exception as jexc:
+                            log.warning("LLM judge failed for %s: %s", r["id"], jexc)
+                            failed += 1
+                    self._send_json(200, {"ok": True, "scored": scored, "failed": failed})
+                    return
+
+                if path == "/api/ingest":
+                    if not INGEST_TOKEN:
+                        self._send_json(403, {"error": "ingest disabled: set INGEST_TOKEN"})
+                        return
+                    auth = self.headers.get("Authorization", "")
+                    if auth != f"Bearer {INGEST_TOKEN}":
+                        self._send_json(401, {"error": "unauthorized"})
+                        return
+                    incoming = body.get("sessions") or []
+                    if not isinstance(incoming, list):
+                        raise ValueError("sessions must be an array")
+                    accepted = 0
+                    for item in incoming:
+                        if not isinstance(item, dict):
+                            continue
+                        agent = str(item.get("agent") or "remote")
+                        raw_sid = str(item.get("raw_session_id") or item.get("session_id") or "")
+                        msgs = item.get("messages") or []
+                        if not raw_sid or not isinstance(msgs, list):
+                            continue
+                        norm = finalize_session(
+                            agent=agent,
+                            raw_session_id=raw_sid,
+                            source_key=f"remote:{agent}:{raw_sid}",
+                            raw_messages=msgs,
+                            is_subagent=bool(item.get("is_subagent", False)),
+                            raw_cwd=str(item.get("cwd") or ""),
+                            raw_title=str(item.get("title") or ""),
+                            models_counter={str(item.get("model") or "unknown"): 1},
+                            started_at=item.get("started_at"),
+                            updated_at=item.get("updated_at"),
+                            input_tokens=int(item.get("input_tokens") or 0),
+                            output_tokens=int(item.get("output_tokens") or 0),
+                        )
+                        if norm:
+                            store.upsert_source_and_sessions(
+                                source_key=norm.source_key,
+                                agent=agent,
+                                mtime_ns=int(datetime.now(timezone.utc).timestamp() * 1e9),
+                                size_bytes=len(json.dumps(msgs)),
+                                sessions=[norm],
+                            )
+                            accepted += 1
+                    self._send_json(200, {"ok": True, "accepted": accepted})
+                    return
+
+                self._send_json(404, {"error": "not found"})
+            except Exception as exc:
+                log.exception("POST %s failed: %s", path, exc)
+                self._send_json(500, {"error": str(exc)})
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+    return Handler
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    store = PostgresTraceStore()
+    store.init_schema(default_interval_sec=int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), create_handler(store))
+    log.info("agent-trace-web listening on http://0.0.0.0:%d", PORT)
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

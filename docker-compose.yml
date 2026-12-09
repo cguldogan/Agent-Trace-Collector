@@ -1,0 +1,88 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: agent-trace-db
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5433:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-traces}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-traces_local_pw}
+      POSTGRES_DB: ${POSTGRES_DB:-agent_traces}
+    volumes:
+      - agent-trace-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-traces} -d ${POSTGRES_DB:-agent_traces}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    build: .
+    image: agent-trace-collector:latest
+    container_name: agent-trace-worker
+    command: ["python3", "-m", "src.worker"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-traces}:${POSTGRES_PASSWORD:-traces_local_pw}@db:5432/${POSTGRES_DB:-agent_traces}
+      HOST_HOME: ${HOME}
+      HOST_USER: ${USER}
+      REDACT_SALT: ${REDACT_SALT:-local-sft-surrogate-salt}
+      SCAN_INTERVAL_SEC: ${SCAN_INTERVAL_SEC:-3600}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-3}
+      TRACE_IGNORE_PROJECTS: ${TRACE_IGNORE_PROJECTS:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:4000/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-GLM-5.3-Flash-EXL3}
+      CLAUDE_DIR: /traces/claude
+      CODEX_DIR: /traces/codex
+      OPENCODE_DIR: /traces/opencode
+      OMP_DIR: /traces/omp
+      ANTIGRAVITY_DIR: /traces/antigravity
+    volumes:
+      - ${HOME}/.claude/projects:/traces/claude:ro
+      - ${HOME}/.codex:/traces/codex:ro
+      - ${HOME}/.local/share/opencode:/traces/opencode:ro
+      - ${HOME}/.omp:/traces/omp:ro
+      - ${HOME}/.gemini/antigravity-cli/brain:/traces/antigravity:ro
+    healthcheck:
+      test: ["CMD", "python3", "-m", "src.worker", "--check-heartbeat"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+
+  web:
+    image: agent-trace-collector:latest
+    pull_policy: never
+    container_name: agent-trace-web
+    command: ["python3", "-m", "src.server"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${BIND_HOST:-0.0.0.0}:8430:8430"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-traces}:${POSTGRES_PASSWORD:-traces_local_pw}@db:5432/${POSTGRES_DB:-agent_traces}
+      INGEST_TOKEN: ${INGEST_TOKEN:?set INGEST_TOKEN in .env}
+      HOST_HOME: ${HOME}
+      HOST_USER: ${USER}
+      REDACT_SALT: ${REDACT_SALT:-local-sft-surrogate-salt}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:4000/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-GLM-5.3-Flash-EXL3}
+      PORT: 8430
+      EXPORTS_DIR: /app/exports
+    volumes:
+      - ./exports:/app/exports
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8430/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  agent-trace-pgdata:

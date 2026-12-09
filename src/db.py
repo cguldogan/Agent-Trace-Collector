@@ -1,0 +1,1035 @@
+"""PostgreSQL 16 (`JSONB`) storage layer with anti-deletion tombstoning and monotonic anti-truncation upserts."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from .curation import JUDGE_SYSTEM
+from .parsers import NormalizedSession
+from .privacy import apply_llm_pii_replacements
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS worker_config (
+    key TEXT PRIMARY KEY,
+    value JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS worker_heartbeats (
+    worker_id TEXT PRIMARY KEY,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    scan_interval_sec INT NOT NULL DEFAULT 3600,
+    next_scan_at TIMESTAMPTZ,
+    mode TEXT NOT NULL DEFAULT 'idle',
+    current_agent TEXT,
+    cycles_completed BIGINT NOT NULL DEFAULT 0,
+    files_ingested BIGINT NOT NULL DEFAULT 0,
+    sessions_upserted BIGINT NOT NULL DEFAULT 0,
+    files_rescued BIGINT NOT NULL DEFAULT 0,
+    last_cycle_ms INT NOT NULL DEFAULT 0,
+    last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ingest_sources (
+    source_key TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    mtime_ns BIGINT NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    session_count INT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_scanned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_on_host_at TIMESTAMPTZ,
+    last_error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_ingest_sources_agent_status ON ingest_sources (agent, status);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    raw_session_id TEXT NOT NULL,
+    parent_session_id TEXT,
+    is_subagent BOOLEAN NOT NULL DEFAULT FALSE,
+    source_key TEXT,
+    source_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+    source_deleted_at TIMESTAMPTZ,
+    project TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    primary_model TEXT NOT NULL DEFAULT 'unknown',
+    models_used JSONB NOT NULL DEFAULT '[]'::jsonb,
+    started_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ,
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    message_count INT NOT NULL DEFAULT 0,
+    user_turn_count INT NOT NULL DEFAULT 0,
+    assistant_turn_count INT NOT NULL DEFAULT 0,
+    tool_call_count INT NOT NULL DEFAULT 0,
+    tool_success_count INT NOT NULL DEFAULT 0,
+    tool_error_count INT NOT NULL DEFAULT 0,
+    has_thinking BOOLEAN NOT NULL DEFAULT FALSE,
+    has_verification BOOLEAN NOT NULL DEFAULT FALSE,
+    outcome TEXT NOT NULL DEFAULT 'unknown',
+    heuristic_score SMALLINT NOT NULL DEFAULT 3,
+    llm_score SMALLINT,
+    effective_score SMALLINT GENERATED ALWAYS AS (COALESCE(llm_score, heuristic_score)) STORED,
+    privacy_quarantine BOOLEAN NOT NULL DEFAULT FALSE,
+    privacy_approved BOOLEAN NOT NULL DEFAULT FALSE,
+    privacy_risk TEXT NOT NULL DEFAULT 'clean',
+    judged_by_model TEXT,
+    judged_at TIMESTAMPTZ,
+    task_type TEXT,
+    difficulty TEXT,
+    llm_pii_clean BOOLEAN,
+    llm_pii_findings JSONB NOT NULL DEFAULT '[]'::jsonb,
+    judge JSONB NOT NULL DEFAULT '{}'::jsonb,
+    input_tokens BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0,
+    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+    cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+    estimated_sft_tokens INT NOT NULL DEFAULT 0,
+    tools_used JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tool_definitions JSONB NOT NULL DEFAULT '[]'::jsonb,
+    messages JSONB NOT NULL DEFAULT '[]'::jsonb,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_filter
+    ON sessions (agent, primary_model, effective_score DESC, is_subagent, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_rescued ON sessions (source_deleted) WHERE source_deleted = TRUE;
+CREATE INDEX IF NOT EXISTS idx_sessions_privacy ON sessions (privacy_quarantine, privacy_approved);
+CREATE INDEX IF NOT EXISTS idx_sessions_tools_gin ON sessions USING GIN (tools_used);
+CREATE INDEX IF NOT EXISTS idx_sessions_meta_gin ON sessions USING GIN (metadata);
+CREATE INDEX IF NOT EXISTS idx_sessions_fts ON sessions
+    USING GIN (to_tsvector('english', coalesce(title, '') || ' ' || coalesce(project, '')));
+
+CREATE TABLE IF NOT EXISTS export_runs (
+    id BIGSERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    filters JSONB NOT NULL DEFAULT '{}'::jsonb,
+    options JSONB NOT NULL DEFAULT '{}'::jsonb,
+    train_records INT NOT NULL DEFAULT 0,
+    valid_records INT NOT NULL DEFAULT 0,
+    rejected_records INT NOT NULL DEFAULT 0,
+    output_dir TEXT NOT NULL,
+    report JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS judged_by_model TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS judged_at TIMESTAMPTZ;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_type TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS difficulty TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS llm_pii_clean BOOLEAN;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS llm_pii_findings JSONB NOT NULL DEFAULT '[]'::jsonb;
+"""
+
+
+def default_llm_config() -> Dict[str, Any]:
+    return {
+        "enabled": True,
+        "base_url": os.environ.get("LLM_BASE_URL", "http://host.docker.internal:4000/v1"),
+        "api_key": os.environ.get("LLM_API_KEY", ""),
+        "model": os.environ.get("LLM_MODEL", "GLM-5.3-Flash-EXL3"),
+        "reasoning_effort": "low",
+        "max_input_chars": 24000,
+        "concurrency": 2,
+        "batch_size": 25,
+        "enable_pii_audit": True,
+        "auto_scrub_pii": True,
+        "quarantine_on_llm_pii": True,
+        "rejudge_outdated_models": False,
+        "include_subagents": False,
+        "system_prompt": JUDGE_SYSTEM,
+    }
+
+
+def mask_llm_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(cfg)
+    key = str(out.get("api_key") or "")
+    out["has_api_key"] = bool(key)
+    if len(key) > 8:
+        out["api_key_preview"] = f"{key[:5]}...{key[-4:]}"
+    elif key:
+        out["api_key_preview"] = "***"
+    else:
+        out["api_key_preview"] = "(none)"
+    out["api_key"] = ""
+    out["system_prompt"] = str(out.get("system_prompt") or "").strip() or JUDGE_SYSTEM
+    out["default_system_prompt"] = JUDGE_SYSTEM
+    out["is_custom_prompt"] = out["system_prompt"] != JUDGE_SYSTEM
+    return out
+
+
+def _import_psycopg():
+    import psycopg
+    from psycopg.rows import dict_row
+    from psycopg.types.json import Jsonb
+
+    return psycopg, dict_row, Jsonb
+
+
+class PostgresTraceStore:
+    """Production PostgreSQL 16 JSONB repository."""
+
+    def __init__(self, database_url: Optional[str] = None):
+        self.database_url = database_url or os.environ["DATABASE_URL"]
+        self._psycopg, self._dict_row, self._Jsonb = _import_psycopg()
+
+    def connect(self, autocommit: bool = False):
+        return self._psycopg.connect(
+            self.database_url,
+            autocommit=autocommit,
+            row_factory=self._dict_row,
+        )
+
+    def init_schema(self, default_interval_sec: int = 3600) -> None:
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(SCHEMA_SQL)
+                cur.execute(
+                    """
+                    INSERT INTO worker_config (key, value, updated_at)
+                    VALUES ('scan_interval_sec', %s, NOW())
+                    ON CONFLICT (key) DO NOTHING
+                    """,
+                    (self._Jsonb(int(default_interval_sec)),),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO worker_config (key, value, updated_at)
+                    VALUES ('llm_config', %s, NOW())
+                    ON CONFLICT (key) DO NOTHING
+                    """,
+                    (self._Jsonb(default_llm_config()),),
+                )
+            conn.commit()
+
+    def get_llm_config(self, mask_secret: bool = False) -> Dict[str, Any]:
+        cfg = default_llm_config()
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM worker_config WHERE key = 'llm_config'"
+            ).fetchone()
+            if row and isinstance(row["value"], dict):
+                cfg.update(row["value"])
+        return mask_llm_config(cfg) if mask_secret else cfg
+
+    def set_llm_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        cur = self.get_llm_config(mask_secret=False)
+        for k in (
+            "enabled", "base_url", "model", "reasoning_effort",
+            "max_input_chars", "concurrency", "batch_size",
+            "enable_pii_audit", "auto_scrub_pii", "quarantine_on_llm_pii",
+            "rejudge_outdated_models", "include_subagents",
+        ):
+            if k in patch and patch[k] is not None:
+                cur[k] = patch[k]
+        # Preserve stored api_key unless a non-empty new key (or explicit clear_api_key) was supplied
+        if patch.get("clear_api_key"):
+            cur["api_key"] = ""
+        elif isinstance(patch.get("api_key"), str) and patch["api_key"].strip():
+            cur["api_key"] = patch["api_key"].strip()
+
+        cur["enabled"] = bool(cur["enabled"])
+        cur["base_url"] = str(cur["base_url"]).strip().rstrip("/")
+        cur["model"] = str(cur["model"]).strip()
+        cur["reasoning_effort"] = str(cur.get("reasoning_effort") or "low")
+        cur["max_input_chars"] = max(2000, min(400000, int(cur.get("max_input_chars") or 24000)))
+        cur["concurrency"] = max(1, min(8, int(cur.get("concurrency") or 2)))
+        cur["batch_size"] = max(1, min(500, int(cur.get("batch_size") or 25)))
+        cur["enable_pii_audit"] = bool(cur.get("enable_pii_audit", True))
+        cur["auto_scrub_pii"] = bool(cur.get("auto_scrub_pii", True))
+        cur["quarantine_on_llm_pii"] = bool(cur.get("quarantine_on_llm_pii", True))
+        cur["rejudge_outdated_models"] = bool(cur.get("rejudge_outdated_models", False))
+        cur["include_subagents"] = bool(cur.get("include_subagents", False))
+        if patch.get("reset_system_prompt"):
+            cur["system_prompt"] = JUDGE_SYSTEM
+        elif "system_prompt" in patch:
+            raw_sp = str(patch.get("system_prompt") or "").strip()
+            cur["system_prompt"] = raw_sp[:16000] if raw_sp else JUDGE_SYSTEM
+        else:
+            cur["system_prompt"] = str(cur.get("system_prompt") or "").strip() or JUDGE_SYSTEM
+
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO worker_config (key, value, updated_at)
+                VALUES ('llm_config', %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                """,
+                (self._Jsonb(cur),),
+            )
+            conn.execute("SELECT pg_notify('trace_scan_wake', 'config_updated')")
+            conn.commit()
+        return mask_llm_config(cur)
+
+    def get_scan_interval(self, fallback: int = 3600) -> int:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM worker_config WHERE key = 'scan_interval_sec'"
+            ).fetchone()
+            if row and isinstance(row["value"], int) and row["value"] >= 60:
+                return int(row["value"])
+        return fallback
+
+    def set_scan_interval(self, interval_sec: int) -> int:
+        clamped = max(60, min(86400 * 7, int(interval_sec)))
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO worker_config (key, value, updated_at)
+                VALUES ('scan_interval_sec', %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                """,
+                (self._Jsonb(clamped),),
+            )
+            conn.execute("SELECT pg_notify('trace_scan_wake', 'config_updated')")
+            conn.commit()
+        return clamped
+
+    def notify_wake(self, reason: str = "manual_scan") -> None:
+        with self.connect(autocommit=True) as conn:
+            conn.execute("SELECT pg_notify('trace_scan_wake', %s)", (reason,))
+
+    def load_source_signatures(self, agent: Optional[str] = None) -> Dict[str, Tuple[int, int, str]]:
+        sql = "SELECT source_key, mtime_ns, size_bytes, status FROM ingest_sources"
+        params: Tuple[Any, ...] = ()
+        if agent:
+            sql += " WHERE agent = %s"
+            params = (agent,)
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return {
+            r["source_key"]: (int(r["mtime_ns"]), int(r["size_bytes"]), str(r["status"]))
+            for r in rows
+        }
+
+    def upsert_source_and_sessions(
+        self,
+        *,
+        source_key: str,
+        agent: str,
+        mtime_ns: int,
+        size_bytes: int,
+        sessions: Sequence[NormalizedSession],
+        error: Optional[str] = None,
+    ) -> int:
+        """Atomically upsert all extracted sessions for a source file with monotonic anti-truncation protection."""
+        Jsonb = self._Jsonb
+        upserted = 0
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                for s in sessions:
+                    cur.execute(
+                        """
+                        INSERT INTO sessions (
+                            id, agent, raw_session_id, parent_session_id, is_subagent,
+                            source_key, source_deleted, source_deleted_at,
+                            project, cwd, title, primary_model, models_used,
+                            started_at, updated_at, ingested_at,
+                            message_count, user_turn_count, assistant_turn_count,
+                            tool_call_count, tool_success_count, tool_error_count,
+                            has_thinking, has_verification, outcome, heuristic_score,
+                            privacy_quarantine, privacy_risk, judge,
+                            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                            estimated_sft_tokens, tools_used, tool_definitions, messages, metadata
+                        ) VALUES (
+                            %(id)s, %(agent)s, %(raw_session_id)s, %(parent_session_id)s, %(is_subagent)s,
+                            %(source_key)s, FALSE, NULL,
+                            %(project)s, %(cwd)s, %(title)s, %(primary_model)s, %(models_used)s,
+                            %(started_at)s, %(updated_at)s, NOW(),
+                            %(message_count)s, %(user_turn_count)s, %(assistant_turn_count)s,
+                            %(tool_call_count)s, %(tool_success_count)s, %(tool_error_count)s,
+                            %(has_thinking)s, %(has_verification)s, %(outcome)s, %(heuristic_score)s,
+                            %(privacy_quarantine)s, %(privacy_risk)s, %(judge)s,
+                            %(input_tokens)s, %(output_tokens)s, %(cache_read_tokens)s, %(cache_write_tokens)s,
+                            %(estimated_sft_tokens)s, %(tools_used)s, %(tool_definitions)s, %(messages)s, %(metadata)s
+                        )
+                        ON CONFLICT (id) DO UPDATE SET
+                            source_key = COALESCE(EXCLUDED.source_key, sessions.source_key),
+                            source_deleted = FALSE,
+                            source_deleted_at = NULL,
+                            project = CASE WHEN EXCLUDED.project <> '' THEN EXCLUDED.project ELSE sessions.project END,
+                            title = CASE WHEN EXCLUDED.message_count >= sessions.message_count AND EXCLUDED.title <> '' THEN EXCLUDED.title ELSE sessions.title END,
+                            primary_model = CASE WHEN EXCLUDED.primary_model <> 'unknown' THEN EXCLUDED.primary_model ELSE sessions.primary_model END,
+                            models_used = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.models_used ELSE sessions.models_used END,
+                            updated_at = GREATEST(sessions.updated_at, EXCLUDED.updated_at),
+                            ingested_at = NOW(),
+                            -- Monotonic anti-truncation guard: never overwrite a richer stored trajectory with fewer turns!
+                            messages = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.messages ELSE sessions.messages END,
+                            tool_definitions = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.tool_definitions ELSE sessions.tool_definitions END,
+                            tools_used = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.tools_used ELSE sessions.tools_used END,
+                            metadata = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.metadata ELSE sessions.metadata END,
+                            message_count = GREATEST(sessions.message_count, EXCLUDED.message_count),
+                            user_turn_count = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.user_turn_count ELSE sessions.user_turn_count END,
+                            assistant_turn_count = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.assistant_turn_count ELSE sessions.assistant_turn_count END,
+                            tool_call_count = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.tool_call_count ELSE sessions.tool_call_count END,
+                            tool_success_count = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.tool_success_count ELSE sessions.tool_success_count END,
+                            tool_error_count = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.tool_error_count ELSE sessions.tool_error_count END,
+                            has_thinking = sessions.has_thinking OR EXCLUDED.has_thinking,
+                            has_verification = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.has_verification ELSE sessions.has_verification END,
+                            outcome = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.outcome ELSE sessions.outcome END,
+                            heuristic_score = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.heuristic_score ELSE sessions.heuristic_score END,
+                            privacy_quarantine = EXCLUDED.privacy_quarantine OR COALESCE(sessions.llm_pii_clean = FALSE, FALSE),
+                            privacy_risk = CASE
+                                WHEN EXCLUDED.privacy_quarantine OR COALESCE(sessions.llm_pii_clean = FALSE, FALSE) THEN 'quarantined'
+                                WHEN EXCLUDED.privacy_risk = 'scrubbed' OR sessions.privacy_risk = 'scrubbed' THEN 'scrubbed'
+                                ELSE 'clean'
+                            END,
+                            judge = CASE
+                                WHEN sessions.llm_score IS NOT NULL THEN sessions.judge
+                                WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.judge
+                                ELSE sessions.judge
+                            END,
+                            input_tokens = GREATEST(sessions.input_tokens, EXCLUDED.input_tokens),
+                            output_tokens = GREATEST(sessions.output_tokens, EXCLUDED.output_tokens),
+                            cache_read_tokens = GREATEST(sessions.cache_read_tokens, EXCLUDED.cache_read_tokens),
+                            cache_write_tokens = GREATEST(sessions.cache_write_tokens, EXCLUDED.cache_write_tokens),
+                            estimated_sft_tokens = CASE WHEN EXCLUDED.message_count >= sessions.message_count THEN EXCLUDED.estimated_sft_tokens ELSE sessions.estimated_sft_tokens END
+                        """,
+                        {
+                            "id": s.id,
+                            "agent": s.agent,
+                            "raw_session_id": s.raw_session_id,
+                            "parent_session_id": s.parent_session_id,
+                            "is_subagent": s.is_subagent,
+                            "source_key": s.source_key,
+                            "project": s.project,
+                            "cwd": s.cwd,
+                            "title": s.title,
+                            "primary_model": s.primary_model,
+                            "models_used": Jsonb(s.models_used),
+                            "started_at": s.started_at,
+                            "updated_at": s.updated_at,
+                            "message_count": s.message_count,
+                            "user_turn_count": s.user_turn_count,
+                            "assistant_turn_count": s.assistant_turn_count,
+                            "tool_call_count": s.tool_call_count,
+                            "tool_success_count": s.tool_success_count,
+                            "tool_error_count": s.tool_error_count,
+                            "has_thinking": s.has_thinking,
+                            "has_verification": s.has_verification,
+                            "outcome": s.outcome,
+                            "heuristic_score": s.heuristic_score,
+                            "privacy_quarantine": s.privacy_quarantine,
+                            "privacy_risk": s.privacy_risk,
+                            "judge": Jsonb(s.judge),
+                            "input_tokens": s.input_tokens,
+                            "output_tokens": s.output_tokens,
+                            "cache_read_tokens": s.cache_read_tokens,
+                            "cache_write_tokens": s.cache_write_tokens,
+                            "estimated_sft_tokens": s.estimated_sft_tokens,
+                            "tools_used": Jsonb(s.tools_used),
+                            "tool_definitions": Jsonb(s.tool_definitions),
+                            "messages": Jsonb(s.messages),
+                            "metadata": Jsonb(s.metadata),
+                        },
+                    )
+                    upserted += 1
+
+                cur.execute(
+                    """
+                    INSERT INTO ingest_sources (
+                        source_key, agent, mtime_ns, size_bytes, session_count,
+                        status, first_seen_at, last_scanned_at, deleted_on_host_at, last_error
+                    ) VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s, NOW(), NOW(), NULL, %s
+                    )
+                    ON CONFLICT (source_key) DO UPDATE SET
+                        mtime_ns = EXCLUDED.mtime_ns,
+                        size_bytes = EXCLUDED.size_bytes,
+                        session_count = EXCLUDED.session_count,
+                        status = EXCLUDED.status,
+                        last_scanned_at = NOW(),
+                        deleted_on_host_at = NULL,
+                        last_error = EXCLUDED.last_error
+                    """,
+                    (
+                        source_key,
+                        agent,
+                        int(mtime_ns),
+                        int(size_bytes),
+                        len(sessions),
+                        "error" if error else "active",
+                        error,
+                    ),
+                )
+            conn.commit()
+        return upserted
+
+    def mark_missing_sources_deleted(self, agent: str, seen_keys: Set[str]) -> int:
+        """Never-delete tombstone rule: when host files disappear, mark them rescued in Postgres."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT source_key FROM ingest_sources WHERE agent = %s AND status = 'active'",
+                (agent,),
+            ).fetchall()
+            missing = [r["source_key"] for r in rows if r["source_key"] not in seen_keys]
+            if not missing:
+                return 0
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE ingest_sources
+                    SET status = 'deleted_on_host',
+                        deleted_on_host_at = COALESCE(deleted_on_host_at, NOW()),
+                        last_scanned_at = NOW()
+                    WHERE source_key = ANY(%s)
+                    """,
+                    (missing,),
+                )
+                cur.execute(
+                    """
+                    UPDATE sessions
+                    SET source_deleted = TRUE,
+                        source_deleted_at = COALESCE(source_deleted_at, NOW())
+                    WHERE source_key = ANY(%s)
+                    """,
+                    (missing,),
+                )
+            conn.commit()
+            return len(missing)
+
+    def update_heartbeat(
+        self,
+        *,
+        worker_id: str = "primary",
+        scan_interval_sec: int = 3600,
+        next_scan_at: Optional[datetime] = None,
+        mode: str = "idle",
+        current_agent: Optional[str] = None,
+        cycles_delta: int = 0,
+        files_ingested_delta: int = 0,
+        sessions_upserted_delta: int = 0,
+        files_rescued_delta: int = 0,
+        last_cycle_ms: Optional[int] = None,
+        last_error: Optional[str] = None,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO worker_heartbeats (
+                    worker_id, started_at, last_heartbeat_at, scan_interval_sec, next_scan_at,
+                    mode, current_agent, cycles_completed, files_ingested, sessions_upserted,
+                    files_rescued, last_cycle_ms, last_error
+                ) VALUES (
+                    %s, NOW(), NOW(), %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, COALESCE(%s, 0), %s
+                )
+                ON CONFLICT (worker_id) DO UPDATE SET
+                    last_heartbeat_at = NOW(),
+                    scan_interval_sec = EXCLUDED.scan_interval_sec,
+                    next_scan_at = COALESCE(EXCLUDED.next_scan_at, worker_heartbeats.next_scan_at),
+                    mode = EXCLUDED.mode,
+                    current_agent = EXCLUDED.current_agent,
+                    cycles_completed = worker_heartbeats.cycles_completed + %s,
+                    files_ingested = worker_heartbeats.files_ingested + %s,
+                    sessions_upserted = worker_heartbeats.sessions_upserted + %s,
+                    files_rescued = worker_heartbeats.files_rescued + %s,
+                    last_cycle_ms = COALESCE(%s, worker_heartbeats.last_cycle_ms),
+                    last_error = %s
+                """,
+                (
+                    worker_id,
+                    scan_interval_sec,
+                    next_scan_at,
+                    mode,
+                    current_agent,
+                    cycles_delta,
+                    files_ingested_delta,
+                    sessions_upserted_delta,
+                    files_rescued_delta,
+                    last_cycle_ms,
+                    last_error,
+                    cycles_delta,
+                    files_ingested_delta,
+                    sessions_upserted_delta,
+                    files_rescued_delta,
+                    last_cycle_ms,
+                    last_error,
+                ),
+            )
+            conn.commit()
+
+    def check_worker_healthy(self, max_age_sec: int = 180) -> bool:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT (last_heartbeat_at > NOW() - (%s * INTERVAL '1 second')) AS ok
+                FROM worker_heartbeats
+                WHERE worker_id = 'primary'
+                """,
+                (max_age_sec,),
+            ).fetchone()
+            return bool(row and row["ok"])
+
+    def _build_session_where(self, filters: Dict[str, Any]) -> Tuple[str, List[Any]]:
+        clauses: List[str] = ["1=1"]
+        params: List[Any] = []
+
+        agents = filters.get("agents") or ([filters["agent"]] if filters.get("agent") else [])
+        agents = [a for a in agents if a and a != "all"]
+        if agents:
+            clauses.append("agent = ANY(%s)")
+            params.append(agents)
+
+        models = filters.get("models") or ([filters["model"]] if filters.get("model") else [])
+        models = [m for m in models if m and m != "all"]
+        if models:
+            clauses.append("primary_model = ANY(%s)")
+            params.append(models)
+
+        if filters.get("model_prefix"):
+            clauses.append("primary_model ILIKE %s")
+            params.append(str(filters["model_prefix"]) + "%")
+
+        min_score = filters.get("min_score")
+        if min_score is not None and str(min_score) != "":
+            clauses.append("effective_score >= %s")
+            params.append(int(min_score))
+
+        outcome = filters.get("outcome")
+        if outcome and outcome != "all":
+            clauses.append("outcome = %s")
+            params.append(str(outcome))
+
+        task_type = filters.get("task_type")
+        if task_type and task_type != "all":
+            clauses.append("task_type = %s")
+            params.append(str(task_type))
+
+        if not filters.get("include_subagents", False):
+            clauses.append("is_subagent = FALSE")
+
+        if filters.get("only_rescued"):
+            clauses.append("source_deleted = TRUE")
+
+        if filters.get("only_quarantined"):
+            clauses.append("privacy_quarantine = TRUE AND privacy_approved = FALSE")
+        elif filters.get("exclude_quarantined", False):
+            clauses.append("(privacy_quarantine = FALSE OR privacy_approved = TRUE)")
+
+        if filters.get("has_thinking") is True:
+            clauses.append("has_thinking = TRUE")
+
+        if filters.get("has_verification") is True:
+            clauses.append("has_verification = TRUE")
+
+        min_tools = filters.get("min_tool_calls")
+        if min_tools is not None and str(min_tools) != "":
+            clauses.append("tool_call_count >= %s")
+            params.append(int(min_tools))
+
+        tool = filters.get("tool")
+        if tool and tool != "all":
+            clauses.append("tools_used @> %s::jsonb")
+            params.append(json.dumps([str(tool)]))
+
+        q = str(filters.get("q") or "").strip()
+        if q:
+            clauses.append(
+                "(to_tsvector('english', coalesce(title, '') || ' ' || coalesce(project, '')) @@ plainto_tsquery('english', %s) "
+                "OR title ILIKE %s OR project ILIKE %s OR primary_model ILIKE %s)"
+            )
+            like = f"%{q}%"
+            params.extend([q, like, like, like])
+
+        return " AND ".join(clauses), params
+
+    def list_sessions(self, filters: Dict[str, Any], limit: int = 100, offset: int = 0) -> Dict[str, Any]:
+        where_sql, params = self._build_session_where(filters)
+        with self.connect() as conn:
+            tot = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt, COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens
+                FROM sessions WHERE {where_sql}
+                """,
+                params,
+            ).fetchone()
+            rows = conn.execute(
+                f"""
+                SELECT
+                    id, agent, raw_session_id, parent_session_id, is_subagent,
+                    source_deleted, source_deleted_at, project, title, primary_model, models_used,
+                    started_at, updated_at, message_count, user_turn_count, assistant_turn_count,
+                    tool_call_count, tool_success_count, tool_error_count,
+                    has_thinking, has_verification, outcome,
+                    heuristic_score, llm_score, effective_score,
+                    judged_by_model, task_type, difficulty, llm_pii_clean, llm_pii_findings,
+                    privacy_quarantine, privacy_approved, privacy_risk, judge,
+                    input_tokens, output_tokens, cache_read_tokens, estimated_sft_tokens,
+                    tools_used, metadata->'privacy' AS privacy_audit
+                FROM sessions
+                WHERE {where_sql}
+                ORDER BY COALESCE(started_at, ingested_at) DESC
+                LIMIT %s OFFSET %s
+                """,
+                [*params, int(limit), int(offset)],
+            ).fetchall()
+        return {
+            "total": int(tot["cnt"] or 0),
+            "total_estimated_sft_tokens": int(tot["sft_tokens"] or 0),
+            "sessions": rows,
+        }
+
+    def fetch_sessions_for_export(self, filters: Dict[str, Any], limit: int = 50000) -> List[Dict[str, Any]]:
+        export_filters = {**filters, "exclude_quarantined": filters.get("exclude_quarantined", True)}
+        where_sql, params = self._build_session_where(export_filters)
+        with self.connect() as conn:
+            return conn.execute(
+                f"""
+                SELECT
+                    id, agent, raw_session_id, is_subagent, cwd, project, primary_model,
+                    has_verification, outcome, heuristic_score, llm_score, effective_score,
+                    privacy_quarantine, privacy_approved,
+                    tool_definitions, messages, metadata
+                FROM sessions
+                WHERE {where_sql}
+                ORDER BY COALESCE(started_at, ingested_at) ASC
+                LIMIT %s
+                """,
+                [*params, int(limit)],
+            ).fetchall()
+
+    def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            return conn.execute("SELECT * FROM sessions WHERE id = %s", (session_id,)).fetchone()
+
+    def set_privacy_approval(self, session_id: str, approved: bool) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE sessions SET privacy_approved = %s WHERE id = %s",
+                (bool(approved), session_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def fetch_unjudged_sessions(
+        self,
+        *,
+        limit: int = 25,
+        target_model: str = "",
+        rejudge_outdated: bool = False,
+        include_subagents: bool = False,
+    ) -> List[Dict[str, Any]]:
+        clauses = ["1=1"]
+        params: List[Any] = []
+        if not include_subagents:
+            clauses.append("is_subagent = FALSE")
+        if rejudge_outdated and target_model:
+            clauses.append("(llm_score IS NULL OR judged_by_model IS DISTINCT FROM %s)")
+            params.append(target_model)
+        else:
+            clauses.append("llm_score IS NULL")
+        params.append(int(limit))
+        where_sql = " AND ".join(clauses)
+        with self.connect() as conn:
+            return conn.execute(
+                f"""
+                SELECT id, agent, primary_model, project, title, tool_error_count, messages, metadata
+                FROM sessions
+                WHERE {where_sql}
+                ORDER BY COALESCE(started_at, ingested_at) DESC
+                LIMIT %s
+                """,
+                params,
+            ).fetchall()
+
+    def fetch_quarantined_sessions(self, limit: int = 500) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            return conn.execute(
+                """
+                SELECT id, agent, primary_model, project, title, assistant_turn_count,
+                       tool_error_count, llm_score, llm_pii_clean, llm_pii_findings,
+                       messages, metadata
+                FROM sessions
+                WHERE privacy_quarantine = TRUE AND privacy_approved = FALSE
+                ORDER BY effective_score DESC, COALESCE(started_at, ingested_at) DESC
+                LIMIT %s
+                """,
+                (int(limit),),
+            ).fetchall()
+
+    def promote_quarantined_to_scrubbed(self, session_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET privacy_quarantine = FALSE,
+                    privacy_risk = 'scrubbed'
+                WHERE id = %s
+                """,
+                (session_id,),
+            )
+            conn.commit()
+
+    def save_llm_verdict(
+        self,
+        session_id: str,
+        verdict: Dict[str, Any],
+        *,
+        judge_model: str = "",
+        quarantine_on_pii: bool = True,
+        auto_scrub_pii: bool = True,
+        allow_regex_promotion: bool = False,
+    ) -> bool:
+        """Save LLM judge verdict and optionally auto-scrub semantic PII spans in-place.
+        Returns True if the session ended clean/scrubbed (not quarantined)."""
+        pii_clean = verdict.get("pii_clean")
+        if pii_clean is not None:
+            pii_clean = bool(pii_clean)
+        pii_findings = verdict.get("pii_findings") if isinstance(verdict.get("pii_findings"), list) else []
+        replacements = verdict.get("pii_replacements") if isinstance(verdict.get("pii_replacements"), list) else []
+
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT title, project, assistant_turn_count, privacy_quarantine, privacy_risk, messages, metadata FROM sessions WHERE id = %s",
+                (session_id,),
+            ).fetchone()
+            if not existing:
+                return False
+
+            msgs = existing["messages"] or []
+            title = existing["title"] or ""
+            project = existing["project"] or ""
+            meta = dict(existing["metadata"] or {})
+            priv = dict(meta.get("privacy") or {})
+            applied_spans: List[Dict[str, str]] = []
+
+            if pii_clean is False and auto_scrub_pii and replacements:
+                msgs, title, project, applied_spans = apply_llm_pii_replacements(
+                    msgs, title, project, replacements
+                )
+                if applied_spans:
+                    prev_spans = list(priv.get("llm_scrubbed_spans") or [])
+                    priv["llm_scrubbed_spans"] = prev_spans + applied_spans
+                    priv["llm_scrubbed_findings"] = pii_findings
+                    meta["privacy"] = priv
+                    pii_clean = True
+                    pii_findings = []
+                    verdict = {**verdict, "pii_clean": True, "pii_auto_scrubbed": applied_spans}
+
+            # Determine whether regex-level rules truly require quarantine
+            sens_written = bool(priv.get("sensitive_files_written"))
+            asst_turns = int(existing["assistant_turn_count"] or 1)
+            asst_hits = int(priv.get("assistant_secret_hits") or 0)
+            asst_sec_turns = int(priv.get("assistant_secret_turns") or (1 if asst_hits > 0 else 0))
+            regex_must_quarantine = (
+                sens_written
+                or (asst_turns <= 2 and asst_hits > 0)
+                or (asst_sec_turns >= 3 and (asst_sec_turns / max(1, asst_turns)) > 0.30)
+            )
+
+            flag_llm_quarantine = bool(quarantine_on_pii and pii_clean is False)
+            if allow_regex_promotion or applied_spans:
+                new_quarantine = bool(regex_must_quarantine or flag_llm_quarantine)
+            else:
+                new_quarantine = bool(existing["privacy_quarantine"] or flag_llm_quarantine)
+
+            if new_quarantine:
+                new_risk = "quarantined"
+            elif applied_spans or existing["privacy_risk"] in ("scrubbed", "quarantined") or int(priv.get("total_redactions") or 0) > 0:
+                new_risk = "scrubbed"
+            else:
+                new_risk = "clean"
+
+            priv["privacy_quarantine"] = new_quarantine
+            priv["privacy_risk"] = new_risk
+            meta["privacy"] = priv
+
+            conn.execute(
+                """
+                UPDATE sessions
+                SET title = %s,
+                    project = %s,
+                    messages = %s,
+                    metadata = %s,
+                    llm_score = %s,
+                    judged_by_model = %s,
+                    judged_at = NOW(),
+                    task_type = COALESCE(%s, task_type),
+                    difficulty = COALESCE(%s, difficulty),
+                    llm_pii_clean = COALESCE(%s, llm_pii_clean),
+                    llm_pii_findings = %s,
+                    privacy_quarantine = %s,
+                    privacy_risk = %s,
+                    judge = %s
+                WHERE id = %s
+                """,
+                (
+                    title,
+                    project,
+                    self._Jsonb(msgs),
+                    self._Jsonb(meta),
+                    int(verdict["score"]),
+                    judge_model or verdict.get("model") or "llm",
+                    verdict.get("task_type") or None,
+                    verdict.get("difficulty") or None,
+                    pii_clean,
+                    self._Jsonb(pii_findings),
+                    new_quarantine,
+                    new_risk,
+                    self._Jsonb(verdict),
+                    session_id,
+                ),
+            )
+            conn.commit()
+            return not new_quarantine
+
+    def record_export_run(
+        self,
+        *,
+        name: str,
+        filters: Dict[str, Any],
+        options: Dict[str, Any],
+        report: Dict[str, Any],
+        output_dir: str,
+    ) -> Dict[str, Any]:
+        Jsonb = self._Jsonb
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO export_runs (
+                    name, filters, options, train_records, valid_records, rejected_records, output_dir, report
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    name,
+                    Jsonb(filters),
+                    Jsonb(options),
+                    int(report.get("train_records") or 0),
+                    int(report.get("valid_records") or 0),
+                    int(report.get("rejected_records") or 0),
+                    output_dir,
+                    Jsonb(report),
+                ),
+            ).fetchone()
+            conn.commit()
+            return row
+
+    def get_export_run(self, run_id: int) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            return conn.execute("SELECT * FROM export_runs WHERE id = %s", (int(run_id),)).fetchone()
+
+    def get_dashboard_stats(self) -> Dict[str, Any]:
+        with self.connect() as conn:
+            totals = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_sessions,
+                    COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level_sessions,
+                    COUNT(*) FILTER (WHERE is_subagent) AS subagent_sessions,
+                    COUNT(*) FILTER (WHERE effective_score >= 4 AND NOT is_subagent AND (NOT privacy_quarantine OR privacy_approved)) AS sft_ready_sessions,
+                    COUNT(*) FILTER (WHERE source_deleted) AS rescued_sessions,
+                    COUNT(*) FILTER (WHERE privacy_quarantine AND NOT privacy_approved) AS quarantined_sessions,
+                    COUNT(*) FILTER (WHERE privacy_risk = 'scrubbed') AS scrubbed_sessions,
+                    COUNT(*) FILTER (WHERE has_thinking) AS thinking_sessions,
+                    COUNT(*) FILTER (WHERE has_verification) AS verified_sessions,
+                    COUNT(*) FILTER (WHERE llm_score IS NOT NULL) AS llm_judged_sessions,
+                    COUNT(*) FILTER (WHERE llm_pii_clean = FALSE) AS llm_pii_flagged_sessions,
+                    COALESCE(SUM(tool_call_count), 0) AS total_tool_calls,
+                    COALESCE(SUM(estimated_sft_tokens), 0) AS total_sft_tokens,
+                    COALESCE(SUM(input_tokens + output_tokens), 0) AS total_api_tokens
+                FROM sessions
+                """
+            ).fetchone()
+
+            by_agent = conn.execute(
+                """
+                SELECT
+                    agent,
+                    COUNT(*) AS sessions,
+                    COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level,
+                    COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
+                    COUNT(*) FILTER (WHERE source_deleted) AS rescued,
+                    COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
+                    COALESCE(SUM(tool_call_count), 0) AS tool_calls
+                FROM sessions
+                GROUP BY agent
+                ORDER BY sessions DESC
+                """
+            ).fetchall()
+
+            by_model = conn.execute(
+                """
+                SELECT
+                    primary_model AS model,
+                    agent,
+                    COUNT(*) AS sessions,
+                    COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level,
+                    COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
+                    ROUND(AVG(effective_score), 2)::float AS avg_score,
+                    COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens
+                FROM sessions
+                GROUP BY primary_model, agent
+                ORDER BY sessions DESC
+                LIMIT 30
+                """
+            ).fetchall()
+
+            by_score = conn.execute(
+                """
+                SELECT effective_score AS score, COUNT(*) AS count
+                FROM sessions
+                WHERE NOT is_subagent
+                GROUP BY effective_score
+                ORDER BY effective_score DESC
+                """
+            ).fetchall()
+
+            top_tools = conn.execute(
+                """
+                SELECT tool_name, COUNT(*) AS session_count
+                FROM sessions, jsonb_array_elements_text(tools_used) AS tool_name
+                GROUP BY tool_name
+                ORDER BY session_count DESC
+                LIMIT 20
+                """
+            ).fetchall()
+
+            worker = conn.execute(
+                "SELECT * FROM worker_heartbeats WHERE worker_id = 'primary'"
+            ).fetchone()
+
+            exports = conn.execute(
+                """
+                SELECT id, name, created_at, filters, options, train_records, valid_records, rejected_records, output_dir
+                FROM export_runs
+                ORDER BY created_at DESC
+                LIMIT 15
+                """
+            ).fetchall()
+
+            scan_interval = self.get_scan_interval()
+            llm_cfg = self.get_llm_config(mask_secret=True)
+            by_task = conn.execute(
+                """
+                SELECT task_type, COUNT(*) AS count
+                FROM sessions
+                WHERE task_type IS NOT NULL AND task_type <> ''
+                GROUP BY task_type
+                ORDER BY count DESC
+                """
+            ).fetchall()
+
+        return {
+            "totals": totals,
+            "by_agent": by_agent,
+            "by_model": by_model,
+            "by_score": by_score,
+            "by_task_type": by_task,
+            "top_tools": top_tools,
+            "worker": worker,
+            "scan_interval_sec": scan_interval,
+            "llm_config": llm_cfg,
+            "recent_exports": exports,
+        }

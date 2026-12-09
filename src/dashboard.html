@@ -1,0 +1,1268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agent Trace Collector — SFT Dataset Platform</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #131822;
+    --panel-2: #1a2130;
+    --border: #263045;
+    --text: #e6edf3;
+    --muted: #8b96a8;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --yellow: #d29922;
+    --red: #f85149;
+    --purple: #bc8cff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 22px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; }
+  .brand-sub { color: var(--muted); font-weight: 400; font-size: 12px; }
+  .worker-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+  .dot.scanning { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .dot.warn { background: var(--yellow); }
+  button, select, input, textarea {
+    font-family: inherit;
+    font-size: 13px;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+  }
+  button {
+    cursor: pointer;
+    font-weight: 550;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  button.primary:hover { background: #388bfd; }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    padding: 12px 22px 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .tab {
+    padding: 8px 16px;
+    border-radius: 6px 6px 0 0;
+    border: 1px solid transparent;
+    border-bottom: none;
+    background: transparent;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .tab.active {
+    background: var(--panel);
+    color: var(--text);
+    border-color: var(--border);
+  }
+  main { padding: 20px 22px 48px; max-width: 1480px; margin: 0 auto; }
+  .hidden { display: none !important; }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+  }
+  .kpi-label { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+  .kpi-val { font-size: 24px; font-weight: 700; font-family: var(--mono); }
+  .kpi-sub { color: var(--muted); font-size: 11px; margin-top: 4px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+  }
+  .card h3 { margin: 0 0 12px; font-size: 14px; font-weight: 650; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  tr.clickable:hover { background: var(--panel-2); cursor: pointer; }
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    font-family: var(--mono);
+  }
+  .b-claude { background: rgba(188,140,255,0.16); color: #d2a8ff; }
+  .b-codex { background: rgba(63,185,80,0.16); color: #56d364; }
+  .b-opencode { background: rgba(88,166,255,0.16); color: #79c0ff; }
+  .b-omp { background: rgba(210,153,34,0.18); color: #e3b341; }
+  .b-antigravity { background: rgba(247,120,186,0.16); color: #ff9bce; }
+  .b-score5, .b-score4 { background: rgba(63,185,80,0.18); color: var(--green); }
+  .b-score3 { background: rgba(210,153,34,0.18); color: var(--yellow); }
+  .b-score2, .b-score1 { background: rgba(248,81,73,0.18); color: var(--red); }
+  .b-clean { background: rgba(63,185,80,0.14); color: var(--green); }
+  .b-scrubbed { background: rgba(88,166,255,0.15); color: var(--accent); }
+  .b-quarantined { background: rgba(248,81,73,0.18); color: var(--red); }
+  .b-rescued { background: rgba(210,153,34,0.2); color: var(--yellow); }
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    margin-bottom: 14px;
+    background: var(--panel);
+    padding: 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+  }
+  .chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; }
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  .field input, .field select, .field textarea { width: 100%; }
+  pre {
+    background: #090c10;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 6px 0;
+  }
+  /* Modal Inspector */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.72);
+    z-index: 50;
+    display: flex;
+    justify-content: flex-end;
+  }
+  .drawer {
+    width: min(960px, 94vw);
+    height: 100%;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+  }
+  .drawer-head {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+  .drawer-body { padding: 16px 18px; overflow-y: auto; flex: 1; }
+  .turn {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    background: var(--panel-2);
+  }
+  .turn-role { font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px; }
+  .role-user { color: var(--accent); }
+  .role-assistant { color: var(--purple); }
+  .role-tool { color: var(--yellow); }
+  .role-system { color: var(--muted); }
+  .mono { font-family: var(--mono); }
+
+  /* Interactive ? Tooltip Popovers */
+  .tip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    margin-left: 4px;
+    border-radius: 50%;
+    background: rgba(139, 150, 168, 0.18);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
+    font-family: var(--sans);
+    cursor: help;
+    vertical-align: middle;
+    user-select: none;
+  }
+  .tip:hover, .tip:focus {
+    color: var(--text);
+    border-color: var(--accent);
+    background: rgba(88, 166, 255, 0.22);
+    outline: none;
+  }
+  .tip::after {
+    content: attr(data-tip);
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: 310px;
+    padding: 8px 11px;
+    border-radius: 7px;
+    background: #090d14;
+    border: 1px solid #38496a;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 450;
+    line-height: 1.45;
+    text-transform: none;
+    letter-spacing: normal;
+    white-space: normal;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.14s ease;
+    z-index: 100;
+  }
+  .tip.tip-right::after { left: 0; transform: none; }
+  .tip.tip-left::after { left: auto; right: 0; transform: none; }
+  .tip:hover::after, .tip:focus::after { opacity: 1; }
+
+  /* Collapsible Guide / Legend Box */
+  details.guide-box {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+  }
+  details.guide-box summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 13px;
+    color: var(--accent);
+    user-select: none;
+  }
+  .guide-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 10px 16px;
+    margin-top: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .guide-item strong { color: var(--text); }
+  .field-hint { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.35; }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <div class="brand">
+      <span>Agent Trace Collector</span>
+      <span class="badge b-opencode">PostgreSQL 16 JSONB</span>
+    </div>
+    <div class="brand-sub">SFT-Safe Privacy Firewall • Multi-Agent Trajectory Archive • mlx_lm.lora Exporter</div>
+  </div>
+  <div class="worker-bar">
+    <div class="pill" id="workerPill">
+      <span class="dot" id="workerDot"></span>
+      <span id="workerText">Connecting worker...</span>
+    </div>
+    <label class="pill">
+      <span style="color:var(--muted)">Auto-scan:</span>
+      <select id="intervalSelect" onchange="updateInterval(this.value)" style="border:none;padding:0 4px;background:transparent">
+        <option value="1800">Every 30m</option>
+        <option value="3600">Every 1h</option>
+        <option value="7200">Every 2h</option>
+        <option value="21600">Every 6h</option>
+        <option value="43200">Every 12h</option>
+        <option value="86400">Every 24h</option>
+      </select>
+    </label>
+    <button onclick="triggerScan(false)" id="scanBtn">Scan Now</button>
+  </div>
+</header>
+
+<div class="tabs">
+  <button class="tab active" onclick="switchTab('overview', this)">Corpus Overview</button>
+  <button class="tab" onclick="switchTab('explorer', this)">Trajectory Explorer & Privacy Review</button>
+  <button class="tab" onclick="switchTab('builder', this)">SFT Dataset Builder</button>
+  <button class="tab" onclick="switchTab('llm', this)">Local LLM Judge & PII Config</button>
+</div>
+
+<main>
+  <!-- TAB 1: OVERVIEW -->
+  <section id="tab-overview">
+    <div class="kpis" id="kpiGrid"></div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>By Coding Agent</h3>
+        <table id="agentTable">
+          <thead>
+            <tr>
+              <th>Agent</th>
+              <th>Top-Level <span class="tip" tabindex="0" data-tip="Primary user-started conversations (excludes child subagent tasks).">?</span></th>
+              <th>All (+Sub) <span class="tip" tabindex="0" data-tip="Includes child subagent runs spawned inside a session (e.g. Claude Code subagents/).">?</span></th>
+              <th>Score ≥4 <span class="tip" tabindex="0" data-tip="Completed, high-quality trajectories ready for SFT export (not quarantined).">?</span></th>
+              <th>Rescued <span class="tip" tabindex="0" data-tip="Logs already deleted from disk by CLI cleanup on your Mac, permanently preserved in PostgreSQL.">?</span></th>
+              <th>Est. SFT Tokens <span class="tip tip-left" tabindex="0" data-tip="Approximate token count (characters ÷ 4) after smart tool-output truncation.">?</span></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>Quality Score Distribution (Top-Level)</h3>
+        <table id="scoreTable">
+          <thead><tr><th>Quality Score</th><th>Sessions</th><th>Share</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <h3 style="margin-top:18px">Top Tools Captured</h3>
+        <div id="topToolsBox" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>By Teacher Model (click a model to filter in Dataset Builder)</h3>
+      <table id="modelTable">
+        <thead><tr><th>Model</th><th>Agent</th><th>Top-Level</th><th>All (+Sub)</th><th>Score ≥4 (Clean)</th><th>Avg Score</th><th>Est. SFT Tokens</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 2: EXPLORER -->
+  <section id="tab-explorer" class="hidden">
+    <details class="guide-box" open>
+      <summary>What do the Privacy, Score, and Status badges mean? (Quick Guide)</summary>
+      <div class="guide-grid">
+        <div class="guide-item"><span class="badge b-clean">Clean</span> — Zero secrets, sensitive files, emails, or external IPs appeared anywhere in the session. <strong>Included in SFT exports.</strong></div>
+        <div class="guide-item"><span class="badge b-scrubbed">Scrubbed</span> — Paths, emails, IPs, <code>.env</code> reads, or LLM-detected names/orgs were replaced with valid surrogates (<code>dev1@example.com</code>, <code>10.10.0.10</code>, <code>/workspace/project</code>). <strong>Safe & included in SFT exports.</strong></div>
+        <div class="guide-item"><span class="badge b-quarantined">Quarantined</span> — Either directly wrote a credential file (<code>.env</code>, <code>.pem</code>, <code>.ssh</code>), was a pure 1–2 turn token snippet, or has unreplaced semantic PII. <strong>Excluded by default</strong> (click <em>Auto-Scrub Quarantined</em> to salvage eligible ones).</div>
+        <div class="guide-item"><span class="badge b-scrubbed">Approved</span> — Originally Quarantined, manually inspected and approved by you in the drawer. <strong>Included in SFT exports.</strong></div>
+        <div class="guide-item"><span class="badge b-rescued">Rescued</span> — Original JSONL log was deleted on your Mac (30-day CLI cleanup or <code>/clear</code>), surviving permanently in PostgreSQL.</div>
+        <div class="guide-item"><span class="badge b-score5">5★</span> / <span class="badge b-score4">4★</span> + <strong style="color:var(--purple)">LLM</strong> — <code>5★</code> verified & complete; <code>4★</code> cleanly completed; <code>3★</code> partial/unverified; <code>1–2★</code> failed. <code>LLM</code> means scored by your Local LLM Judge rather than heuristic rules alone.</div>
+      </div>
+    </details>
+
+    <div class="filters">
+      <input type="text" id="fQuery" placeholder="Search title, project, model..." style="min-width:200px" onkeydown="if(event.key==='Enter')loadSessions(0)" />
+      <select id="fAgent" onchange="loadSessions(0)"><option value="all">All Agents</option></select>
+      <select id="fModel" onchange="loadSessions(0)"><option value="all">All Models</option></select>
+      <select id="fScore" onchange="loadSessions(0)">
+        <option value="">Any Score</option>
+        <option value="4">Score ≥ 4 (High Quality)</option>
+        <option value="5">Score = 5 (Verified)</option>
+        <option value="3">Score ≥ 3</option>
+      </select>
+      <select id="fTaskType" onchange="loadSessions(0)">
+        <option value="all">All Task Types</option>
+        <option value="bugfix">bugfix</option>
+        <option value="feature">feature</option>
+        <option value="refactor">refactor</option>
+        <option value="devops">devops</option>
+        <option value="testing">testing</option>
+        <option value="research">research</option>
+        <option value="config">config</option>
+      </select>
+      <label class="chk"><input type="checkbox" id="fSub" onchange="loadSessions(0)" /> Include Subagents <span class="tip" tabindex="0" data-tip="Show child subagent transcripts alongside main user sessions.">?</span></label>
+      <label class="chk"><input type="checkbox" id="fVerif" onchange="loadSessions(0)" /> Verified Only <span class="tip" tabindex="0" data-tip="Only sessions where tests/builds/linters ran and passed.">?</span></label>
+      <label class="chk"><input type="checkbox" id="fRescued" onchange="loadSessions(0)" /> Rescued <span class="tip" tabindex="0" data-tip="Sessions whose source log file was deleted on disk by CLI cleanup.">?</span></label>
+      <label class="chk"><input type="checkbox" id="fQuarantined" onchange="loadSessions(0)" /> Quarantine Review <span class="tip" tabindex="0" data-tip="Inspect sessions held back from export due to credential file writes or semantic PII.">?</span></label>
+      <button class="primary" onclick="loadSessions(0)">Filter</button>
+      <button onclick="triggerAutoScrub(this)" style="border-color:var(--accent);color:var(--accent)" title="Use surrogate rules + Local LLM to scrub semantic PII and promote eligible Quarantined trajectories to Scrubbed">Auto-Scrub Quarantined</button>
+    </div>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <div id="explorerSummary" style="color:var(--muted);font-size:12px"></div>
+        <div style="display:flex;gap:6px">
+          <button onclick="pageSessions(-1)" id="prevPageBtn">Prev</button>
+          <button onclick="pageSessions(1)" id="nextPageBtn">Next</button>
+        </div>
+      </div>
+      <table id="sessionsTable">
+        <thead>
+          <tr>
+            <th>Agent</th><th>Model</th><th>Project</th><th>Title</th>
+            <th>Msgs / Tools</th><th>Score</th><th>Privacy</th><th>Est. Tokens</th><th>Date</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 3: DATASET BUILDER -->
+  <section id="tab-builder" class="hidden">
+    <div class="card" style="margin-bottom:16px">
+      <h3>Build Clean SFT Training Dataset (opencode-sft/v2 • OpenAI Tool-Call Format • NVIDIA CUDA &amp; MLX Ready)</h3>
+      <div class="form-grid">
+        <div class="field">
+          <label>Dataset Folder Name (under ./exports/) <span class="tip" tabindex="0" data-tip="Creates ./exports/<name>/train.jsonl, valid.jsonl, and report.json ready to point mlx_lm.lora --data at.">?</span></label>
+          <input type="text" id="exName" placeholder="e.g. opus-coding-sft-v1" />
+        </div>
+        <div class="field">
+          <label>Agent Source <span class="tip" tabindex="0" data-tip="Export trajectories from one coding CLI (e.g. claude-code only) or combine all 5 into a unified OpenAI tool-call dataset.">?</span></label>
+          <select id="exAgent" onchange="previewExportCount()"><option value="all">All 5 Agents</option></select>
+        </div>
+        <div class="field">
+          <label>Teacher Model Prefix <span class="tip" tabindex="0" data-tip="Recommended: filter to strong frontier teachers (e.g. 'claude-opus' or 'gpt-6') so your student doesn't train on weaker local test runs.">?</span></label>
+          <input type="text" id="exModelPrefix" placeholder="All models (or e.g. claude-opus)" oninput="previewExportCount()" />
+        </div>
+        <div class="field">
+          <label>Minimum Quality Score <span class="tip" tabindex="0" data-tip="Uses the Local LLM score when available (else heuristic score). ≥ 4 keeps completed, clean coding trajectories and filters out abandoned/flailing runs.">?</span></label>
+          <select id="exMinScore" onchange="previewExportCount()">
+            <option value="4" selected>≥ 4 (Completed / Verified — Recommended)</option>
+            <option value="5">= 5 (Strictly Verified Only)</option>
+            <option value="3">≥ 3 (Plausibly Completed)</option>
+            <option value="1">≥ 1 (All Valid Sessions)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Thinking / Reasoning Policy (&lt;think&gt;) <span class="tip" tabindex="0" data-tip="Controls what happens to teacher 'thinking' blocks: 'drop' removes thinking for standard instruct models; 'inline' wraps reasoning in <think>...</think> inside assistant.content for reasoning models; 'field' emits a separate reasoning_content JSON key.">?</span></label>
+          <select id="exReasoning">
+            <option value="drop">drop (Remove thinking — standard instruct SFT)</option>
+            <option value="inline" selected>inline (Wrap in &lt;think&gt;...&lt;/think&gt; for reasoning models)</option>
+            <option value="field">field (Separate reasoning_content JSON field)</option>
+          </select>
+          <div class="field-hint">Postgres archives raw thinking separately, so you can export both <code>drop</code> and <code>inline &lt;think&gt;</code> datasets anytime.</div>
+        </div>
+        <div class="field">
+          <label>Student Model Context Window <span class="tip" tabindex="0" data-tip="Scales smart tool-output truncation (35% head + key error lines + 25% tail) so giant terminal dumps don't blow past your student's --max-seq-length.">?</span></label>
+          <select id="exContext">
+            <option value="16384">16,384 tokens</option>
+            <option value="32768" selected>32,768 tokens</option>
+            <option value="65536">65,536 tokens</option>
+            <option value="131072">131,072 tokens</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Validation Holdout Ratio <span class="tip" tabindex="0" data-tip="Seeded random session split between train.jsonl and valid.jsonl so mlx_lm.lora can measure validation loss without data leakage.">?</span></label>
+          <select id="exValidRatio">
+            <option value="0.05" selected>5% valid.jsonl / 95% train.jsonl</option>
+            <option value="0.10">10% valid.jsonl / 90% train.jsonl</option>
+            <option value="0">0% (all in train.jsonl)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Minimum Tool Calls per Trajectory <span class="tip" tabindex="0" data-tip="Set ≥ 1 to train purely on agentic tool-using sessions (skipping plain chat Q&A with 0 tool calls).">?</span></label>
+          <input type="number" id="exMinTools" value="1" min="0" onchange="previewExportCount()" />
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin-bottom:14px">
+        <label class="chk"><input type="checkbox" id="exExcludeQuarantined" checked onchange="previewExportCount()" /> Exclude Privacy-Quarantined Sessions (Recommended)</label>
+        <label class="chk"><input type="checkbox" id="exIncludeSub" onchange="previewExportCount()" /> Include Subagent Runs</label>
+        <label class="chk"><input type="checkbox" id="exVerifOnly" onchange="previewExportCount()" /> Verified Trajectories Only</label>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
+        <div id="exportPreviewBadge" class="pill">Matching corpus: calculating...</div>
+        <button class="primary" onclick="runExport()" id="exportBtn">Export & Validate Dataset</button>
+      </div>
+      <div id="exportResultBox" class="hidden" style="margin-top:16px"></div>
+    </div>
+
+    <div class="card">
+      <h3>Recent Dataset Exports</h3>
+      <table id="exportsTable">
+        <thead><tr><th>ID</th><th>Dataset Name</th><th>Train / Valid</th><th>Options</th><th>Output Path</th><th>Download</th><th>Created</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 4: LOCAL LLM JUDGE & PII AUDITOR CONFIG -->
+  <section id="tab-llm" class="hidden">
+    <div class="card" style="margin-bottom:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px">
+        <div>
+          <h3 style="margin:0">Local LLM Quality Judge & Semantic PII Auditor Configuration</h3>
+          <div style="color:var(--muted);font-size:12px;margin-top:3px">
+            Model-agnostic OpenAI-compatible settings persisted in PostgreSQL. Swap endpoints or upgrade to newer local models anytime without rebuilding containers.
+          </div>
+        </div>
+        <div class="pill" id="llmProgressBadge">LLM Judged: 0</div>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;align-items:center">
+        <span style="font-size:12px;color:var(--muted)">Endpoint Presets:</span>
+        <button onclick="setEndpointPreset('http://host.docker.internal:4000/v1')">LiteLLM Gateway (:4000)</button>
+        <button onclick="setEndpointPreset('http://host.docker.internal:3456/v1')">LM Studio (:3456)</button>
+        <button onclick="setEndpointPreset('http://host.docker.internal:8000/v1')">Local vLLM (:8000)</button>
+        <button onclick="setEndpointPreset('http://host.docker.internal:11434/v1')">Ollama (:11434)</button>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label>OpenAI-Compatible Base URL</label>
+          <input type="text" id="llmBaseUrl" placeholder="http://host.docker.internal:4000/v1" />
+        </div>
+        <div class="field">
+          <label>API Key / Master Key <span id="llmKeyHint" style="color:var(--green)"></span></label>
+          <input type="password" id="llmApiKey" placeholder="Leave blank to keep stored key" />
+        </div>
+        <div class="field">
+          <label>Active Judge & PII Auditor Model</label>
+          <div style="display:flex;gap:6px">
+            <input type="text" id="llmModel" list="discoveredModelsList" placeholder="e.g. GLM-5.3-Flash-EXL3" />
+            <datalist id="discoveredModelsList"></datalist>
+            <button onclick="fetchEndpointModels()" id="fetchModelsBtn" title="Query /v1/models live" style="white-space:nowrap">Fetch Models</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Discovered Endpoint Models (click to select)</label>
+          <select id="llmDiscoveredSelect" onchange="if(this.value)document.getElementById('llmModel').value=this.value">
+            <option value="">Click "Fetch Models" to list /v1/models...</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Reasoning Effort (keep low for fast batch judging)</label>
+          <select id="llmEffort">
+            <option value="low">low (Fastest for thinking models like GLM-5.3)</option>
+            <option value="none">none (Disable thinking where supported)</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="default">default (Omit parameter)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Max Condensed Trajectory Chars Sent</label>
+          <select id="llmMaxChars">
+            <option value="12000">12,000 chars (~3k tokens)</option>
+            <option value="24000">24,000 chars (~6k tokens — Recommended)</option>
+            <option value="64000">64,000 chars (~16k tokens)</option>
+            <option value="128000">128,000 chars (~32k tokens, 1M-ctx models)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Worker Parallel Judge Streams</label>
+          <select id="llmConcurrency">
+            <option value="1">1 stream (Minimal GPU load)</option>
+            <option value="2">2 streams (Balanced GPU load)</option>
+            <option value="3">3 streams</option>
+            <option value="4">4 streams</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Batch Size per Background Cycle</label>
+          <select id="llmBatchSize">
+            <option value="10">10 sessions / cycle</option>
+            <option value="25">25 sessions / cycle</option>
+            <option value="50">50 sessions / cycle</option>
+            <option value="100">100 sessions / cycle</option>
+            <option value="250">250 sessions / cycle (Full backlog)</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:16px">
+        <label class="chk"><input type="checkbox" id="llmEnabled" /> <strong>Enable automatic background LLM judging & semantic PII auditing</strong> after worker scan cycles</label>
+        <label class="chk"><input type="checkbox" id="llmPiiAudit" /> <strong>Enable Semantic PII & Proprietary Secret Audit</strong> (checks prose & tool outputs for real names, client identifiers, or inline credentials)</label>
+        <label class="chk"><input type="checkbox" id="llmAutoScrubPii" /> <strong>Auto-scrub semantic PII into surrogates</strong> (automatically replaces LLM-detected personal/company names & secrets with realistic surrogates and promotes the session to <code>Scrubbed</code>) <span class="tip" tabindex="0" data-tip="When enabled, instead of leaving semantic PII sessions stuck in Quarantine, the LLM extracts exact {find, replace} pairs (e.g. real name -> 'Alex Dev'), scrubs all turns in Postgres, and promotes the trajectory to Scrubbed.">?</span></label>
+        <label class="chk"><input type="checkbox" id="llmQuarantinePii" /> <strong>Keep quarantined if unreplaced PII remains</strong> (safety fallback when an item couldn't be auto-scrubbed)</label>
+        <label class="chk"><input type="checkbox" id="llmRejudgeOutdated" /> <strong>Upgrade scores from older Judge models</strong> (re-evaluates sessions whose <code>judged_by_model</code> differs from the active model above)</label>
+        <label class="chk"><input type="checkbox" id="llmIncludeSub" /> Also run LLM Judge on subagent traces</label>
+      </div>
+
+      <div class="field" style="margin-bottom:16px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+          <label style="margin:0">
+            Judge &amp; Semantic PII Scrubber System Prompt
+            <span id="llmPromptStatusBadge" class="badge" style="margin-left:6px;background:rgba(139,150,168,0.16);color:var(--muted)">Default</span>
+            <span class="tip" tabindex="0" data-tip="Customize scoring criteria (e.g. penalize chatty replies or reward Swift/Rust tests) or PII rules. Keep the JSON output keys (score, completed, task_type, difficulty, topic, reason, pii_clean, pii_findings, pii_replacements) intact so structured parsing continues to work.">?</span>
+          </label>
+          <button type="button" onclick="resetLlmSystemPrompt()" style="padding:3px 9px;font-size:12px">Reset Prompt to Default</button>
+        </div>
+        <textarea id="llmSystemPrompt" rows="11" class="mono" spellcheck="false" style="font-size:12px;line-height:1.45;resize:vertical"></textarea>
+      </div>
+
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="primary" onclick="saveLlmConfig()">Save Configuration</button>
+        <button onclick="testLlmConnection()" id="testLlmBtn">Test Model Connection</button>
+        <button onclick="runLlmBatchNow()" id="runLlmBtn" style="border-color:var(--purple);color:var(--purple)">Run Judge Batch Now in Background</button>
+        <button onclick="triggerAutoScrub(this)" style="border-color:var(--accent);color:var(--accent)">Auto-Scrub Quarantined Sessions Now</button>
+      </div>
+      <div id="llmStatusBox" class="hidden" style="margin-top:14px"></div>
+    </div>
+  </section>
+</main>
+
+<!-- TRAJECTORY INSPECTOR DRAWER -->
+<div id="drawerBackdrop" class="modal-backdrop hidden" onclick="if(event.target===this)closeDrawer()">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div>
+        <div id="dTitle" style="font-weight:700;font-size:15px"></div>
+        <div id="dMeta" style="color:var(--muted);font-size:12px"></div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <select id="dMode" onchange="reloadDrawer()">
+          <option value="archive">Archived Surrogate-Scrubbed Turns</option>
+          <option value="inline">SFT Export Preview (inline &lt;think&gt;)</option>
+          <option value="drop">SFT Export Preview (reasoning dropped)</option>
+        </select>
+        <button onclick="closeDrawer()">Close</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="dBody"></div>
+  </div>
+</div>
+
+<script>
+let statsCache = null;
+let currentOffset = 0;
+const PAGE_LIMIT = 60;
+let activeSessionId = null;
+
+function fmtNum(n) { return Number(n || 0).toLocaleString(); }
+function fmtTokens(n) {
+  n = Number(n || 0);
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+  return String(n);
+}
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s == null ? '' : String(s);
+  return d.innerHTML;
+}
+function agentBadge(a) {
+  const cls = 'b-' + (a || '').split('-')[0];
+  return `<span class="badge ${cls}">${esc(a)}</span>`;
+}
+function scoreBadge(s) {
+  s = Number(s || 3);
+  return `<span class="badge b-score${s}">${s}★</span>`;
+}
+function privacyBadge(row) {
+  if (row.privacy_quarantine && !row.privacy_approved) return `<span class="badge b-quarantined">Quarantined</span>`;
+  if (row.privacy_quarantine && row.privacy_approved) return `<span class="badge b-scrubbed">Approved</span>`;
+  if (row.privacy_risk === 'scrubbed') return `<span class="badge b-scrubbed">Scrubbed</span>`;
+  return `<span class="badge b-clean">Clean</span>`;
+}
+
+let llmFormLoaded = false;
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  btn.classList.add('active');
+  ['overview', 'explorer', 'builder', 'llm'].forEach(t => {
+    document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
+  });
+  if (name === 'explorer') loadSessions(0);
+  if (name === 'builder') previewExportCount();
+  if (name === 'llm') loadLlmConfig(true);
+}
+
+async function loadStats() {
+  const r = await fetch('/api/stats');
+  const data = await r.json();
+  statsCache = data;
+  const t = data.totals || {};
+  const w = data.worker || {};
+  const lcfg = data.llm_config || {};
+
+  // Worker status bar
+  const dot = document.getElementById('workerDot');
+  const wtxt = document.getElementById('workerText');
+  if (w.mode === 'scanning') {
+    dot.className = 'dot scanning';
+    wtxt.textContent = `Worker: Scanning ${w.current_agent || ''}...`;
+  } else if (w.mode === 'judging') {
+    dot.className = 'dot scanning';
+    wtxt.textContent = `Worker: Judging ${w.current_agent || ''}...`;
+  } else if (w.last_heartbeat_at) {
+    dot.className = 'dot';
+    wtxt.textContent = `Worker: Active • ${fmtNum(t.llm_judged_sessions||0)} LLM-judged • ${fmtNum(t.rescued_sessions)} rescued`;
+  } else {
+    dot.className = 'dot warn';
+    wtxt.textContent = 'Worker: Initializing first scan...';
+  }
+
+  const progBadge = document.getElementById('llmProgressBadge');
+  if (progBadge) {
+    progBadge.innerHTML = `Active Model: <strong class="mono">${esc(lcfg.model || 'none')}</strong> • Judged: <strong>${fmtNum(t.llm_judged_sessions||0)}</strong> / ${fmtNum(t.top_level_sessions||0)} • LLM PII Flags: <strong>${fmtNum(t.llm_pii_flagged_sessions||0)}</strong>`;
+  }
+
+  const sel = document.getElementById('intervalSelect');
+  if (data.scan_interval_sec) {
+    const strVal = String(data.scan_interval_sec);
+    if (![...sel.options].some(o => o.value === strVal)) {
+      const opt = new Option(`Every ${Math.round(data.scan_interval_sec/60)}m`, strVal);
+      sel.add(opt);
+    }
+    sel.value = strVal;
+  }
+
+  // KPIs
+  document.getElementById('kpiGrid').innerHTML = `
+    <div class="kpi">
+      <div class="kpi-label">Top-Level Trajectories <span class="tip tip-right" tabindex="0" data-tip="Primary user-started coding sessions across Claude Code, Codex, OpenCode, OMP, and Antigravity. Subagent runs are tracked separately.">?</span></div>
+      <div class="kpi-val">${fmtNum(t.top_level_sessions)}</div>
+      <div class="kpi-sub">+ ${fmtNum(t.subagent_sessions)} subagent traces (${fmtNum(t.total_sessions)} total)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">SFT-Ready (Score ≥ 4, Clean) <span class="tip" tabindex="0" data-tip="High-quality completed trajectories (Score 4★ or 5★) that passed the SFT-Safe Privacy Firewall and are ready to export for fine-tuning.">?</span></div>
+      <div class="kpi-val" style="color:var(--green)">${fmtNum(t.sft_ready_sessions)}</div>
+      <div class="kpi-sub">${fmtNum(t.llm_judged_sessions||0)} LLM-judged • ${fmtNum(t.verified_sessions)} test-verified</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Estimated SFT Corpus Tokens <span class="tip" tabindex="0" data-tip="Total approximate token count (characters ÷ 4) across archived trajectories after smart tool-output truncation.">?</span></div>
+      <div class="kpi-val" style="color:var(--accent)">${fmtTokens(t.total_sft_tokens)}</div>
+      <div class="kpi-sub">${fmtNum(t.total_tool_calls)} paired tool calls across all agents</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Rescued from Disk Cleanup <span class="tip" tabindex="0" data-tip="Trajectories whose original log files were deleted on your Mac (by 30-day CLI cleanup or /clear), permanently preserved in PostgreSQL.">?</span></div>
+      <div class="kpi-val" style="color:var(--yellow)">${fmtNum(t.rescued_sessions)}</div>
+      <div class="kpi-sub">Deleted by CLI cleanup on Mac, preserved in Postgres</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">SFT-Safe Privacy Firewall <span class="tip tip-left" tabindex="0" data-tip="'Scrubbed' trajectories had paths/IPs/emails/secrets replaced with valid surrogates and ARE safe for SFT. 'Quarantined' trajectories wrote credential files or have unreplaced PII (click Auto-Scrub Quarantined to salvage eligible ones).">?</span></div>
+      <div class="kpi-val">${fmtNum(t.scrubbed_sessions)} <span style="font-size:13px;color:var(--muted)">scrubbed</span></div>
+      <div class="kpi-sub">${fmtNum(t.quarantined_sessions)} quarantined (excluded by default)</div>
+    </div>
+  `;
+
+  // By agent
+  document.querySelector('#agentTable tbody').innerHTML = (data.by_agent || []).map(a => `
+    <tr>
+      <td>${agentBadge(a.agent)}</td>
+      <td class="mono">${fmtNum(a.top_level)}</td>
+      <td class="mono">${fmtNum(a.sessions)}</td>
+      <td class="mono" style="color:var(--green)">${fmtNum(a.high_quality)}</td>
+      <td class="mono">${fmtNum(a.rescued)}</td>
+      <td class="mono">${fmtTokens(a.sft_tokens)}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="6" style="color:var(--muted)">Scanning local traces...</td></tr>';
+
+  // Populate dropdowns
+  const fAgent = document.getElementById('fAgent');
+  const exAgent = document.getElementById('exAgent');
+  if (fAgent.options.length <= 1 && (data.by_agent || []).length) {
+    (data.by_agent || []).forEach(a => {
+      fAgent.add(new Option(a.agent, a.agent));
+      exAgent.add(new Option(a.agent, a.agent));
+    });
+  }
+  const fModel = document.getElementById('fModel');
+  if (fModel.options.length <= 1 && (data.by_model || []).length) {
+    [...new Set((data.by_model || []).map(m => m.model))].forEach(m => fModel.add(new Option(m, m)));
+  }
+
+  // Score distribution
+  const totTop = Math.max(1, Number(t.top_level_sessions || 1));
+  document.querySelector('#scoreTable tbody').innerHTML = (data.by_score || []).map(s => `
+    <tr>
+      <td>${scoreBadge(s.score)}</td>
+      <td class="mono">${fmtNum(s.count)}</td>
+      <td class="mono">${((s.count / totTop) * 100).toFixed(1)}%</td>
+    </tr>
+  `).join('');
+
+  // Top tools
+  document.getElementById('topToolsBox').innerHTML = (data.top_tools || []).map(x =>
+    `<span class="pill mono" style="font-size:11px">${esc(x.tool_name)} <span style="color:var(--muted)">${fmtNum(x.session_count)}</span></span>`
+  ).join('');
+
+  // Models table
+  document.querySelector('#modelTable tbody').innerHTML = (data.by_model || []).map(m => `
+    <tr class="clickable" onclick="jumpToBuilderModel('${esc(m.model)}')">
+      <td class="mono" style="font-weight:600">${esc(m.model)}</td>
+      <td>${agentBadge(m.agent)}</td>
+      <td class="mono">${fmtNum(m.top_level)}</td>
+      <td class="mono">${fmtNum(m.sessions)}</td>
+      <td class="mono" style="color:var(--green)">${fmtNum(m.high_quality)}</td>
+      <td class="mono">${Number(m.avg_score || 0).toFixed(2)}</td>
+      <td class="mono">${fmtTokens(m.sft_tokens)}</td>
+    </tr>
+  `).join('');
+
+  // Recent exports
+  document.querySelector('#exportsTable tbody').innerHTML = (data.recent_exports || []).map(e => `
+    <tr>
+      <td class="mono">#${e.id}</td>
+      <td class="mono" style="font-weight:600">${esc(e.name)}</td>
+      <td class="mono">${fmtNum(e.train_records)} train / ${fmtNum(e.valid_records)} valid</td>
+      <td class="mono" style="font-size:11px;color:var(--muted)">reasoning=${esc((e.options||{}).reasoning_mode||'drop')}, ctx=${fmtNum((e.options||{}).student_context||32768)}</td>
+      <td class="mono" style="font-size:11px">./exports/${esc(e.name)}/</td>
+      <td>
+        <a href="/api/exports/${e.id}/download?file=train" style="color:var(--accent);margin-right:8px">train.jsonl</a>
+        <a href="/api/exports/${e.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>
+        <a href="/api/exports/${e.id}/download?file=report" style="color:var(--muted)">report</a>
+      </td>
+      <td style="color:var(--muted);font-size:12px">${esc((e.created_at||'').slice(0,19).replace('T',' '))}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="7" style="color:var(--muted)">No exports yet. Configure filters above and click Export.</td></tr>';
+}
+
+function jumpToBuilderModel(model) {
+  document.getElementById('exModelPrefix').value = model;
+  switchTab('builder', document.querySelectorAll('.tab')[2]);
+}
+
+async function triggerScan(force) {
+  const btn = document.getElementById('scanBtn');
+  btn.textContent = 'Waking Worker...';
+  await fetch('/api/wake', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({force}) });
+  setTimeout(() => { btn.textContent = 'Scan Now'; loadStats(); }, 1200);
+}
+
+async function updateInterval(sec) {
+  await fetch('/api/worker/config', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ scan_interval_sec: Number(sec) })
+  });
+  loadStats();
+}
+
+async function loadSessions(offset) {
+  currentOffset = Math.max(0, offset);
+  const p = new URLSearchParams({
+    limit: PAGE_LIMIT,
+    offset: currentOffset,
+    agent: document.getElementById('fAgent').value,
+    model: document.getElementById('fModel').value,
+    min_score: document.getElementById('fScore').value,
+    task_type: document.getElementById('fTaskType').value,
+    q: document.getElementById('fQuery').value.trim(),
+    include_subagents: document.getElementById('fSub').checked ? '1' : '0',
+    has_verification: document.getElementById('fVerif').checked ? '1' : '0',
+    only_rescued: document.getElementById('fRescued').checked ? '1' : '0',
+    only_quarantined: document.getElementById('fQuarantined').checked ? '1' : '0',
+  });
+  const r = await fetch('/api/sessions?' + p.toString());
+  const data = await r.json();
+  document.getElementById('explorerSummary').textContent =
+    `Showing ${currentOffset + 1}–${Math.min(currentOffset + PAGE_LIMIT, data.total)} of ${fmtNum(data.total)} trajectories (${fmtTokens(data.total_estimated_sft_tokens)} est. SFT tokens)`;
+  document.getElementById('prevPageBtn').disabled = currentOffset === 0;
+  document.getElementById('nextPageBtn').disabled = currentOffset + PAGE_LIMIT >= data.total;
+
+  document.querySelector('#sessionsTable tbody').innerHTML = (data.sessions || []).map(s => `
+    <tr class="clickable" onclick="openSession('${encodeURIComponent(s.id)}')">
+      <td>${agentBadge(s.agent)} ${s.is_subagent ? '<span class="badge" style="color:var(--muted)">sub</span>' : ''}</td>
+      <td class="mono" style="font-size:12px">${esc(s.primary_model)}</td>
+      <td class="mono" style="font-size:12px;color:var(--muted)">${esc(s.project)}</td>
+      <td>${esc((s.title || '').slice(0, 78))} ${s.task_type ? `<span class="badge" style="background:rgba(88,166,255,0.12);color:var(--accent)">${esc(s.task_type)}</span>` : ''} ${s.source_deleted ? '<span class="badge b-rescued">Rescued</span>' : ''}</td>
+      <td class="mono">${s.message_count}m / ${s.tool_call_count}t</td>
+      <td>${scoreBadge(s.effective_score)} ${s.llm_score != null ? '<span style="font-size:10px;color:var(--purple)" title="Scored by Local LLM">LLM</span>' : ''}</td>
+      <td>${privacyBadge(s)}</td>
+      <td class="mono">${fmtTokens(s.estimated_sft_tokens)}</td>
+      <td style="color:var(--muted);font-size:12px">${esc((s.started_at || '').slice(0, 16).replace('T', ' '))}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="9" style="color:var(--muted)">No matching trajectories.</td></tr>';
+}
+
+function pageSessions(dir) { loadSessions(currentOffset + dir * PAGE_LIMIT); }
+
+async function openSession(encodedId) {
+  activeSessionId = encodedId;
+  document.getElementById('drawerBackdrop').classList.remove('hidden');
+  await reloadDrawer();
+}
+
+function closeDrawer() {
+  document.getElementById('drawerBackdrop').classList.add('hidden');
+  activeSessionId = null;
+}
+
+async function togglePrivacyApproval(approved) {
+  if (!activeSessionId) return;
+  await fetch(`/api/sessions/${activeSessionId}/privacy`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ approved })
+  });
+  await reloadDrawer();
+  loadSessions(currentOffset);
+  loadStats();
+}
+
+async function reloadDrawer() {
+  if (!activeSessionId) return;
+  const mode = document.getElementById('dMode').value;
+  const reasoning = mode === 'drop' ? 'drop' : 'inline';
+  const r = await fetch(`/api/sessions/${activeSessionId}?reasoning=${reasoning}`);
+  const data = await r.json();
+  const s = data.session || {};
+  document.getElementById('dTitle').textContent = s.title || s.id;
+  document.getElementById('dMeta').innerHTML =
+    `${agentBadge(s.agent)} <span class="mono">${esc(s.primary_model)}</span> • ${scoreBadge(s.effective_score)} • ${privacyBadge(s)} • ${fmtNum(s.message_count)} messages • ${fmtNum(s.tool_call_count)} tool calls`;
+
+  const pa = ((s.metadata || {}).privacy) || {};
+  const jv = s.judge || {};
+  const piiFindings = s.llm_pii_findings || [];
+  const llmSpans = pa.llm_scrubbed_spans || [];
+  let auditHtml = `<div class="card" style="margin-bottom:14px;background:#0d121a">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <div>
+        <strong>SFT-Safe Privacy Firewall Audit:</strong>
+        <span class="mono" style="font-size:12px;color:var(--muted)">
+          total_surrogates=${fmtNum(pa.total_redactions||0)} | assistant_secret_hits=${fmtNum(pa.assistant_secret_hits||0)}
+          ${(pa.sensitive_files_read||[]).length ? ' | blanked_reads=' + esc(pa.sensitive_files_read.join(',')) : ''}
+          ${(pa.sensitive_files_written||[]).length ? ' | sensitive_writes=' + esc(pa.sensitive_files_written.join(',')) : ''}
+          ${s.llm_pii_clean === true ? ' | llm_pii=CLEAN' : (s.llm_pii_clean === false ? ' | llm_pii=FLAGGED' : '')}
+        </span>
+      </div>
+      ${s.privacy_quarantine ? (
+        s.privacy_approved
+          ? `<button onclick="togglePrivacyApproval(false)">Move Back to Quarantine</button>`
+          : `<button class="primary" onclick="togglePrivacyApproval(true)">Approve for SFT Export</button>`
+      ) : ''}
+    </div>
+    ${llmSpans.length ? `<div style="margin-top:6px;color:var(--accent);font-size:12px">✓ Auto-scrubbed by Local LLM: ${llmSpans.map(x => `<span class="mono">${esc(x.category)}→"${esc(x.surrogate)}" (${x.occurrences}x)</span>`).join(', ')}</div>` : ''}
+    ${piiFindings.length ? `<div style="margin-top:6px;color:var(--red);font-size:12px">LLM PII Findings: ${esc(piiFindings.join(' • '))}</div>` : ''}
+    ${jv.reason ? `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:12px;color:var(--muted)">
+      <strong style="color:var(--purple)">Judge (${esc(s.judged_by_model || jv.method || 'heuristic')}):</strong>
+      ${s.task_type ? `<span class="badge" style="margin:0 4px">${esc(s.task_type)}</span>` : ''}
+      ${s.difficulty ? `<span class="badge" style="margin-right:4px">${esc(s.difficulty)}</span>` : ''}
+      ${jv.topic ? `<strong>${esc(jv.topic)}</strong> — ` : ''}${esc(jv.reason)}
+    </div>` : ''}
+  </div>`;
+
+  const msgs = mode === 'archive' ? (s.messages || []) : ((data.sft_preview || {}).messages || []);
+  const turnsHtml = msgs.map((m, idx) => {
+    const role = m.role || 'unknown';
+    let inner = '';
+    if (m.reasoning_content) {
+      inner += `<div style="color:var(--muted);font-size:11px;margin-bottom:2px">REASONING_CONTENT:</div><pre>${esc(m.reasoning_content)}</pre>`;
+    }
+    if (m.content) {
+      inner += `<pre>${esc(m.content)}</pre>`;
+    }
+    if ((m.tool_calls || []).length) {
+      inner += m.tool_calls.map(tc =>
+        `<div style="font-size:11px;color:var(--green);margin-top:4px">TOOL_CALL: <span class="mono">${esc((tc.function||{}).name)} (${esc(tc.id)})</span></div><pre>${esc((tc.function||{}).arguments)}</pre>`
+      ).join('');
+    }
+    return `<div class="turn">
+      <div class="turn-role role-${esc(role)}">#${idx + 1} ${esc(role)} ${m.tool_call_id ? `<span class="mono" style="font-weight:400;color:var(--muted)">(${esc(m.tool_call_id)})</span>` : ''}</div>
+      ${inner}
+    </div>`;
+  }).join('');
+
+  document.getElementById('dBody').innerHTML = auditHtml + turnsHtml;
+}
+
+function getBuilderFilters() {
+  return {
+    agent: document.getElementById('exAgent').value,
+    model_prefix: document.getElementById('exModelPrefix').value.trim(),
+    min_score: Number(document.getElementById('exMinScore').value),
+    min_tool_calls: Number(document.getElementById('exMinTools').value || 0),
+    exclude_quarantined: document.getElementById('exExcludeQuarantined').checked,
+    include_subagents: document.getElementById('exIncludeSub').checked,
+    has_verification: document.getElementById('exVerifOnly').checked ? true : undefined,
+  };
+}
+
+async function previewExportCount() {
+  const f = getBuilderFilters();
+  const p = new URLSearchParams({
+    limit: 1,
+    offset: 0,
+    agent: f.agent,
+    model_prefix: f.model_prefix,
+    min_score: f.min_score,
+    min_tool_calls: f.min_tool_calls,
+    exclude_quarantined: f.exclude_quarantined ? '1' : '0',
+    include_subagents: f.include_subagents ? '1' : '0',
+    has_verification: f.has_verification ? '1' : '0',
+  });
+  const r = await fetch('/api/sessions?' + p.toString());
+  const d = await r.json();
+  document.getElementById('exportPreviewBadge').innerHTML =
+    `Matching corpus: <strong>${fmtNum(d.total)} trajectories</strong> (~<strong>${fmtTokens(d.total_estimated_sft_tokens)}</strong> tokens)`;
+}
+
+async function runExport() {
+  const btn = document.getElementById('exportBtn');
+  const box = document.getElementById('exportResultBox');
+  btn.disabled = true;
+  btn.textContent = 'Preparing, Redacting & Validating...';
+  try {
+    const payload = {
+      name: document.getElementById('exName').value.trim(),
+      filters: getBuilderFilters(),
+      reasoning_mode: document.getElementById('exReasoning').value,
+      student_context: Number(document.getElementById('exContext').value),
+      valid_ratio: Number(document.getElementById('exValidRatio').value),
+    };
+    const r = await fetch('/api/export', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Export failed');
+    const rep = d.report || {};
+    const run = d.export_run || {};
+    box.classList.remove('hidden');
+    box.innerHTML = `
+      <div class="card" style="background:#0d1520;border-color:#238636">
+        <div style="font-weight:700;color:var(--green);margin-bottom:6px">
+          ✓ Exported ${fmtNum(rep.train_records)} train + ${fmtNum(rep.valid_records)} valid trajectories (0 validation errors, zero-leak verified)
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+          Download:
+          <a href="/api/exports/${run.id}/download?file=train" style="color:var(--accent);margin:0 8px">train.jsonl</a>
+          <a href="/api/exports/${run.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>
+          <a href="/api/exports/${run.id}/download?file=report" style="color:var(--accent)">report.json</a>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:4px">1. Pull dataset onto an NVIDIA CUDA / DGX node (via LAN / Tailscale):</div>
+        <pre>mkdir -p ./data/${esc(run.name)} &amp;&amp; \\
+curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=train" -o ./data/${esc(run.name)}/train.jsonl &amp;&amp; \\
+curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=valid" -o ./data/${esc(run.name)}/valid.jsonl</pre>
+        <div style="font-size:12px;color:var(--muted);margin:6px 0 4px">2. NVIDIA CUDA (TRL / Unsloth / Axolotl — OpenAI <code>messages</code> + <code>tools</code> schema) or Apple Silicon (<code>mlx_lm.lora</code>):</div>
+        <pre># NVIDIA (HuggingFace datasets / TRL / Unsloth / Axolotl): load_dataset("json", data_files={"train": "train.jsonl", "validation": "valid.jsonl"}) with max_seq_length=${rep.student_context}
+# Apple Silicon (MLX LoRA):
+mlx_lm.lora --model &lt;your-base-model&gt; --train --data ./exports/${esc(run.name)} --mask-prompt --max-seq-length ${rep.student_context}</pre>
+      </div>
+    `;
+    loadStats();
+  } catch (err) {
+    box.classList.remove('hidden');
+    box.innerHTML = `<div style="color:var(--red)">Export error: ${esc(err.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Export & Validate Dataset';
+  }
+}
+
+loadStats();
+setInterval(loadStats, 15000);
+
+function setEndpointPreset(url) {
+  document.getElementById('llmBaseUrl').value = url;
+  fetchEndpointModels();
+}
+
+let defaultJudgePrompt = '';
+
+function updatePromptBadge() {
+  const badge = document.getElementById('llmPromptStatusBadge');
+  const ta = document.getElementById('llmSystemPrompt');
+  if (!badge || !ta) return;
+  const isCustom = defaultJudgePrompt && ta.value.trim() && ta.value.trim() !== defaultJudgePrompt.trim();
+  badge.textContent = isCustom ? 'Customized' : 'Default';
+  badge.style.color = isCustom ? 'var(--purple)' : 'var(--muted)';
+  badge.style.background = isCustom ? 'rgba(188,140,255,0.16)' : 'rgba(139,150,168,0.16)';
+}
+
+function resetLlmSystemPrompt() {
+  if (!defaultJudgePrompt) return;
+  document.getElementById('llmSystemPrompt').value = defaultJudgePrompt;
+  updatePromptBadge();
+  showLlmBanner(`<span style="color:var(--accent)">Restored factory Judge system prompt in editor — click <strong>Save Configuration</strong> to apply.</span>`, false);
+}
+
+function readLlmFormPayload() {
+  return {
+    enabled: document.getElementById('llmEnabled').checked,
+    base_url: document.getElementById('llmBaseUrl').value.trim(),
+    api_key: document.getElementById('llmApiKey').value.trim(),
+    model: document.getElementById('llmModel').value.trim(),
+    reasoning_effort: document.getElementById('llmEffort').value,
+    max_input_chars: Number(document.getElementById('llmMaxChars').value),
+    concurrency: Number(document.getElementById('llmConcurrency').value),
+    batch_size: Number(document.getElementById('llmBatchSize').value),
+    enable_pii_audit: document.getElementById('llmPiiAudit').checked,
+    auto_scrub_pii: document.getElementById('llmAutoScrubPii').checked,
+    quarantine_on_llm_pii: document.getElementById('llmQuarantinePii').checked,
+    rejudge_outdated_models: document.getElementById('llmRejudgeOutdated').checked,
+    include_subagents: document.getElementById('llmIncludeSub').checked,
+    system_prompt: document.getElementById('llmSystemPrompt').value.trim(),
+  };
+}
+
+function showLlmBanner(html, isErr) {
+  const box = document.getElementById('llmStatusBox');
+  box.classList.remove('hidden');
+  box.innerHTML = `<div class="card" style="background:#0d1420;border-color:${isErr ? 'var(--red)' : 'var(--green)'}">${html}</div>`;
+}
+
+async function loadLlmConfig(autoFetchModels) {
+  const r = await fetch('/api/llm/config');
+  const c = await r.json();
+  defaultJudgePrompt = c.default_system_prompt || '';
+  document.getElementById('llmBaseUrl').value = c.base_url || '';
+  document.getElementById('llmApiKey').value = '';
+  document.getElementById('llmKeyHint').textContent = c.has_api_key ? `(stored: ${c.api_key_preview})` : '(no key set)';
+  document.getElementById('llmModel').value = c.model || '';
+  document.getElementById('llmEffort').value = c.reasoning_effort || 'low';
+  document.getElementById('llmMaxChars').value = String(c.max_input_chars || 24000);
+  document.getElementById('llmConcurrency').value = String(c.concurrency || 2);
+  document.getElementById('llmBatchSize').value = String(c.batch_size || 25);
+  document.getElementById('llmEnabled').checked = Boolean(c.enabled);
+  document.getElementById('llmPiiAudit').checked = Boolean(c.enable_pii_audit);
+  document.getElementById('llmAutoScrubPii').checked = c.auto_scrub_pii !== false;
+  document.getElementById('llmQuarantinePii').checked = Boolean(c.quarantine_on_llm_pii);
+  document.getElementById('llmRejudgeOutdated').checked = Boolean(c.rejudge_outdated_models);
+  document.getElementById('llmIncludeSub').checked = Boolean(c.include_subagents);
+  const ta = document.getElementById('llmSystemPrompt');
+  ta.value = c.system_prompt || defaultJudgePrompt;
+  ta.oninput = updatePromptBadge;
+  updatePromptBadge();
+  llmFormLoaded = true;
+  if (autoFetchModels) fetchEndpointModels();
+}
+
+async function fetchEndpointModels() {
+  const btn = document.getElementById('fetchModelsBtn');
+  btn.textContent = 'Fetching...';
+  try {
+    const r = await fetch('/api/llm/models', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        base_url: document.getElementById('llmBaseUrl').value.trim(),
+        api_key: document.getElementById('llmApiKey').value.trim(),
+      })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Failed to query /models');
+    const models = d.models || [];
+    const dl = document.getElementById('discoveredModelsList');
+    const sel = document.getElementById('llmDiscoveredSelect');
+    dl.innerHTML = models.map(m => `<option value="${esc(m.id)}"></option>`).join('');
+    sel.innerHTML = `<option value="">-- ${models.length} model(s) discovered on endpoint --</option>` +
+      models.map(m => `<option value="${esc(m.id)}">${esc(m.id)}${m.max_input_tokens ? ' (' + fmtTokens(m.max_input_tokens) + ' ctx)' : ''}</option>`).join('');
+    const cur = document.getElementById('llmModel').value.trim();
+    if (models.some(m => m.id === cur)) sel.value = cur;
+  } catch (err) {
+    showLlmBanner(`<span style="color:var(--red)">Model discovery error: ${esc(err.message)}</span>`, true);
+  } finally {
+    btn.textContent = 'Fetch Models';
+  }
+}
+
+async function saveLlmConfig() {
+  try {
+    const r = await fetch('/api/llm/config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(readLlmFormPayload()),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Save failed');
+    await loadLlmConfig(false);
+    loadStats();
+    showLlmBanner(`<span style="color:var(--green)">✓ Saved LLM configuration (Active model: <strong class="mono">${esc(d.llm_config.model)}</strong>).</span>`, false);
+  } catch (err) {
+    showLlmBanner(`<span style="color:var(--red)">Save error: ${esc(err.message)}</span>`, true);
+  }
+}
+
+async function testLlmConnection() {
+  const btn = document.getElementById('testLlmBtn');
+  btn.disabled = true;
+  btn.textContent = 'Testing...';
+  try {
+    const r = await fetch('/api/llm/test', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(readLlmFormPayload()),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Connection test failed');
+    showLlmBanner(
+      `<span style="color:var(--green)">✓ Connected to <strong class="mono">${esc(d.model)}</strong> in <strong>${fmtNum(d.latency_ms)} ms</strong></span>` +
+      `<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px">Reply: ${esc(d.reply_preview)}</div>`,
+      false
+    );
+  } catch (err) {
+    showLlmBanner(`<span style="color:var(--red)">Connection failed: ${esc(err.message)}</span>`, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Test Model Connection';
+  }
+}
+
+async function runLlmBatchNow() {
+  const btn = document.getElementById('runLlmBtn');
+  btn.disabled = true;
+  btn.textContent = 'Starting Background Batch...';
+  try {
+    const r = await fetch('/api/llm/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ config: readLlmFormPayload() }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Failed to trigger worker');
+    showLlmBanner(
+      `<span style="color:var(--green)">✓ Background worker woken up to score & PII-audit trajectories with <strong class="mono">${esc(document.getElementById('llmModel').value)}</strong>. Watch live progress in the top-right Worker pill!</span>`,
+      false
+    );
+    setTimeout(loadStats, 1500);
+  } catch (err) {
+    showLlmBanner(`<span style="color:var(--red)">Error: ${esc(err.message)}</span>`, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Run Judge Batch Now in Background';
+  }
+}
+
+async function triggerAutoScrub(btn) {
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Auto-Scrubbing in Worker...';
+  try {
+    const r = await fetch('/api/privacy/auto-scrub', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Failed to start auto-scrub');
+    setTimeout(() => { loadStats(); if (!document.getElementById('tab-explorer').classList.contains('hidden')) loadSessions(currentOffset); }, 1500);
+  } catch (err) {
+    alert('Auto-scrub error: ' + err.message);
+  } finally {
+    setTimeout(() => { btn.disabled = false; btn.textContent = orig; }, 2000);
+  }
+}
+</script>
+</body>
+</html>

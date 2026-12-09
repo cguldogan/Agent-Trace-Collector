@@ -1,0 +1,516 @@
+"""Dedicated 24/7 Background Trace Collector Worker (`agent-trace-worker`).
+
+- Runs an initial incremental scan across all 5 agent trace mounts on startup.
+- Sleeps completely idle for `scan_interval_sec` (default 3600s = 1h, configurable
+  via `SCAN_INTERVAL_SEC` or dynamically in the Web UI).
+- Listens on Postgres `LISTEN trace_scan_wake` so "Scan Now" or `POST /api/wake`
+  triggers an immediate sweep without waiting for the timer.
+- Updates a lightweight DB heartbeat every 60s while idle (for Docker HEALTHCHECK)
+  without touching mounted trace files.
+- Never deletes archived sessions when host files disappear — marks them as
+  `deleted_on_host` / `source_deleted = TRUE` ("Rescued").
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import select
+import signal
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from .curation import JudgeClient
+from .db import PostgresTraceStore
+from .parsers import NormalizedSession
+from .parsers.antigravity import discover_antigravity_files, parse_antigravity_file
+from .parsers.claude_code import discover_claude_files, parse_claude_file
+from .parsers.codex import discover_codex_files, parse_codex_file
+from .parsers.omp import discover_omp_files, parse_omp_file
+from .parsers.opencode import get_opencode_signature, parse_opencode_db
+
+log = logging.getLogger("trace_worker")
+ADVISORY_LOCK_ID = 8430001
+
+
+def default_trace_roots() -> Dict[str, str]:
+    home = os.environ.get("HOST_HOME") or os.path.expanduser("~")
+    return {
+        "claude-code": os.environ.get("CLAUDE_DIR", os.path.join(home, ".claude", "projects")),
+        "codex": os.environ.get("CODEX_DIR", os.path.join(home, ".codex")),
+        "opencode": os.environ.get("OPENCODE_DIR", os.path.join(home, ".local", "share", "opencode")),
+        "omp": os.environ.get("OMP_DIR", os.path.join(home, ".omp")),
+        "antigravity": os.environ.get("ANTIGRAVITY_DIR", os.path.join(home, ".gemini", "antigravity-cli", "brain")),
+    }
+
+
+FILE_AGENTS: List[Tuple[str, Callable[[str], List[str]], Callable[[str], List[NormalizedSession]]]] = [
+    ("claude-code", discover_claude_files, parse_claude_file),
+    ("codex", discover_codex_files, parse_codex_file),
+    ("omp", discover_omp_files, parse_omp_file),
+    ("antigravity", discover_antigravity_files, parse_antigravity_file),
+]
+
+
+def run_scan_cycle(
+    store: Any,
+    roots: Optional[Dict[str, str]] = None,
+    force: bool = False,
+    concurrency: int = 3,
+) -> Dict[str, int]:
+    """Run one complete incremental scan & tombstone sweep across all configured agents."""
+    t0 = time.monotonic()
+    roots = roots or default_trace_roots()
+    interval_sec = store.get_scan_interval(int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
+
+    total_files_ingested = 0
+    total_sessions_upserted = 0
+    total_files_rescued = 0
+    total_files_skipped = 0
+    errors: List[str] = []
+
+    # 1. File-based agents (claude-code, codex, omp, antigravity)
+    for agent_name, discover_fn, parse_fn in FILE_AGENTS:
+        root_dir = roots.get(agent_name, "")
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+
+        store.update_heartbeat(
+            scan_interval_sec=interval_sec,
+            mode="scanning",
+            current_agent=agent_name,
+        )
+
+        known_sigs = store.load_source_signatures(agent=agent_name)
+        discovered_paths = discover_fn(root_dir)
+        seen_keys = set(discovered_paths)
+
+        # Detect files deleted by CLI cleanup -> mark rescued!
+        rescued = store.mark_missing_sources_deleted(agent_name, seen_keys)
+        total_files_rescued += rescued
+
+        to_parse: List[Tuple[str, int, int]] = []
+        for path in discovered_paths:
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            prev = known_sigs.get(path)
+            if not force and prev and prev[0] == st.st_mtime_ns and prev[1] == st.st_size and prev[2] == "active":
+                total_files_skipped += 1
+                continue
+            to_parse.append((path, st.st_mtime_ns, st.st_size))
+
+        if not to_parse:
+            continue
+
+        log.info("%s: %d changed/new file(s) to ingest (%d unchanged skipped)", agent_name, len(to_parse), total_files_skipped)
+
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+            future_map = {
+                pool.submit(parse_fn, path): (path, mtime_ns, size_b)
+                for path, mtime_ns, size_b in to_parse
+            }
+            done_in_agent = 0
+            for fut in as_completed(future_map):
+                path, mtime_ns, size_b = future_map[fut]
+                done_in_agent += 1
+                try:
+                    sessions = fut.result()
+                    up = store.upsert_source_and_sessions(
+                        source_key=path,
+                        agent=agent_name,
+                        mtime_ns=mtime_ns,
+                        size_bytes=size_b,
+                        sessions=sessions,
+                    )
+                    total_files_ingested += 1
+                    total_sessions_upserted += up
+                except Exception as exc:
+                    err_msg = f"{agent_name}:{os.path.basename(path)}: {exc}"
+                    log.warning("parse error on %s: %s", path, exc)
+                    errors.append(err_msg)
+                    store.upsert_source_and_sessions(
+                        source_key=path,
+                        agent=agent_name,
+                        mtime_ns=mtime_ns,
+                        size_bytes=size_b,
+                        sessions=[],
+                        error=str(exc)[:400],
+                    )
+
+                if done_in_agent % 25 == 0:
+                    store.update_heartbeat(
+                        scan_interval_sec=interval_sec,
+                        mode="scanning",
+                        current_agent=f"{agent_name} ({done_in_agent}/{len(to_parse)})",
+                    )
+
+    # 2. SQLite-based agent (opencode)
+    oc_root = roots.get("opencode", "")
+    oc_sig = get_opencode_signature(oc_root) if oc_root and os.path.isdir(oc_root) else None
+    if oc_sig:
+        db_path, mtime_ns, size_b = oc_sig
+        known_oc = store.load_source_signatures(agent="opencode")
+        prev = known_oc.get(db_path)
+        if force or not prev or prev[0] != mtime_ns or prev[1] != size_b or prev[2] != "active":
+            store.update_heartbeat(
+                scan_interval_sec=interval_sec,
+                mode="scanning",
+                current_agent="opencode",
+            )
+            try:
+                oc_sessions = parse_opencode_db(oc_root)
+                up = store.upsert_source_and_sessions(
+                    source_key=db_path,
+                    agent="opencode",
+                    mtime_ns=mtime_ns,
+                    size_bytes=size_b,
+                    sessions=oc_sessions,
+                )
+                total_files_ingested += 1
+                total_sessions_upserted += up
+                log.info("opencode: ingested %d session(s)", up)
+            except Exception as exc:
+                log.warning("opencode db error: %s", exc)
+                errors.append(f"opencode: {exc}")
+        else:
+            total_files_skipped += 1
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    next_scan = datetime.now(timezone.utc) + timedelta(seconds=interval_sec)
+    store.update_heartbeat(
+        scan_interval_sec=interval_sec,
+        next_scan_at=next_scan,
+        mode="idle",
+        current_agent=None,
+        cycles_delta=1,
+        files_ingested_delta=total_files_ingested,
+        sessions_upserted_delta=total_sessions_upserted,
+        files_rescued_delta=total_files_rescued,
+        last_cycle_ms=elapsed_ms,
+        last_error="; ".join(errors[:3]) if errors else None,
+    )
+    log.info(
+        "cycle finished in %d ms: files_ingested=%d sessions_upserted=%d rescued=%d skipped=%d",
+        elapsed_ms,
+        total_files_ingested,
+        total_sessions_upserted,
+        total_files_rescued,
+        total_files_skipped,
+    )
+    return {
+        "files_ingested": total_files_ingested,
+        "sessions_upserted": total_sessions_upserted,
+        "files_rescued": total_files_rescued,
+        "files_skipped": total_files_skipped,
+        "elapsed_ms": elapsed_ms,
+        "errors": len(errors),
+    }
+
+
+def run_llm_judge_batch(store: Any, force_run: bool = False) -> Dict[str, int]:
+    """Run configured local LLM Quality Judge + Semantic PII Auditor in parallel streams."""
+    if not hasattr(store, "get_llm_config"):
+        return {"scored": 0, "failed": 0}
+    cfg = store.get_llm_config(mask_secret=False)
+    if not force_run and not cfg.get("enabled"):
+        return {"scored": 0, "failed": 0}
+    if not cfg.get("base_url") or not cfg.get("model"):
+        return {"scored": 0, "failed": 0}
+
+    interval_sec = store.get_scan_interval(int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
+    pending = store.fetch_unjudged_sessions(
+        limit=int(cfg.get("batch_size") or 25),
+        target_model=str(cfg.get("model")),
+        rejudge_outdated=bool(cfg.get("rejudge_outdated_models", False)),
+        include_subagents=bool(cfg.get("include_subagents", False)),
+    )
+    if not pending:
+        return {"scored": 0, "failed": 0}
+
+    client = JudgeClient.from_config(cfg)
+    workers = max(1, min(8, int(cfg.get("concurrency") or 2)))
+    quarantine_on_pii = bool(cfg.get("quarantine_on_llm_pii", True))
+    auto_scrub_pii = bool(cfg.get("auto_scrub_pii", True))
+    model_label = str(cfg.get("model"))
+
+    log.info("LLM judge (%s): scoring %d trajectory(ies) with concurrency=%d", model_label, len(pending), workers)
+    store.update_heartbeat(
+        scan_interval_sec=interval_sec,
+        mode="judging",
+        current_agent=f"{model_label} (0/{len(pending)})",
+    )
+
+    scored = 0
+    failed = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {
+            pool.submit(
+                client.judge_messages,
+                row["messages"],
+                int(row.get("tool_error_count") or 0),
+            ): row["id"]
+            for row in pending
+        }
+        done = 0
+        for fut in as_completed(futs):
+            sid = futs[fut]
+            done += 1
+            try:
+                verdict = fut.result()
+                if verdict:
+                    store.save_llm_verdict(
+                        sid,
+                        verdict,
+                        judge_model=model_label,
+                        quarantine_on_pii=quarantine_on_pii,
+                        auto_scrub_pii=auto_scrub_pii,
+                    )
+                    scored += 1
+                else:
+                    failed += 1
+            except Exception as exc:
+                log.warning("LLM judge error for %s: %s", sid, exc)
+                failed += 1
+
+            store.update_heartbeat(
+                scan_interval_sec=interval_sec,
+                mode="judging",
+                current_agent=f"{model_label} ({done}/{len(pending)})",
+            )
+
+    store.update_heartbeat(scan_interval_sec=interval_sec, mode="idle", current_agent=None)
+    log.info("LLM judge batch complete: scored=%d failed=%d", scored, failed)
+    return {"scored": scored, "failed": failed}
+
+
+def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
+    """Scrub and promote eligible Quarantined trajectories to Scrubbed:
+    1. Multi-turn coding sessions that only had incidental surrogate-replaced assistant tokens
+       (no sensitive credential files written) and already passed LLM PII check promote immediately.
+    2. Sessions flagged by LLM semantic PII (or not yet LLM-checked) run through the active
+       Local LLM to extract `{find, replace}` surrogates and scrub them in-place.
+    """
+    if not hasattr(store, "fetch_quarantined_sessions"):
+        return {"promoted": 0, "kept_quarantined": 0}
+
+    cfg = store.get_llm_config(mask_secret=False) if hasattr(store, "get_llm_config") else {}
+    interval_sec = store.get_scan_interval(int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
+    rows = store.fetch_quarantined_sessions(limit=500)
+    if not rows:
+        return {"promoted": 0, "kept_quarantined": 0}
+
+    promoted = 0
+    kept = 0
+    needs_llm: List[Dict[str, Any]] = []
+
+    for row in rows:
+        priv = (row.get("metadata") or {}).get("privacy") or {}
+        sens_written = bool(priv.get("sensitive_files_written"))
+        asst_turns = int(row.get("assistant_turn_count") or 1)
+        asst_hits = int(priv.get("assistant_secret_hits") or 0)
+        asst_sec_turns = int(priv.get("assistant_secret_turns") or (1 if asst_hits > 0 else 0))
+        regex_must_quarantine = (
+            sens_written
+            or (asst_turns <= 2 and asst_hits > 0)
+            or (asst_sec_turns >= 3 and (asst_sec_turns / max(1, asst_turns)) > 0.30)
+        )
+        if regex_must_quarantine:
+            kept += 1
+            continue
+
+        # If already verified clean by LLM semantic audit, promote immediately!
+        if row.get("llm_pii_clean") is True:
+            store.promote_quarantined_to_scrubbed(row["id"])
+            promoted += 1
+        else:
+            needs_llm.append(row)
+
+    if needs_llm and cfg.get("base_url") and cfg.get("model"):
+        client = JudgeClient.from_config({**cfg, "enable_pii_audit": True})
+        workers = max(1, min(8, int(cfg.get("concurrency") or 2)))
+        model_label = str(cfg.get("model"))
+        store.update_heartbeat(
+            scan_interval_sec=interval_sec,
+            mode="judging",
+            current_agent=f"Auto-Scrub {model_label} (0/{len(needs_llm)})",
+        )
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {
+                pool.submit(
+                    client.judge_messages,
+                    r["messages"],
+                    int(r.get("tool_error_count") or 0),
+                ): r["id"]
+                for r in needs_llm
+            }
+            done = 0
+            for fut in as_completed(futs):
+                sid = futs[fut]
+                done += 1
+                try:
+                    verdict = fut.result()
+                    if verdict:
+                        now_clean = store.save_llm_verdict(
+                            sid,
+                            verdict,
+                            judge_model=model_label,
+                            quarantine_on_pii=True,
+                            auto_scrub_pii=True,
+                            allow_regex_promotion=True,
+                        )
+                        if now_clean:
+                            promoted += 1
+                        else:
+                            kept += 1
+                    else:
+                        kept += 1
+                except Exception as exc:
+                    log.warning("auto-scrub LLM error for %s: %s", sid, exc)
+                    kept += 1
+                store.update_heartbeat(
+                    scan_interval_sec=interval_sec,
+                    mode="judging",
+                    current_agent=f"Auto-Scrub {model_label} ({done}/{len(needs_llm)})",
+                )
+
+    store.update_heartbeat(scan_interval_sec=interval_sec, mode="idle", current_agent=None)
+    log.info("Auto-scrub quarantined finished: promoted=%d kept_quarantined=%d", promoted, kept)
+    return {"promoted": promoted, "kept_quarantined": kept}
+
+
+def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
+    default_interval = int(os.environ.get("SCAN_INTERVAL_SEC", "3600"))
+    store.init_schema(default_interval_sec=default_interval)
+
+    stop_requested = False
+
+    def _handle_sig(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    lock_conn = store.connect(autocommit=True)
+    got_lock = lock_conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (ADVISORY_LOCK_ID,)).fetchone()["ok"]
+    if not got_lock:
+        log.error("Another agent-trace-worker already holds advisory lock %d; exiting.", ADVISORY_LOCK_ID)
+        lock_conn.close()
+        return 1
+
+    listen_conn = store.connect(autocommit=True)
+    listen_conn.execute("LISTEN trace_scan_wake;")
+    log.info("agent-trace-worker started (default interval=%ds, concurrency=%d)", default_interval, concurrency)
+
+    force_next = False
+    try:
+        while not stop_requested:
+            try:
+                run_scan_cycle(store, force=force_next, concurrency=concurrency)
+                force_next = False
+                run_llm_judge_batch(store, force_run=False)
+            except Exception as exc:
+                log.exception("scan/judge cycle failed: %s", exc)
+                store.update_heartbeat(mode="idle", last_error=str(exc)[:400])
+
+            interval_sec = store.get_scan_interval(default_interval)
+            deadline = time.monotonic() + interval_sec
+            next_scan_dt = datetime.now(timezone.utc) + timedelta(seconds=interval_sec)
+            store.update_heartbeat(scan_interval_sec=interval_sec, next_scan_at=next_scan_dt, mode="idle")
+
+            while not stop_requested:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wait_chunk = min(60.0, remaining)
+                readable, _, _ = select.select([listen_conn.fileno()], [], [], wait_chunk)
+                if readable:
+                    wake_for_scan = False
+                    wake_for_judge_only = False
+                    wake_for_autoscrub = False
+                    for notify in listen_conn.notifies(timeout=0.05):
+                        payload = (notify.payload or "").strip()
+                        log.info("received wake notification: %s", payload)
+                        if payload == "force_scan":
+                            force_next = True
+                            wake_for_scan = True
+                        elif payload == "run_llm_judge":
+                            wake_for_judge_only = True
+                        elif payload == "auto_scrub_quarantined":
+                            wake_for_autoscrub = True
+                        elif payload == "config_updated":
+                            interval_sec = store.get_scan_interval(default_interval)
+                            deadline = time.monotonic() + interval_sec
+                            next_scan_dt = datetime.now(timezone.utc) + timedelta(seconds=interval_sec)
+                            store.update_heartbeat(
+                                scan_interval_sec=interval_sec,
+                                next_scan_at=next_scan_dt,
+                                mode="idle",
+                            )
+                        else:
+                            wake_for_scan = True
+                    if wake_for_scan:
+                        break
+                    if wake_for_autoscrub:
+                        try:
+                            run_auto_scrub_quarantined(store)
+                        except Exception as sexc:
+                            log.warning("auto-scrub failed: %s", sexc)
+                        store.update_heartbeat(
+                            scan_interval_sec=interval_sec,
+                            next_scan_at=next_scan_dt,
+                            mode="idle",
+                        )
+                    if wake_for_judge_only:
+                        try:
+                            run_llm_judge_batch(store, force_run=True)
+                        except Exception as jexc:
+                            log.warning("on-demand judge batch failed: %s", jexc)
+                        store.update_heartbeat(
+                            scan_interval_sec=interval_sec,
+                            next_scan_at=next_scan_dt,
+                            mode="idle",
+                        )
+                else:
+                    # Quiet 60s idle heartbeat (zero disk I/O on trace mounts)
+                    store.update_heartbeat(
+                        scan_interval_sec=interval_sec,
+                        next_scan_at=next_scan_dt,
+                        mode="idle",
+                    )
+    finally:
+        listen_conn.close()
+        lock_conn.close()
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Background multi-agent SFT trace collector worker")
+    ap.add_argument("--once", action="store_true", help="Run a single scan cycle and exit")
+    ap.add_argument("--force", action="store_true", help="Re-parse all files ignoring mtime/size cache")
+    ap.add_argument("--check-heartbeat", action="store_true", help="Exit 0 if worker heartbeat is fresh")
+    ap.add_argument("--concurrency", type=int, default=int(os.environ.get("WORKER_CONCURRENCY", "3")))
+    args = ap.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    store = PostgresTraceStore()
+
+    if args.check_heartbeat:
+        return 0 if store.check_worker_healthy(max_age_sec=180) else 1
+
+    if args.once:
+        store.init_schema(default_interval_sec=int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
+        run_scan_cycle(store, force=args.force, concurrency=args.concurrency)
+        return 0
+
+    return run_daemon(store, concurrency=args.concurrency)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

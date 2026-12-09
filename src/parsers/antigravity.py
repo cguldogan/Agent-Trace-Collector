@@ -1,0 +1,152 @@
+"""Antigravity / Gemini CLI (`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`) parser."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections import Counter
+from typing import Any, Dict, List, Optional
+
+from . import NormalizedSession, finalize_session
+
+USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>")
+
+
+def discover_antigravity_files(root_dir: str) -> List[str]:
+    if not os.path.isdir(root_dir):
+        return []
+    found: List[str] = []
+    try:
+        entries = sorted(os.listdir(root_dir))
+    except OSError:
+        return []
+    for conv_id in entries:
+        logs_dir = os.path.join(root_dir, conv_id, ".system_generated", "logs")
+        full_p = os.path.join(logs_dir, "transcript_full.jsonl")
+        compact_p = os.path.join(logs_dir, "transcript.jsonl")
+        if os.path.isfile(full_p):
+            found.append(full_p)
+        elif os.path.isfile(compact_p):
+            found.append(compact_p)
+    return found
+
+
+def _clean_agy_arg_value(val: Any) -> Any:
+    """Antigravity transcripts sometimes store stringified JSON values inside args dicts."""
+    if isinstance(val, str) and len(val) >= 2:
+        if (val[0] == '"' and val[-1] == '"') or (val[0] in "{[" and val[-1] in "}]"):
+            try:
+                return json.loads(val)
+            except Exception:
+                return val
+    return val
+
+
+def parse_antigravity_file(path: str) -> List[NormalizedSession]:
+    # Path shape: .../<conv_id>/.system_generated/logs/transcript_full.jsonl
+    parts = path.replace("\\", "/").split("/")
+    conv_id = parts[-4] if len(parts) >= 4 else os.path.splitext(os.path.basename(path))[0]
+
+    models: Counter = Counter()
+    min_ts: Optional[str] = None
+    max_ts: Optional[str] = None
+    in_tok = out_tok = cr_tok = 0
+
+    raw_messages: List[Dict[str, Any]] = []
+    pending_call_ids: List[str] = []
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+
+                ts = obj.get("created_at")
+                if isinstance(ts, str) and ts:
+                    if min_ts is None or ts < min_ts:
+                        min_ts = ts
+                    if max_ts is None or ts > max_ts:
+                        max_ts = ts
+
+                etype = obj.get("type")
+                step_idx = obj.get("step_index", len(raw_messages))
+
+                if etype == "USER_INPUT":
+                    pending_call_ids.clear()
+                    raw_c = str(obj.get("content") or "")
+                    m = USER_REQ_RE.search(raw_c)
+                    user_text = (m.group(1) if m else raw_c).strip()
+                    if user_text:
+                        raw_messages.append({"role": "user", "content": user_text})
+
+                elif etype == "PLANNER_RESPONSE":
+                    pending_call_ids.clear()
+                    model = obj.get("model")
+                    if isinstance(model, str) and model:
+                        models[model] += 1
+                    in_tok += int(obj.get("input_tokens") or 0)
+                    out_tok += int(obj.get("output_tokens") or 0)
+                    cr_tok += int(obj.get("cache_read_tokens") or 0)
+
+                    thinking = str(obj.get("thinking") or "").strip()
+                    content = str(obj.get("content") or obj.get("response") or "").strip()
+                    tcalls_raw = obj.get("tool_calls") or []
+                    tcalls: List[Dict[str, Any]] = []
+                    for idx, tc in enumerate(tcalls_raw):
+                        if not isinstance(tc, dict) or not tc.get("name"):
+                            continue
+                        cid = f"call_{step_idx}_{idx}"
+                        raw_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                        clean_args = {k: _clean_agy_arg_value(v) for k, v in raw_args.items()}
+                        tcalls.append({
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": str(tc["name"]),
+                                "arguments": json.dumps(clean_args, ensure_ascii=False),
+                            },
+                        })
+                        pending_call_ids.append(cid)
+
+                    am: Dict[str, Any] = {"role": "assistant", "content": content}
+                    if thinking:
+                        am["reasoning_content"] = thinking
+                    if tcalls:
+                        am["tool_calls"] = tcalls
+                    if am["content"] or am.get("reasoning_content") or am.get("tool_calls"):
+                        raw_messages.append(am)
+
+                elif etype == "GENERIC" and pending_call_ids:
+                    cid = pending_call_ids.pop(0)
+                    out_str = str(obj.get("content") or "")
+                    is_err = "Command exited with code 1" in out_str[:400] or "Error:" in out_str[:200]
+                    raw_messages.append({
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "content": out_str,
+                        "is_error": is_err,
+                    })
+    except OSError:
+        return []
+
+    norm = finalize_session(
+        agent="antigravity",
+        raw_session_id=conv_id,
+        source_key=path,
+        raw_messages=raw_messages,
+        models_counter=dict(models),
+        started_at=min_ts,
+        updated_at=max_ts,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cache_read_tokens=cr_tok,
+    )
+    return [norm] if norm else []

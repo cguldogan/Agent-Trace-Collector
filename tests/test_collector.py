@@ -1,0 +1,506 @@
+"""Unit & integration tests for agent-trace-collector:
+- All 5 agent trace parsers (Claude Code + subagents + partial line, Codex, OpenCode v1+v2, OMP, Antigravity)
+- SFT-Safe Privacy Firewall (format-preserving surrogates, .env blanking, assistant-secret quarantine, SHA/UUID preservation)
+- Background worker incremental cache, anti-truncation monotonic guard, and deleted-file rescue tombstoning
+- SFT dataset export (`opencode-sft/v2` schema, reasoning modes, zero-leak gate, train/valid split)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Dict, Optional, Sequence, Set, Tuple
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.parsers import NormalizedSession
+from src.parsers.antigravity import parse_antigravity_file
+from src.parsers.claude_code import parse_claude_file
+from src.parsers.codex import parse_codex_file
+from src.parsers.omp import parse_omp_file
+from src.parsers.opencode import parse_opencode_db
+from src.privacy import SessionPrivacyFirewall, verify_zero_leaks
+from src.sft_pipeline import export_sft_dataset, prepare_portable_record
+from src.worker import run_scan_cycle
+
+
+class FakeMemoryStore:
+    """In-memory mirror of PostgresTraceStore's worker & export contract (including monotonic & tombstone rules)."""
+
+    def __init__(self) -> None:
+        self.sources: Dict[str, Dict[str, Any]] = {}
+        self.sessions: Dict[str, Dict[str, Any]] = {}
+        self.heartbeats: int = 0
+        self.interval: int = 3600
+
+    def get_scan_interval(self, fallback: int = 3600) -> int:
+        return self.interval or fallback
+
+    def update_heartbeat(self, **_kwargs: Any) -> None:
+        self.heartbeats += 1
+
+    def load_source_signatures(self, agent: Optional[str] = None) -> Dict[str, Tuple[int, int, str]]:
+        return {
+            k: (v["mtime_ns"], v["size_bytes"], v["status"])
+            for k, v in self.sources.items()
+            if not agent or v["agent"] == agent
+        }
+
+    def upsert_source_and_sessions(
+        self,
+        *,
+        source_key: str,
+        agent: str,
+        mtime_ns: int,
+        size_bytes: int,
+        sessions: Sequence[NormalizedSession],
+        error: Optional[str] = None,
+    ) -> int:
+        for s in sessions:
+            row = asdict(s)
+            row["effective_score"] = s.heuristic_score
+            row["source_deleted"] = False
+            prev = self.sessions.get(s.id)
+            if prev and prev["message_count"] > row["message_count"]:
+                # Monotonic anti-truncation guard
+                row["messages"] = prev["messages"]
+                row["message_count"] = prev["message_count"]
+            self.sessions[s.id] = row
+
+        self.sources[source_key] = {
+            "agent": agent,
+            "mtime_ns": mtime_ns,
+            "size_bytes": size_bytes,
+            "status": "error" if error else "active",
+        }
+        return len(sessions)
+
+    def mark_missing_sources_deleted(self, agent: str, seen_keys: Set[str]) -> int:
+        rescued = 0
+        for sk, meta in self.sources.items():
+            if meta["agent"] == agent and meta["status"] == "active" and sk not in seen_keys:
+                meta["status"] = "deleted_on_host"
+                rescued += 1
+                for s in self.sessions.values():
+                    if s["source_key"] == sk:
+                        s["source_deleted"] = True
+        return rescued
+
+
+class CollectorTestSuite(unittest.TestCase):
+    def setUp(self) -> None:
+        self._old_env = dict(os.environ)
+        os.environ["HOST_HOME"] = "/Users/jdoeuser"
+        os.environ["HOST_USER"] = "jdoeuser"
+        os.environ["REDACT_SALT"] = "unit-test-deterministic-salt"
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self._old_env)
+
+    def test_sft_safe_privacy_firewall_surrogates_and_allowlist(self) -> None:
+        fw = SessionPrivacyFirewall(
+            session_id="claude-code:s1",
+            cwd="/Users/jdoeuser/src/secret-client-app",
+        )
+        git_sha = "a3f91c2e4b5d6a7f8e9c0d1b2a3f4e5d6c7b8a9f"
+        conv_uuid = "12561e83-7eea-44f7-894b-57fa88e67497"
+
+        messages = [
+            {
+                "role": "user",
+                "content": (
+                    f"Check commit {git_sha} (session {conv_uuid}) in /Users/jdoeuser/src/secret-client-app/app.py "
+                    "and test http://100.99.88.77:8420 for alice@acme-corp.io and bob@acme-corp.io."
+                ),
+            },
+            {
+                "role": "assistant",
+                "reasoning_content": "First read .env and run pytest to verify.",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_env",
+                        "type": "function",
+                        "function": {
+                            "name": "Read",
+                            "arguments": json.dumps({"file_path": "/Users/jdoeuser/src/secret-client-app/.env"}),
+                        },
+                    },
+                    {
+                        "id": "call_test",
+                        "type": "function",
+                        "function": {
+                            "name": "Bash",
+                            "arguments": json.dumps({"command": "pytest -q"}),
+                        },
+                    },
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_env",
+                "content": "OPENAI_API_KEY=" + "sk-proj-" + "RealSecretKey1234567890abcdef\nDATABASE_URL=postgresql://admin:MyRealPass99@100.99.88.77:5432/prod",
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_test",
+                "content": "Connecting to postgres://admin:MyRealPass99@100.99.88.77:5432/prod for alice@acme-corp.io -> 4 passed",
+            },
+            {
+                "role": "assistant",
+                "content": f"Verified commit {git_sha} for jdoeuser (key id_ed25519_jdoeuser.pub, %3Ajdoeuser); all 4 tests pass.",
+            },
+        ]
+
+        scrubbed = fw.scrub_messages(messages)
+        serialized = json.dumps(scrubbed)
+
+        # Zero real leaks remain
+        self.assertEqual(verify_zero_leaks(serialized, host_user="jdoeuser"), [])
+        self.assertNotIn("jdoeuser", serialized)
+        self.assertNotIn("100.99.88.77", serialized)
+        self.assertNotIn("alice@acme-corp.io", serialized)
+        self.assertNotIn("MyRealPass99", serialized)
+        self.assertNotIn("RealSecretKey", serialized)
+
+        # Sensitive .env read was completely blanked, NOT quarantined because assistant did NOT emit secrets!
+        self.assertIn("Sensitive file content omitted", scrubbed[2]["content"])
+        self.assertFalse(fw.audit.privacy_quarantine)
+        self.assertIn(".env", fw.audit.sensitive_files_read)
+
+        # Format-preserving surrogates & code-safe allowlist stayed intact!
+        self.assertIn("http://10.10.0.10:8420", scrubbed[0]["content"])
+        self.assertIn("postgres://admin:local_dev_pw@10.10.0.10:5432/prod", scrubbed[3]["content"])
+        self.assertIn("dev1@example.com", scrubbed[0]["content"])
+        self.assertIn("dev2@example.com", scrubbed[0]["content"])
+        # Consistent email mapping across turns:
+        self.assertIn("dev1@example.com", scrubbed[3]["content"])
+        # Git SHA & UUID untouched:
+        self.assertIn(git_sha, scrubbed[0]["content"])
+        self.assertIn(git_sha, scrubbed[4]["content"])
+        self.assertIn(conv_uuid, scrubbed[0]["content"])
+        self.assertIn("/workspace/project/app.py", scrubbed[0]["content"])
+
+    def test_assistant_secret_emission_triggers_quarantine(self) -> None:
+        fw = SessionPrivacyFirewall(session_id="claude-code:q1")
+        messages = [
+            {"role": "user", "content": "Put my token in the curl command"},
+            {
+                "role": "assistant",
+                "content": "Running curl with " + "sk-ant-" + "api03-SuperLiveSecretKey9876543210abcd",
+            },
+        ]
+        scrubbed = fw.scrub_messages(messages)
+        self.assertTrue(fw.audit.privacy_quarantine)
+        self.assertEqual(fw.audit.privacy_risk, "quarantined")
+        self.assertIn("sk-ant-test0000", scrubbed[1]["content"])
+        self.assertEqual(verify_zero_leaks(json.dumps(scrubbed)), [])
+
+    def test_all_five_parsers_worker_tombstone_and_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = {
+                "claude-code": os.path.join(tmp, "claude"),
+                "codex": os.path.join(tmp, "codex"),
+                "opencode": os.path.join(tmp, "opencode"),
+                "omp": os.path.join(tmp, "omp"),
+                "antigravity": os.path.join(tmp, "antigravity"),
+            }
+            for d in roots.values():
+                os.makedirs(d, exist_ok=True)
+
+            # 1. Claude Code fixture (streamed message.id blocks + sidechain branch + subagent + partial trailing line)
+            cc_proj = os.path.join(roots["claude-code"], "-Users-jdoeuser-src-demo")
+            os.makedirs(os.path.join(cc_proj, "ses-cc-1", "subagents"), exist_ok=True)
+            cc_main = os.path.join(cc_proj, "ses-cc-1.jsonl")
+            cc_lines = [
+                {"type": "user", "uuid": "u1", "parentUuid": None, "isSidechain": False, "sessionId": "ses-cc-1", "cwd": "/Users/jdoeuser/src/demo", "timestamp": "2026-12-08T10:00:00Z", "message": {"role": "user", "content": "Fix parser bug and run pytest"}},
+                # Abandoned sidechain branch that must be ignored
+                {"type": "assistant", "uuid": "side1", "parentUuid": "u1", "isSidechain": True, "sessionId": "ses-cc-1", "apiBlockIndex": 0, "message": {"id": "msg_side", "role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "text", "text": "WRONG SIDECHAIN BRANCH"}]}},
+                # Active branch streamed across two lines with same message.id
+                {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "isSidechain": False, "sessionId": "ses-cc-1", "apiBlockIndex": 0, "message": {"id": "msg_1", "role": "assistant", "model": "claude-opus-5-5", "usage": {"input_tokens": 100, "output_tokens": 50}, "content": [{"type": "thinking", "thinking": "Let me run pytest via Bash."}]}},
+                {"type": "assistant", "uuid": "a2", "parentUuid": "a1", "isSidechain": False, "sessionId": "ses-cc-1", "apiBlockIndex": 1, "message": {"id": "msg_1", "role": "assistant", "model": "claude-opus-5-5", "usage": {"input_tokens": 100, "output_tokens": 50}, "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "pytest tests/"}}]}},
+                {"type": "user", "uuid": "u2", "parentUuid": "a2", "isSidechain": False, "sessionId": "ses-cc-1", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "is_error": False, "content": "5 passed in 0.12s"}]}},
+                {"type": "assistant", "uuid": "a3", "parentUuid": "u2", "isSidechain": False, "sessionId": "ses-cc-1", "apiBlockIndex": 0, "message": {"id": "msg_2", "role": "assistant", "model": "claude-opus-5-5", "usage": {"input_tokens": 140, "output_tokens": 40}, "content": [{"type": "text", "text": "Fixed the parser issue and verified all 5 unit tests pass cleanly."}]}},
+            ]
+            with open(cc_main, "w", encoding="utf-8") as fh:
+                for row in cc_lines:
+                    fh.write(json.dumps(row) + "\n")
+                fh.write('{"type":"assistant","half_written_trailing_line":')  # partial flush tolerance
+
+            cc_sub = os.path.join(cc_proj, "ses-cc-1", "subagents", "agent-sub1.jsonl")
+            with open(cc_sub, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "su1", "parentUuid": None, "isSidechain": True, "cwd": "/Users/jdoeuser/src/demo", "message": {"role": "user", "content": "Inspect module"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "uuid": "sa1", "parentUuid": "su1", "isSidechain": True, "message": {"id": "smsg1", "role": "assistant", "model": "claude-haiku-5.5", "content": [{"type": "text", "text": "Inspected the module structure and confirmed exports match."}]}}) + "\n")
+
+            # 2. Codex fixture
+            os.makedirs(os.path.join(roots["codex"], "sessions"), exist_ok=True)
+            cx_path = os.path.join(roots["codex"], "sessions", "rollout-cx-1.jsonl")
+            cx_lines = [
+                {"timestamp": "2026-12-08T11:00:00Z", "type": "session_meta", "payload": {"session_id": "ses-cx-1", "cwd": "/Users/jdoeuser/src/codex-proj"}},
+                {"timestamp": "2026-12-08T11:00:01Z", "type": "turn_context", "payload": {"model": "gpt-5.3-codex", "cwd": "/Users/jdoeuser/src/codex-proj"}},
+                {"timestamp": "2026-12-08T11:00:02Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run cargo test"}]}},
+                {"timestamp": "2026-12-08T11:00:03Z", "type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Running cargo test."}]}},
+                {"timestamp": "2026-12-08T11:00:04Z", "type": "response_item", "payload": {"type": "function_call", "call_id": "cx_call_1", "name": "exec_command", "arguments": json.dumps({"cmd": "cargo test"})}},
+                {"timestamp": "2026-12-08T11:00:05Z", "type": "response_item", "payload": {"type": "function_call_output", "call_id": "cx_call_1", "output": "test result: ok. 12 passed"}},
+                {"timestamp": "2026-12-08T11:00:06Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "All 12 Rust tests in cargo test passed without warnings."}]}},
+            ]
+            with open(cx_path, "w", encoding="utf-8") as fh:
+                for row in cx_lines:
+                    fh.write(json.dumps(row) + "\n")
+
+            # 3. OpenCode SQLite fixture (v1 + v2 tables)
+            oc_db_path = os.path.join(roots["opencode"], "opencode.db")
+            con = sqlite3.connect(oc_db_path)
+            con.executescript("""
+                CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, model TEXT, time_created INT, time_updated INT, tokens_input INT, tokens_output INT, tokens_reasoning INT, tokens_cache_read INT, tokens_cache_write INT);
+                CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INT, data TEXT);
+                CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INT, data TEXT);
+                CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, model TEXT, time_created INT, time_updated INT, tokens_input INT, tokens_output INT, tokens_reasoning INT, tokens_cache_read INT, tokens_cache_write INT);
+                CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INT, time_created INT, data TEXT);
+            """)
+            con.execute("INSERT INTO session VALUES ('oc-1', NULL, '/Users/jdoeuser/src/oc-app', 'OpenCode task', 'claude-opus-5-5', 1765000000000, 1765000060000, 200, 80, 20, 0, 0)")
+            con.execute("INSERT INTO message VALUES ('m1', 'oc-1', 1, ?)", (json.dumps({"role": "user"}),))
+            con.execute("INSERT INTO part VALUES ('p1', 'm1', 'oc-1', 1, ?)", (json.dumps({"type": "text", "text": "Run npm test"}),))
+            con.execute("INSERT INTO message VALUES ('m2', 'oc-1', 2, ?)", (json.dumps({"role": "assistant", "modelID": "claude-opus-5-5"}),))
+            con.execute("INSERT INTO part VALUES ('p2', 'm2', 'oc-1', 2, ?)", (json.dumps({"type": "reasoning", "text": "Executing npm test"}),))
+            con.execute("INSERT INTO part VALUES ('p3', 'm2', 'oc-1', 3, ?)", (json.dumps({"type": "tool", "tool": "bash", "callID": "oc_c1", "state": {"status": "completed", "input": {"command": "npm test"}, "output": "PASS all suites"}}),))
+            con.execute("INSERT INTO part VALUES ('p4', 'm2', 'oc-1', 4, ?)", (json.dumps({"type": "step-finish"}),))
+            con.execute("INSERT INTO part VALUES ('p5', 'm2', 'oc-1', 5, ?)", (json.dumps({"type": "text", "text": "Ran npm test and confirmed every test suite passed."}),))
+            con.execute("INSERT INTO session_v2 VALUES ('oc-v2', NULL, '/Users/jdoeuser/src/oc-v2', 'V2 task', 'glm-5.3', 1765000100000, 1765000160000, 50, 30, 0, 0, 0)")
+            con.execute("INSERT INTO session_message VALUES ('vm1', 'oc-v2', 'user', 1, 1, ?)", (json.dumps({"text": "Explain architecture"}),))
+            con.execute("INSERT INTO session_message VALUES ('vm2', 'oc-v2', 'assistant', 2, 2, ?)", (json.dumps({"model": "glm-5.3", "content": "The service uses a layered architecture separating storage and transport."}),))
+            con.commit()
+            con.close()
+
+            # 4. OMP fixture
+            os.makedirs(os.path.join(roots["omp"], "agent", "sessions"), exist_ok=True)
+            omp_path = os.path.join(roots["omp"], "agent", "sessions", "omp-1.jsonl")
+            omp_lines = [
+                {"type": "session", "id": "omp-1", "cwd": "/Users/jdoeuser/src/omp-proj", "timestamp": "2026-12-08T12:00:00Z"},
+                {"type": "title", "title": "OMP Python test"},
+                {"type": "message", "id": "n1", "parentId": None, "message": {"role": "user", "content": [{"type": "text", "text": "Run unittest"}]}},
+                {"type": "message", "id": "n2", "parentId": "n1", "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "thinking", "thinking": "Calling bash"}, {"type": "toolCall", "id": "omp_c1", "name": "bash", "arguments": {"command": "python3 -m unittest"}}]}},
+                {"type": "message", "id": "n3", "parentId": "n2", "message": {"role": "toolResult", "toolCallId": "omp_c1", "toolName": "bash", "isError": False, "content": [{"type": "text", "text": "OK (3 tests)"}]}},
+                {"type": "message", "id": "n4", "parentId": "n3", "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "text", "text": "All 3 unit tests ran and passed via unittest."}]}},
+            ]
+            with open(omp_path, "w", encoding="utf-8") as fh:
+                for row in omp_lines:
+                    fh.write(json.dumps(row) + "\n")
+
+            # 5. Antigravity fixture
+            agy_dir = os.path.join(roots["antigravity"], "conv-agy-1", ".system_generated", "logs")
+            os.makedirs(agy_dir, exist_ok=True)
+            agy_path = os.path.join(agy_dir, "transcript_full.jsonl")
+            agy_lines = [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-08T13:00:00Z", "content": "<USER_REQUEST>\nRun go test\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-08T13:00:02Z", "model": "gemini-4-carbon", "input_tokens": 100, "output_tokens": 40, "thinking": "Execute go test.", "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"go test ./..."'}}]},
+                {"step_index": 2, "type": "GENERIC", "created_at": "2026-12-08T13:00:04Z", "content": "Command exited with code 0.\nok  pkg/api 0.03s"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-08T13:00:06Z", "model": "gemini-4-carbon", "input_tokens": 130, "output_tokens": 35, "thinking": "Done.", "content": "Executed go test ./... and verified pkg/api passes."},
+            ]
+            with open(agy_path, "w", encoding="utf-8") as fh:
+                for row in agy_lines:
+                    fh.write(json.dumps(row) + "\n")
+
+            # Verify individual parsers first
+            self.assertEqual(len(parse_claude_file(cc_main)), 1)
+            self.assertEqual(len(parse_claude_file(cc_sub)), 1)
+            self.assertEqual(len(parse_codex_file(cx_path)), 1)
+            self.assertEqual(len(parse_opencode_db(roots["opencode"])), 2)
+            self.assertEqual(len(parse_omp_file(omp_path)), 1)
+            self.assertEqual(len(parse_antigravity_file(agy_path)), 1)
+
+            # Verify sidechain was ignored and high heuristic score (5) assigned on verified Claude run
+            cc_parsed = parse_claude_file(cc_main)[0]
+            self.assertNotIn("WRONG SIDECHAIN BRANCH", json.dumps(cc_parsed.messages))
+            self.assertEqual(cc_parsed.heuristic_score, 5)
+            self.assertTrue(cc_parsed.has_verification)
+            self.assertTrue(cc_parsed.has_thinking)
+
+            # Run full worker scan cycle #1
+            store = FakeMemoryStore()
+            res1 = run_scan_cycle(store, roots=roots, concurrency=2)
+            self.assertEqual(res1["errors"], 0)
+            self.assertEqual(len(store.sessions), 7)  # 2 claude (1 main + 1 sub) + 1 codex + 2 opencode + 1 omp + 1 antigravity
+
+            # Run worker scan cycle #2 -> incremental cache skips 100% of unchanged files!
+            res2 = run_scan_cycle(store, roots=roots, concurrency=2)
+            self.assertEqual(res2["files_ingested"], 0)
+            self.assertGreaterEqual(res2["files_skipped"], 6)
+
+            # Test Monotonic Anti-Truncation Guard: overwrite OMP file with a truncated 2-message stub
+            orig_omp_msgs = store.sessions["omp:omp-1"]["message_count"]
+            self.assertEqual(orig_omp_msgs, 4)
+            with open(omp_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "session", "id": "omp-1", "cwd": "/Users/jdoeuser/src/omp-proj"}) + "\n")
+                fh.write(json.dumps({"type": "message", "id": "n1", "parentId": None, "message": {"role": "user", "content": [{"type": "text", "text": "Stub"}]}}) + "\n")
+                fh.write(json.dumps({"type": "message", "id": "n2", "parentId": "n1", "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "text", "text": "Stub reply that is shorter than original."}]}}) + "\n")
+            run_scan_cycle(store, roots=roots, concurrency=2)
+            self.assertEqual(store.sessions["omp:omp-1"]["message_count"], 4)  # Richer 4-turn trajectory preserved!
+
+            # Test Pre-Deletion Tombstone Rescue: delete Claude Code file from disk!
+            os.remove(cc_main)
+            res_del = run_scan_cycle(store, roots=roots, concurrency=2)
+            self.assertEqual(res_del["files_rescued"], 1)
+            self.assertIn("claude-code:ses-cc-1", store.sessions)
+            self.assertTrue(store.sessions["claude-code:ses-cc-1"]["source_deleted"])
+            self.assertEqual(store.sessions["claude-code:ses-cc-1"]["message_count"], 4)
+
+            # Test SFT Dataset Export across reasoning modes (`inline` & `drop`)
+            top_rows = [r for r in store.sessions.values() if not r["is_subagent"]]
+            out_inline = Path(tmp) / "export_inline"
+            rep_inline = export_sft_dataset(top_rows, output_dir=out_inline, reasoning_mode="inline", valid_ratio=0.2)
+            self.assertEqual(rep_inline["validation"]["errors"], 0)
+            self.assertTrue(rep_inline["validation"]["zero_leak_verified"])
+            self.assertEqual(rep_inline["emitted_total"], 6)
+            self.assertGreaterEqual(rep_inline["train_records"], 4)
+            self.assertGreaterEqual(rep_inline["valid_records"], 1)
+
+            train_text = (out_inline / "train.jsonl").read_text(encoding="utf-8")
+            self.assertIn("<think>", train_text)
+            self.assertEqual(verify_zero_leaks(train_text, host_user="jdoeuser"), [])
+
+            # Also verify `drop` mode removes all <think> and reasoning_content
+            rec_drop, errs_drop = prepare_portable_record(store.sessions["claude-code:ses-cc-1"], reasoning_mode="drop")
+            self.assertEqual(errs_drop, [])
+            drop_json = json.dumps(rec_drop)
+            self.assertNotIn("<think>", drop_json)
+            self.assertNotIn("reasoning_content", drop_json)
+
+    def test_llm_verdict_parsing_and_config_masking(self) -> None:
+        from src.curation import condense_for_judge, parse_verdict
+        from src.db import default_llm_config, mask_llm_config
+
+        cfg = default_llm_config()
+        cfg["api_key"] = "sk-local-demo-gateway-key"
+        masked = mask_llm_config(cfg)
+        self.assertEqual(masked["api_key"], "")
+        self.assertTrue(masked["has_api_key"])
+        self.assertEqual(masked["api_key_preview"], "sk-lo...-key")
+
+        raw = json.dumps({
+            "score": 5,
+            "completed": True,
+            "task_type": "bugfix",
+            "difficulty": "hard",
+            "topic": "Fix async deadlock",
+            "reason": "Cleanly reproduced and resolved race condition with unit test.",
+            "pii_clean": False,
+            "pii_findings": ["Customer Acme Corp internal codename in prose"],
+        })
+        v = parse_verdict(raw, model_name="GLM-5.3-Flash-EXL3")
+        self.assertIsNotNone(v)
+        assert v is not None
+        self.assertEqual(v["score"], 5)
+        self.assertEqual(v["task_type"], "bugfix")
+        self.assertEqual(v["difficulty"], "hard")
+        self.assertFalse(v["pii_clean"])
+        self.assertEqual(v["model"], "GLM-5.3-Flash-EXL3")
+        self.assertEqual(len(v["pii_findings"]), 1)
+
+        condensed = condense_for_judge(
+            [
+                {"role": "user", "content": "Fix deadlock"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": '{"command":"pytest"}'}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "1 passed"},
+                {"role": "assistant", "content": "Deadlock fixed."},
+            ],
+            tool_error_count=0,
+        )
+        self.assertIn("ASSISTANT STEPS & ARGUMENTS", condensed)
+        self.assertIn("TOOL OUTPUT SAMPLES", condensed)
+
+    def test_incidental_surrogate_promotion_and_llm_auto_scrub(self) -> None:
+        from src.curation import parse_verdict
+        from src.privacy import apply_llm_pii_replacements
+
+        # 1. Multi-turn coding trajectory (>=3 assistant turns) with 1 incidental token in a curl test:
+        # token is scrubbed to a surrogate and session is classified as "scrubbed" (NOT quarantined!)
+        fw = SessionPrivacyFirewall(session_id="claude-code:multi-1")
+        msgs = [
+            {"role": "user", "content": "Fix health endpoint and test against local gateway"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Read", "arguments": '{"file_path":"server.py"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "def health(): return 'ok'"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "Bash", "arguments": '{"command":"curl -H \\"Authorization: Bearer sk-local-demo-gateway-key\\" http://127.0.0.1:4000/v1/models"}'}}]},
+            {"role": "tool", "tool_call_id": "c2", "content": "200 OK"},
+            {"role": "assistant", "content": "Health endpoint and gateway connectivity verified cleanly."},
+        ]
+        scrubbed = fw.scrub_messages(msgs)
+        self.assertFalse(fw.audit.privacy_quarantine)
+        self.assertEqual(fw.audit.privacy_risk, "scrubbed")
+        self.assertNotIn("sk-local-demo-gateway-key", json.dumps(scrubbed))
+
+        # 2. LLM semantic PII replacement extracts `{find, replace}` and scrubs all turns + title + tool args
+        verdict_json = json.dumps({
+            "score": 4,
+            "completed": True,
+            "task_type": "feature",
+            "difficulty": "medium",
+            "topic": "Update billing client",
+            "reason": "Implemented client retry cleanly.",
+            "pii_clean": False,
+            "pii_findings": ["Real person name and private corp domain"],
+            "pii_replacements": [
+                {"find": "Johnathan Realperson", "replace": "Alex Dev", "category": "person_name"},
+                {"find": "billing.secretcorp.internal", "replace": "billing.example.com", "category": "hostname"},
+                {"find": "python3", "replace": "SHOULD_BE_IGNORED", "category": "protected"},
+            ],
+        })
+        parsed_v = parse_verdict(verdict_json, model_name="GLM-5.3-Flash-EXL3")
+        assert parsed_v is not None
+        self.assertEqual(len(parsed_v["pii_replacements"]), 3)
+
+        sem_msgs = [
+            {"role": "user", "content": "Fix billing.secretcorp.internal timeout reported by Johnathan Realperson"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "Bash", "arguments": '{"command":"python3 test.py --host billing.secretcorp.internal"}'}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": "OK"},
+            {"role": "assistant", "content": "Fixed timeout for Johnathan Realperson."},
+        ]
+        new_msgs, new_title, new_proj, applied = apply_llm_pii_replacements(
+            sem_msgs,
+            "Fix billing.secretcorp.internal for Johnathan Realperson",
+            "secretcorp-app",
+            parsed_v["pii_replacements"],
+        )
+        dumped = json.dumps(new_msgs)
+        self.assertNotIn("Johnathan Realperson", dumped)
+        self.assertNotIn("billing.secretcorp.internal", dumped)
+        self.assertIn("Alex Dev", dumped)
+        self.assertIn("billing.example.com", dumped)
+        self.assertIn("python3", dumped)  # protected keyword untouched!
+        self.assertIn("Alex Dev", new_title)
+        self.assertEqual(len(applied), 2)
+
+    def test_configurable_judge_system_prompt_and_default_reset(self) -> None:
+        from src.curation import JUDGE_SYSTEM, JudgeClient
+        from src.db import default_llm_config, mask_llm_config
+
+        cfg = default_llm_config()
+        self.assertEqual(cfg["system_prompt"], JUDGE_SYSTEM)
+
+        masked = mask_llm_config(cfg)
+        self.assertEqual(masked["default_system_prompt"], JUDGE_SYSTEM)
+        self.assertFalse(masked["is_custom_prompt"])
+
+        custom_prompt = "Custom SFT Judge rubric: require Swift Testing @Test assertions for 5 stars."
+        client_custom = JudgeClient.from_config({**cfg, "system_prompt": custom_prompt})
+        self.assertEqual(client_custom.system_prompt, custom_prompt)
+        masked_custom = mask_llm_config({**cfg, "system_prompt": custom_prompt})
+        self.assertTrue(masked_custom["is_custom_prompt"])
+        self.assertEqual(masked_custom["default_system_prompt"], JUDGE_SYSTEM)
+
+        # Empty/blank system_prompt safely falls back to JUDGE_SYSTEM
+        client_blank = JudgeClient.from_config({**cfg, "system_prompt": "   "})
+        self.assertEqual(client_blank.system_prompt, JUDGE_SYSTEM)
+
+
+if __name__ == "__main__":
+    unittest.main()

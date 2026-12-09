@@ -1,0 +1,293 @@
+# Agent Trace Collector — Multi-Agent SFT Dataset Platform
+
+Continuously archives coding-agent trajectories from **Claude Code**, **Codex**, **OpenCode**, **Oh-My-Pi (`omp`)**, and **Antigravity / Gemini CLI** into **PostgreSQL 16 (`JSONB`)** via a dedicated background worker — scrubbing PII/secrets *before* database storage using format-preserving surrogates, curating with a web-configurable **Local LLM Judge & Semantic PII Auto-Scrubber**, and exporting validated `opencode-sft/v2` (`train.jsonl` + `valid.jsonl`) datasets ready for **NVIDIA CUDA (TRL / Unsloth / Axolotl / LLaMA-Factory)** and **Apple Silicon (`mlx_lm.lora`)**.
+
+---
+
+## Quick Start
+
+```bash
+cd ~/src/agent-trace-collector
+docker compose up -d --build
+open http://127.0.0.1:8430
+```
+
+- **Web UI & REST API:** `http://127.0.0.1:8430` (or across your Tailnet via `http://<tailscale-ip>:8430` when `BIND_HOST=0.0.0.0` in `.env`)
+- **PostgreSQL 16:** `postgresql://traces:<POSTGRES_PASSWORD>@127.0.0.1:5433/agent_traces` (always bound strictly to `127.0.0.1`)
+
+---
+
+## System Architecture
+
+1. **`agent-trace-db` (`postgres:16-alpine`):**
+   - Stores normalized multi-turn trajectories in TOAST-compressed `JSONB` (handling 150+ MB agent sessions cleanly without BSON size caps) with `GIN` indexes on tools/metadata and full-text search.
+2. **`agent-trace-worker` (`src/worker.py`):**
+   - Dedicated background collector (`SCAN_INTERVAL_SEC=3600` = 1h by default; adjustable live in the Web UI, plus `<1s` Postgres `LISTEN/NOTIFY` wakeups via `POST /api/wake` or `hooks/notify-collector.sh`).
+   - **Never-Delete Retention:** When any CLI deletes or rotates old transcripts on disk, Postgres marks `source_deleted = TRUE` (**Rescued**) and preserves 100% of the archived conversation.
+   - **Monotonic Anti-Truncation:** Truncated files on disk never overwrite richer stored trajectories.
+3. **SFT-Safe Privacy Firewall (`src/privacy.py`):**
+   - Runs **on ingest before Postgres `INSERT`** using session-consistent, format-preserving surrogates (`dev1@example.com`, `10.10.0.10`, `/workspace/project`, `dev`, `local_dev_pw`, test-shaped vendor tokens) so URLs, JSON arguments, and code syntax remain valid for the learner model.
+   - Blanks `.env*`, `*.pem`, `*.key`, `.ssh/*`, `auth.json`, and credential file reads while preserving git SHAs, UUIDs, and lockfile hashes.
+   - Quarantines genuine credential-file writes (`privacy_quarantine = TRUE`), while promoting incidental surrogate-scrubbed coding sessions to `Scrubbed`.
+4. **Web-Configurable Local LLM Judge & Semantic PII Auto-Scrubber (`src/curation.py`):**
+   - Connects to any OpenAI-compatible local endpoint (`/v1/models` discovery, model switcher, editable system prompt + one-click factory reset).
+   - Scores trajectories `1–5★`, labels `task_type` and `difficulty`, and extracts `{find, replace}` surrogate spans for semantic PII (real personal/company/domain names) to auto-scrub and promote quarantined trajectories in-place.
+
+---
+
+## SFT Dataset Builder (`src/sft_pipeline.py`)
+
+Raw CLI logs across 5 different agents have incompatible event schemas, missing tool JSON Schemas, orphaned tool calls, and 100k+ char terminal dumps. The **SFT Dataset Builder** runs a 6-stage preparation pipeline whenever an export is triggered from the Web UI or `POST /api/export`:
+
+1. **Multi-Agent Normalization:** Unifies Claude Code (+ `subagents/`), Codex, OpenCode (`opencode.db` v1 & v2), OMP, and Antigravity into canonical OpenAI `messages` (`system` → `user` → `assistant` → `tool`).
+2. **OpenAI Tool-Schema Synthesis (`synthesize_tool_schemas`):** Reconstructs valid `type: "function"` JSON Schemas for every tool invoked in the trajectory so HuggingFace / vLLM / SGLang / MLX `apply_chat_template(..., tools=record["tools"])` renders tool declarations accurately.
+3. **Strict Call/Result Pairing (`normalize_call_result_pairing`):** Guarantees every `assistant.tool_calls[i].id` is followed in exact order by a matching `role: "tool"` message with valid JSON object `arguments` (dropping trailing aborted calls or orphaned tool outputs that crash strict chat templates).
+4. **Smart Context Budgeting (`sanitize_and_cap_messages`):** Strips base64 `data:` URIs, `<svg>` blocks, and binary noise, then smart-truncates oversized tool outputs (**35% head + middle `error/traceback/fail` lines + 25% tail**) scaled proportionally to `student_context` (`16k` / `32k` / `64k` / `128k`).
+5. **Non-Destructive Reasoning Policy (`apply_reasoning_mode`):**
+   - `inline`: Wraps teacher reasoning inside `<think>\n...\n</think>` in `assistant.content` (recommended for reasoning students: Qwen3, DeepSeek-R1, GLM-Z1/5, Nemotron).
+   - `drop`: Strips thinking blocks (recommended for standard non-thinking instruct models).
+   - `field`: Preserves `reasoning_content` as a separate JSON field on assistant turns.
+6. **Zero-Leak Gate & Seeded Session Split:** Runs `validate_record()` + `verify_zero_leaks()` on every line and performs a deterministic session-level split (`train.jsonl` + `valid.jsonl` + `report.json`) so turns from the same session never leak between train and validation.
+
+### Builder Filter & Parameter Reference
+
+| Option / API Key | Default | Purpose |
+| :--- | :--- | :--- |
+| `name` | `sft-export-<ts>` | Output folder under `./exports/<name>/` |
+| `filters.agent` | `"all"` | `"all"` or one of `claude-code`, `codex`, `opencode`, `omp`, `antigravity` |
+| `filters.model_prefix` | `""` | Filter teacher prefix (e.g. `"claude-opus"`, `"gpt-5"`) |
+| `filters.min_score` | `4` | Minimum `effective_score` (`1–5`, uses LLM Judge score when available) |
+| `filters.min_tool_calls` | `1` | Minimum paired tool calls per session (`≥ 1` skips plain Q&A chat) |
+| `filters.exclude_quarantined` | `true` | Excludes unapproved `privacy_quarantine = TRUE` sessions (`Clean` & `Scrubbed` are included) |
+| `filters.include_subagents` | `false` | Whether to include delegated subagent trajectories |
+| `filters.has_verification` | `unset` | Set `true` to keep only trajectories with test/build/lint verification |
+| `reasoning_mode` | `"inline"` | `"inline"` (`<think>...</think>`), `"drop"`, or `"field"` (`reasoning_content`) |
+| `student_context` | `32768` | Target student sequence length (`16384`, `32768`, `65536`, `131072`) |
+| `valid_ratio` | `0.05` | Holdout fraction written to `valid.jsonl` (`0.0` – `0.5`) |
+
+---
+
+## Exported Record Schema (`opencode-sft/v2`)
+
+Every line in `train.jsonl` and `valid.jsonl` is a standalone JSON object conforming to `opencode-sft/v2` — directly consumable by external Python dataset libraries, HuggingFace `datasets.load_dataset("json", ...)`, PyTorch `DataLoader`s, or MLX:
+
+```json
+{
+  "schema_version": "opencode-sft/v2",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are an expert software engineering agent. Explore the repository, use tools carefully, verify your changes with tests or builds when possible, and respond concisely."
+    },
+    {
+      "role": "user",
+      "content": "Fix the failing parser test in /workspace/project/tests/test_app.py"
+    },
+    {
+      "role": "assistant",
+      "content": "<think>\nLet's run pytest first to inspect the failure.\n</think>\n",
+      "tool_calls": [
+        {
+          "id": "toolu_01",
+          "type": "function",
+          "function": {
+            "name": "Bash",
+            "arguments": "{\"command\": \"pytest -q\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "toolu_01",
+      "content": "1 failed, 4 passed in 0.14s ..."
+    },
+    {
+      "role": "assistant",
+      "content": "<think>\nThe assertion failed on empty input; let's patch it.\n</think>\nFixed the edge case and verified all 5 tests pass."
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "Bash",
+        "description": "Invoke Bash.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string" }
+          }
+        }
+      }
+    }
+  ],
+  "metadata": {
+    "conversation_id": "<sha256-of-agent-and-session-id>",
+    "source_kind": "claude-code-sft",
+    "agent": "claude-code",
+    "model": "claude-opus-4-6",
+    "is_subagent": false,
+    "message_count": 5,
+    "tool_call_count": 1,
+    "tool_success_count": 1,
+    "tool_error_count": 0,
+    "tool_outcomes": { "toolu_01": "completed" },
+    "has_verification": true,
+    "total_tool_tokens": 112,
+    "token_estimate": {
+      "method": "characters_div_4",
+      "payload_tokens": 420,
+      "tool_tokens": 112
+    },
+    "labels": {
+      "outcome": "verified",
+      "quality_score": 5
+    }
+  }
+}
+```
+
+Each export directory `./exports/<dataset-name>/` contains:
+- `train.jsonl` — Training split
+- `valid.jsonl` — Validation split
+- `report.json` — Export audit manifest (filter recipe, record/token counts, tool-call totals, truncation counts, and zero-leak verification summary)
+
+---
+
+## Programmatic API (Pulling Datasets to NVIDIA / Remote Nodes)
+
+Any training rig or Python library on your LAN / Tailnet can trigger builds and stream JSONL splits directly over HTTP without SSH/SCP:
+
+```bash
+COLLECTOR_URL="http://<your-tailscale-ip>:8430"   # or http://127.0.0.1:8430 locally
+
+# 1. Trigger a fresh SFT export programmatically
+curl -sS -X POST "$COLLECTOR_URL/api/export" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "opus-cuda-32k-v1",
+    "reasoning_mode": "inline",
+    "student_context": 32768,
+    "valid_ratio": 0.05,
+    "filters": {
+      "agent": "all",
+      "model_prefix": "claude-opus",
+      "min_score": 4,
+      "min_tool_calls": 1,
+      "exclude_quarantined": true,
+      "include_subagents": false
+    }
+  }' | jq '.export_run.id, .report'
+
+# 2. Download train.jsonl, valid.jsonl, and report.json by export ID (e.g. ID=1)
+mkdir -p ./data/opus-cuda-32k-v1
+curl -fSL "$COLLECTOR_URL/api/exports/1/download?file=train"  -o ./data/opus-cuda-32k-v1/train.jsonl
+curl -fSL "$COLLECTOR_URL/api/exports/1/download?file=valid"  -o ./data/opus-cuda-32k-v1/valid.jsonl
+curl -fSL "$COLLECTOR_URL/api/exports/1/download?file=report" -o ./data/opus-cuda-32k-v1/report.json
+```
+
+Other useful endpoints for custom libraries:
+- `GET /api/stats` — Corpus totals, per-agent/per-model token counts, worker heartbeat, and `recent_exports` list (with export IDs).
+- `GET /api/sessions?min_score=4&exclude_quarantined=1&limit=100&offset=0` — Paginated trajectory index.
+- `GET /api/sessions/<urlencoded-id>?reasoning=inline` — Full session row + live `sft_preview` (`opencode-sft/v2` record).
+
+---
+
+## Training Guides (NVIDIA CUDA & Apple Silicon)
+
+### 1. NVIDIA GPUs / DGX — HuggingFace `datasets` + TRL (`SFTTrainer`) / Unsloth
+
+Because every JSONL row already carries standard OpenAI `messages` and `tools`, HuggingFace tokenizers (`Qwen2.5/Qwen3`, `Llama-3.x`, `GLM-4/5`, `Mistral`, `DeepSeek`) format tool calls natively via `tokenizer.apply_chat_template`:
+
+```python
+import json
+from datasets import load_dataset
+from transformers import AutoTokenizer
+
+MODEL_ID = "Qwen/Qwen3-14B"  # or any tool-calling base/instruct checkpoint
+DATA_DIR = "./data/opus-cuda-32k-v1"
+
+tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+
+def parse_tool_args(messages):
+    """HuggingFace Jinja chat templates accept dict arguments on tool_calls;
+    opencode-sft/v2 stores OpenAI-spec JSON strings, so normalize cleanly for Jinja."""
+    out = []
+    for m in messages:
+        m = dict(m)
+        if m.get("tool_calls"):
+            tcs = []
+            for tc in m["tool_calls"]:
+                tc = dict(tc)
+                fn = dict(tc["function"])
+                if isinstance(fn.get("arguments"), str):
+                    fn["arguments"] = json.loads(fn["arguments"])
+                tc["function"] = fn
+                tcs.append(tc)
+            m["tool_calls"] = tcs
+        out.append(m)
+    return out
+
+def format_row(example):
+    text = tokenizer.apply_chat_template(
+        parse_tool_args(example["messages"]),
+        tools=example["tools"] or None,
+        tokenize=False,
+        add_generation_prompt=False,
+    )
+    return {"text": text}
+
+ds = load_dataset(
+    "json",
+    data_files={"train": f"{DATA_DIR}/train.jsonl", "validation": f"{DATA_DIR}/valid.jsonl"},
+)
+ds = ds.map(format_row, remove_columns=ds["train"].column_names)
+```
+
+Pass `ds["train"]` and `ds["validation"]` directly into **Unsloth** (`FastLanguageModel` + `SFTTrainer(..., dataset_text_field="text", max_seq_length=32768, packing=False)`) or standard **TRL `SFTTrainer`** with FlashAttention-2 / Liger-Kernel and assistant-only completion masking (`DataCollatorForCompletionOnlyLM` or TRL's `assistant_only_loss=True`).
+
+### 2. NVIDIA GPUs — Axolotl / LLaMA-Factory
+
+- **Axolotl (`chat_template` + `field_messages: messages`, `field_tools: tools`):**
+  ```yaml
+  datasets:
+    - path: ./data/opus-cuda-32k-v1/train.jsonl
+      type: chat_template
+      field_messages: messages
+      field_tools: tools
+      roles_to_train: ["assistant"]
+  test_datasets:
+    - path: ./data/opus-cuda-32k-v1/valid.jsonl
+      type: chat_template
+      field_messages: messages
+      field_tools: tools
+  sequence_len: 32768
+  flash_attention: true
+  sample_packing: false
+  ```
+- **LLaMA-Factory (`formatting: openai`):** Point `dataset_info.json` at `train.jsonl` with `"formatting": "openai"`, `"columns": {"messages": "messages", "tools": "tools"}` and train with `cutoff_len: 32768`, `mask_history: false` (trains all assistant turns while masking user/tool observations).
+
+### 3. Apple Silicon — MLX LoRA (`mlx_lm.lora`)
+
+```bash
+mlx_lm.lora \
+  --model <your-mlx-base-model> \
+  --train \
+  --data ~/src/agent-trace-collector/exports/<dataset-name> \
+  --mask-prompt \
+  --max-seq-length 32768
+```
+
+---
+
+## Optional: Instant Capture & Remote Laptop Push
+
+- **Claude Code `SessionEnd` Hook (`<1s` wakeup):** Add `~/src/agent-trace-collector/hooks/notify-collector.sh` (`chmod +x`) to `~/.claude/settings.json`.
+- **Push Traces from Another Machine:** Use `laptop/push_traces.py` against `POST /api/ingest` with `Authorization: Bearer <INGEST_TOKEN>`.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
