@@ -883,11 +883,55 @@ function jumpToBuilderModel(model) {
   switchTab('builder', document.querySelectorAll('.tab')[2]);
 }
 
+async function refreshActiveTabViews() {
+  if (!document.getElementById('tab-explorer').classList.contains('hidden')) {
+    await loadSessions(currentOffset);
+  }
+  if (!document.getElementById('tab-builder').classList.contains('hidden')) {
+    await previewExportCount();
+  }
+  if (activeSessionId) {
+    await reloadDrawer();
+  }
+}
+
+async function waitForWorkerCycleAndRefresh(startCycles, onStatus) {
+  let seenBusy = false;
+  for (let i = 0; i < 45; i++) {
+    await new Promise(res => setTimeout(res, 1100));
+    await loadStats();
+    const w = (statsCache || {}).worker || {};
+    if (w.mode === 'scanning' || w.mode === 'judging') {
+      seenBusy = true;
+      if (onStatus) {
+        onStatus(w.mode === 'judging' ? `Judging ${w.current_agent || ''}...` : `Scanning ${w.current_agent || ''}...`);
+      }
+      continue;
+    }
+    if (seenBusy || Number(w.cycles_completed || 0) > startCycles || i >= 2) {
+      break;
+    }
+  }
+  await loadStats();
+  await refreshActiveTabViews();
+}
+
 async function triggerScan(force) {
   const btn = document.getElementById('scanBtn');
+  const startCycles = Number((((statsCache || {}).worker) || {}).cycles_completed || 0);
+  btn.disabled = true;
   btn.textContent = 'Waking Worker...';
-  await fetch('/api/wake', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({force}) });
-  setTimeout(() => { btn.textContent = 'Scan Now'; loadStats(); }, 1200);
+  try {
+    await fetch('/api/wake', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ force: Boolean(force) }),
+    });
+    await waitForWorkerCycleAndRefresh(startCycles, txt => { btn.textContent = txt; });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Scan Now';
+  }
 }
 
 async function updateInterval(sec) {
@@ -1366,17 +1410,19 @@ async function runLlmBatchNow() {
 
 async function triggerAutoScrub(btn) {
   const orig = btn.textContent;
+  const startCycles = Number((((statsCache || {}).worker) || {}).cycles_completed || 0);
   btn.disabled = true;
-  btn.textContent = 'Auto-Scrubbing in Worker...';
+  btn.textContent = 'Auto-Scrubbing...';
   try {
     const r = await fetch('/api/privacy/auto-scrub', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Failed to start auto-scrub');
-    setTimeout(() => { loadStats(); if (!document.getElementById('tab-explorer').classList.contains('hidden')) loadSessions(currentOffset); }, 1500);
+    await waitForWorkerCycleAndRefresh(startCycles, txt => { btn.textContent = txt; });
   } catch (err) {
     alert('Auto-scrub error: ' + err.message);
   } finally {
-    setTimeout(() => { btn.disabled = false; btn.textContent = orig; }, 2000);
+    btn.disabled = false;
+    btn.textContent = orig;
   }
 }
 </script>
