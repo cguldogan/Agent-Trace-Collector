@@ -429,6 +429,38 @@ class CollectorTestSuite(unittest.TestCase):
         )
         self.assertIn("ASSISTANT STEPS & ARGUMENTS", condensed)
         self.assertIn("TOOL OUTPUT SAMPLES", condensed)
+        self.assertIn("VERIFICATION DETECTED: True (pytest)", condensed)
+
+        # Verify Codex custom `exec` JS REPL wrapper (`npx playwright test` & `dotnet test`) + long-session tail window
+        from src.curation import detect_verification
+
+        long_msgs = [{"role": "user", "content": "Build .NET + React ERP and verify with Playwright"}]
+        for i in range(42):
+            long_msgs.append({"role": "assistant", "content": f"Intermediate step {i}"})
+        long_msgs.append({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "cx_exec_1",
+                "type": "function",
+                "function": {
+                    "name": "exec",
+                    "arguments": '{"input":"text(await tools.exec_command({cmd:\\"dotnet test && npx playwright test\\"}));"}',
+                },
+            }],
+        })
+        long_msgs.append({"role": "tool", "tool_call_id": "cx_exec_1", "content": "13 passed"})
+        long_msgs.append({"role": "assistant", "content": "All tests passed and containers stopped."})
+
+        v_info = detect_verification(long_msgs, {"cx_exec_1": "completed"})
+        self.assertTrue(v_info["has_verification"])
+        self.assertIn("playwright", v_info["methods"])
+        self.assertIn("dotnet_test", v_info["methods"])
+
+        long_condensed = condense_for_judge(long_msgs, tool_error_count=0)
+        self.assertIn("playwright", long_condensed)
+        self.assertIn("cx_exec_1", "".join(json.dumps(long_msgs)))
+        self.assertIn("npx playwright test", long_condensed)
 
     def test_incidental_surrogate_promotion_and_llm_auto_scrub(self) -> None:
         from src.curation import parse_verdict

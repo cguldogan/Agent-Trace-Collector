@@ -794,7 +794,8 @@ SUPPORTED_DATASET_FORMATS = (
 )
 
 VERIFICATION_CMD_RE = re.compile(
-    r"(?i)\b(?:pytest|python3?\s+-m\s+unittest|cargo\s+(?:test|check|clippy)|"
+    r"(?i)\b(?:pytest|python3?\s+-m\s+unittest|playwright\s+test|dotnet\s+(?:test|build)|"
+    r"cargo\s+(?:test|check|clippy)|"
     r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|typecheck|lint)|"
     r"vitest|jest|go\s+test|ruff\s+check|mypy|tsc\b|swift\s+test|xcodebuild\b.*\btest|"
     r"make\s+test|\./gradlew\s+test|mvn\s+test)\b"
@@ -806,7 +807,7 @@ def _extract_verification_commands(
     outcomes: Dict[str, str],
 ) -> List[str]:
     """Extract real test/build/lint commands that executed cleanly during the trajectory."""
-    shell_names = {"bash", "exec_command", "shell", "shell_command", "run_command", "execute_command", "terminal"}
+    shell_names = {"bash", "exec_command", "exec", "shell", "shell_command", "run_command", "execute_command", "terminal"}
     cmds: List[str] = []
     for m in messages:
         if m.get("role") != "assistant":
@@ -824,7 +825,7 @@ def _extract_verification_commands(
                 args = {}
             if not isinstance(args, dict):
                 continue
-            raw_cmd = args.get("command") or args.get("cmd") or args.get("CommandLine") or ""
+            raw_cmd = args.get("command") or args.get("cmd") or args.get("CommandLine") or args.get("input") or ""
             if isinstance(raw_cmd, list):
                 raw_cmd = " ".join(str(x) for x in raw_cmd)
             cmd_str = str(raw_cmd).strip()

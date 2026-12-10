@@ -376,7 +376,10 @@ class PostgresTraceStore:
                             tool_success_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tool_success_count ELSE sessions.tool_success_count END,
                             tool_error_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tool_error_count ELSE sessions.tool_error_count END,
                             has_thinking = sessions.has_thinking OR EXCLUDED.has_thinking,
-                            has_verification = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.has_verification ELSE sessions.has_verification END,
+                            has_verification = CASE
+                                WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.has_verification
+                                ELSE sessions.has_verification OR EXCLUDED.has_verification
+                            END,
                             outcome = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.outcome ELSE sessions.outcome END,
                             heuristic_score = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.heuristic_score ELSE sessions.heuristic_score END,
                             llm_score = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN NULL ELSE sessions.llm_score END,

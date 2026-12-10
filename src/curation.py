@@ -17,19 +17,21 @@ UNRESOLVED_RE = re.compile(
     r"remains broken|did not (?:work|succeed)|not implemented)\b"
 )
 
-SHELL_TOOL_NAMES = {"bash", "run_command", "exec_command", "shell", "shell_command", "terminal"}
+SHELL_TOOL_NAMES = {"bash", "run_command", "exec_command", "exec", "shell", "shell_command", "terminal"}
 
 VERIFY_PATTERNS: List[Tuple[str, re.Pattern]] = [
     ("pytest", re.compile(r"\bpytest\b")),
     ("unittest", re.compile(r"\bpython3?\s+-m\s+unittest\b")),
-    ("node_test", re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\bnode\s+--test\b")),
+    ("playwright", re.compile(r"\bplaywright\s+test\b")),
+    ("node_test", re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\bnode\s+--test\b|\b(?:vitest|jest)\b")),
+    ("dotnet_test", re.compile(r"\bdotnet\s+(?:test|build)\b")),
     ("go_test", re.compile(r"\bgo\s+test\b")),
     ("cargo_test", re.compile(r"\bcargo\s+(?:test|check)\b")),
     ("swift_test", re.compile(r"\b(?:swift\s+test|xcodebuild\b[^\n]*\b(?:test|build))\b")),
     ("jvm_test", re.compile(r"\b(?:\./gradlew|gradle|mvn)\s+(?:test|check|assemble)\b")),
     ("typecheck", re.compile(r"\b(?:tsc|pyright|mypy)\b")),
     ("linter", re.compile(r"\b(?:ruff|flake8|eslint|biome|swiftlint)\b")),
-    ("build", re.compile(r"\b(?:npm|pnpm|yarn|bun|cargo|go)\s+build\b|\bdocker\s+compose\b")),
+    ("build", re.compile(r"\b(?:npm|pnpm|yarn|bun|cargo|go)\s+build\b|\bdocker\s+compose\b[^\n]*\bbuild\b")),
     ("http_probe", re.compile(r"\bcurl\b[^\n]*(?:health|localhost|127\.0\.0\.1)")),
 ]
 
@@ -76,10 +78,12 @@ def extract_shell_command(tool_name: str, args_str: str) -> str:
     except Exception:
         return str(args_str or "")
     if isinstance(obj, dict):
-        for k in ("command", "cmd", "CommandLine", "script"):
+        for k in ("command", "cmd", "CommandLine", "script", "input"):
             v = obj.get(k)
             if isinstance(v, str):
                 return v
+            if isinstance(v, list):
+                return " ".join(str(x) for x in v)
     return ""
 
 
@@ -252,11 +256,24 @@ def condense_for_judge(
     tools_budget = max(800, int(max_chars * 0.15))
     final_budget = max(1000, max_chars // 5)
 
+    verif_info = detect_verification(messages, {})
+    if len(assistant_steps) > 36:
+        sampled_steps = (
+            assistant_steps[:18]
+            + [f"... ({len(assistant_steps) - 36} intermediate assistant steps omitted) ..."]
+            + assistant_steps[-18:]
+        )
+    else:
+        sampled_steps = assistant_steps
+
     parts = [
-        f"TOTAL MESSAGES: {len(messages)} | TOOL CALLS: {len(tool_seq)} | TOOL ERRORS: {tool_error_count}",
+        (
+            f"TOTAL MESSAGES: {len(messages)} | TOOL CALLS: {len(tool_seq)} | TOOL ERRORS: {tool_error_count} | "
+            f"VERIFICATION DETECTED: {verif_info['has_verification']} ({', '.join(verif_info['methods']) or 'none'})"
+        ),
         "USER REQUEST(S):\n" + "\n---\n".join(u[: user_budget // max(1, min(4, len(users)))] for u in users[:4])[:user_budget],
-        f"TOOL SEQUENCE ({len(tool_seq)}): " + " > ".join(tool_seq[:60]),
-        "ASSISTANT STEPS & ARGUMENTS:\n" + "\n".join(assistant_steps[:35])[:steps_budget],
+        f"TOOL SEQUENCE ({len(tool_seq)}): " + " > ".join(tool_seq[:30] + (["..."] + tool_seq[-30:] if len(tool_seq) > 60 else tool_seq[30:60])),
+        "ASSISTANT STEPS & ARGUMENTS (HEAD + TAIL):\n" + "\n".join(sampled_steps)[:steps_budget],
     ]
     if include_pii_samples and tool_samples:
         parts.append("TOOL OUTPUT SAMPLES:\n" + "\n".join(tool_samples)[:tools_budget])
