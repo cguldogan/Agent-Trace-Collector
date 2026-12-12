@@ -2,7 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#131822" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <title>Agent Trace Collector — SFT Dataset Platform</title>
 <style>
   :root {
@@ -21,6 +24,11 @@
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
   }
   * { box-sizing: border-box; }
+  html, body {
+    max-width: 100%;
+    overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+  }
   body {
     margin: 0;
     background: var(--bg);
@@ -28,6 +36,12 @@
     font-family: var(--sans);
     font-size: 14px;
     line-height: 1.45;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
   }
   header {
     display: flex;
@@ -48,6 +62,8 @@
   .pill {
     display: inline-flex;
     align-items: center;
+    flex-wrap: wrap;
+    max-width: 100%;
     gap: 6px;
     padding: 4px 10px;
     border-radius: 999px;
@@ -120,7 +136,9 @@
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 16px;
+    min-width: 0;
   }
+  .grid-2 > *, .kpis > *, .form-grid > * { min-width: 0; }
   .card h3 { margin: 0 0 12px; font-size: 14px; font-weight: 650; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
@@ -299,6 +317,183 @@
   }
   .guide-item strong { color: var(--text); }
   .field-hint { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.35; }
+  .drawer-controls { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
+  .action-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+
+  /* Responsive Tablet & Mobile Layout */
+  @media (max-width: 768px) {
+    /* Prevent iOS Safari auto-zoom on form focus & improve touch targets */
+    button, select, input, textarea { font-size: 16px; min-height: 40px; }
+    .pill select { min-height: 28px; font-size: 14px; }
+    .chk input[type="checkbox"] { width: 18px; height: 18px; min-height: 18px; flex-shrink: 0; }
+    .form-grid { grid-template-columns: 1fr; gap: 12px; }
+  }
+
+  @media (max-width: 720px) {
+    header {
+      position: static;
+      padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
+      gap: 8px;
+    }
+    .brand { font-size: 15px; flex-wrap: wrap; gap: 6px; }
+    .brand-sub { display: none; }
+    .worker-bar { width: 100%; gap: 6px; justify-content: space-between; }
+    #workerPill { flex: 1 1 100%; justify-content: flex-start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .worker-bar > label.pill { flex: 1 1 auto; justify-content: space-between; }
+    #scanBtn { flex: 0 0 auto; min-height: 34px; padding: 5px 12px; font-size: 13px; }
+
+    .hide-sm { display: none; }
+    .tabs {
+      position: sticky;
+      top: 0;
+      z-index: 25;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 4px;
+      padding: 8px 10px 0;
+      background: rgba(11, 14, 20, 0.96);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+    }
+    .tab {
+      padding: 9px 4px;
+      font-size: 12.5px;
+      min-height: 38px;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    main { padding: 12px 12px 36px; }
+    .card { padding: 12px; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+    .kpi { padding: 10px 12px; }
+    .kpi:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    .kpi-val { font-size: 20px; }
+
+    /* Compact swipeable overview tables */
+    #agentTable th, #agentTable td, #modelTable th, #modelTable td {
+      padding: 7px 8px;
+      white-space: nowrap;
+      font-size: 12px;
+    }
+
+    /* Touch-friendly Explorer filter grid */
+    .filters {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      padding: 10px;
+    }
+    .filters > #fQuery { grid-column: 1 / -1; min-width: 0 !important; width: 100%; }
+    .filters > select { width: 100%; min-width: 0; }
+    .filters > label.chk { font-size: 12.5px; min-height: 30px; }
+    .filters > button { width: 100%; height: 100%; font-size: 14px; }
+
+    /* Native Mobile Card Layout for Trajectory Explorer (#sessionsTable) */
+    #sessionsTable, #sessionsTable tbody { display: block; width: 100%; }
+    #sessionsTable thead { display: none; }
+    #sessionsTable tr {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 8px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 9px;
+    }
+    #sessionsTable td {
+      border: none;
+      padding: 0;
+      font-size: 12px;
+    }
+    #sessionsTable td[colspan] { width: 100%; padding: 8px 2px; }
+    #sessionsTable td.sc-agent { order: 1; }
+    #sessionsTable td.sc-score { order: 2; }
+    #sessionsTable td.sc-priv  { order: 3; }
+    #sessionsTable td.sc-date  { order: 4; margin-left: auto; font-size: 11px !important; }
+    #sessionsTable td.sc-title {
+      order: 5;
+      flex: 1 1 100%;
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 1.35;
+      margin: 2px 0;
+      word-break: break-word;
+    }
+    #sessionsTable td.sc-model  { order: 6; color: var(--text); font-weight: 500; }
+    #sessionsTable td.sc-proj   { order: 7; }
+    #sessionsTable td.sc-proj:not(:empty)::before { content: "• "; color: var(--border); }
+    #sessionsTable td.sc-counts { order: 8; color: var(--muted); }
+    #sessionsTable td.sc-counts::before { content: "• "; color: var(--border); }
+    #sessionsTable td.sc-tok    { order: 9; margin-left: auto; color: var(--accent); font-weight: 600; }
+
+    /* Native Mobile Card Layout for Recent Exports (#exportsTable) */
+    #exportsTable, #exportsTable tbody { display: block; width: 100%; }
+    #exportsTable thead { display: none; }
+    #exportsTable tr {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px 8px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 9px;
+    }
+    #exportsTable td { border: none; padding: 0; font-size: 12px; }
+    #exportsTable td[colspan] { width: 100%; padding: 8px 2px; }
+    #exportsTable td.ec-id    { order: 1; color: var(--muted); }
+    #exportsTable td.ec-name  { order: 2; font-size: 13.5px; }
+    #exportsTable td.ec-date  { order: 3; margin-left: auto; }
+    #exportsTable td.ec-cnt   { order: 4; flex: 1 1 100%; color: var(--green); }
+    #exportsTable td.ec-opts  { order: 5; flex: 1 1 100%; word-break: break-word; }
+    #exportsTable td.ec-path  { display: none; }
+    #exportsTable td.ec-dl    { order: 6; flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--border); }
+    #exportsTable td.ec-dl a  { margin: 0 !important; padding: 4px 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 5px; text-decoration: none; font-size: 12px; }
+
+    /* Action buttons on Builder & LLM Config */
+    .action-bar > button { flex: 1 1 100%; }
+    #exportBtn { width: 100%; }
+
+    /* Full-screen Edge-to-Edge Mobile Trajectory Inspector Drawer */
+    .drawer {
+      width: 100vw;
+      height: 100dvh;
+      border-left: none;
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    .drawer-head {
+      flex-direction: column;
+      align-items: stretch;
+      padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 10px;
+      gap: 8px;
+    }
+    .drawer-controls { width: 100%; }
+    .drawer-controls select { flex: 1 1 auto; min-width: 0; font-size: 14px; min-height: 36px; }
+    .drawer-controls button { flex: 0 0 auto; min-height: 36px; font-size: 14px; padding: 6px 14px; }
+    .drawer-body { padding: 12px; }
+    pre { font-size: 11.5px; padding: 8px 10px; }
+
+    /* Bottom-sheet Toast Positioning for ? Tooltips on Mobile (never clips off-screen) */
+    .tip { width: 18px; height: 18px; font-size: 11px; }
+    .tip::after, .tip.tip-left::after, .tip.tip-right::after {
+      position: fixed;
+      left: 14px;
+      right: 14px;
+      bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+      top: auto;
+      transform: none;
+      width: auto;
+      max-width: none;
+      padding: 11px 14px;
+      font-size: 13px;
+      z-index: 200;
+    }
+  }
 </style>
 </head>
 <body>
@@ -332,10 +527,10 @@
 </header>
 
 <div class="tabs">
-  <button class="tab active" onclick="switchTab('overview', this)">Corpus Overview</button>
-  <button class="tab" onclick="switchTab('explorer', this)">Trajectory Explorer & Privacy Review</button>
-  <button class="tab" onclick="switchTab('builder', this)">Dataset Builder (SFT / DPO / GRPO / RL)</button>
-  <button class="tab" onclick="switchTab('llm', this)">Local LLM Judge & PII Config</button>
+  <button class="tab active" onclick="switchTab('overview', this)"><span class="hide-sm">Corpus </span>Overview</button>
+  <button class="tab" onclick="switchTab('explorer', this)"><span class="hide-sm">Trajectory </span>Explorer<span class="hide-sm"> &amp; Privacy Review</span></button>
+  <button class="tab" onclick="switchTab('builder', this)"><span class="hide-sm">Dataset </span>Builder<span class="hide-sm"> (SFT / DPO / GRPO / RL)</span></button>
+  <button class="tab" onclick="switchTab('llm', this)"><span class="hide-sm">Local </span>LLM Judge<span class="hide-sm"> &amp; PII Config</span></button>
 </div>
 
 <main>
@@ -345,36 +540,42 @@
     <div class="grid-2">
       <div class="card">
         <h3>By Coding Agent</h3>
-        <table id="agentTable">
-          <thead>
-            <tr>
-              <th>Agent</th>
-              <th>Top-Level <span class="tip" tabindex="0" data-tip="Primary user-started conversations (excludes child subagent tasks).">?</span></th>
-              <th>All (+Sub) <span class="tip" tabindex="0" data-tip="Includes child subagent runs spawned inside a session (e.g. Claude Code subagents/).">?</span></th>
-              <th>Score ≥4 <span class="tip" tabindex="0" data-tip="Completed, high-quality trajectories ready for SFT export (not quarantined).">?</span></th>
-              <th>Rescued <span class="tip" tabindex="0" data-tip="Logs already deleted from disk by CLI cleanup on your Mac, permanently preserved in PostgreSQL.">?</span></th>
-              <th>Est. SFT Tokens <span class="tip tip-left" tabindex="0" data-tip="Approximate token count (characters ÷ 4) after smart tool-output truncation.">?</span></th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
+        <div class="table-wrap">
+          <table id="agentTable">
+            <thead>
+              <tr>
+                <th>Agent</th>
+                <th>Top-Level <span class="tip" tabindex="0" data-tip="Primary user-started conversations (excludes child subagent tasks).">?</span></th>
+                <th>All (+Sub) <span class="tip" tabindex="0" data-tip="Includes child subagent runs spawned inside a session (e.g. Claude Code subagents/).">?</span></th>
+                <th>Score ≥4 <span class="tip" tabindex="0" data-tip="Completed, high-quality trajectories ready for SFT export (not quarantined).">?</span></th>
+                <th>Rescued <span class="tip" tabindex="0" data-tip="Logs already deleted from disk by CLI cleanup on your Mac, permanently preserved in PostgreSQL.">?</span></th>
+                <th>Est. SFT Tokens <span class="tip tip-left" tabindex="0" data-tip="Approximate token count (characters ÷ 4) after smart tool-output truncation.">?</span></th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </div>
       <div class="card">
         <h3>Quality Score Distribution (Top-Level)</h3>
-        <table id="scoreTable">
-          <thead><tr><th>Quality Score</th><th>Sessions</th><th>Share</th></tr></thead>
-          <tbody></tbody>
-        </table>
+        <div class="table-wrap">
+          <table id="scoreTable">
+            <thead><tr><th>Quality Score</th><th>Sessions</th><th>Share</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
         <h3 style="margin-top:18px">Top Tools Captured</h3>
         <div id="topToolsBox" style="display:flex;flex-wrap:wrap;gap:6px"></div>
       </div>
     </div>
     <div class="card">
       <h3>By Teacher Model (click a model to filter in Dataset Builder)</h3>
-      <table id="modelTable">
-        <thead><tr><th>Model</th><th>Agent</th><th>Top-Level</th><th>All (+Sub)</th><th>Score ≥4 (Clean)</th><th>Avg Score</th><th>Est. SFT Tokens</th></tr></thead>
-        <tbody></tbody>
-      </table>
+      <div class="table-wrap">
+        <table id="modelTable">
+          <thead><tr><th>Model</th><th>Agent</th><th>Top-Level</th><th>All (+Sub)</th><th>Score ≥4 (Clean)</th><th>Avg Score</th><th>Est. SFT Tokens</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
   </section>
 
@@ -420,22 +621,24 @@
       <button onclick="triggerAutoScrub(this)" style="border-color:var(--accent);color:var(--accent)" title="Use surrogate rules + Local LLM to scrub semantic PII and promote eligible Quarantined trajectories to Scrubbed">Auto-Scrub Quarantined</button>
     </div>
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
         <div id="explorerSummary" style="color:var(--muted);font-size:12px"></div>
         <div style="display:flex;gap:6px">
           <button onclick="pageSessions(-1)" id="prevPageBtn">Prev</button>
           <button onclick="pageSessions(1)" id="nextPageBtn">Next</button>
         </div>
       </div>
-      <table id="sessionsTable">
-        <thead>
-          <tr>
-            <th>Agent</th><th>Model</th><th>Project</th><th>Title</th>
-            <th>Msgs / Tools</th><th>Score</th><th>Privacy</th><th>Est. Tokens</th><th>Date</th>
-          </tr>
-        </thead>
-        <tbody></tbody>
-      </table>
+      <div class="table-wrap">
+        <table id="sessionsTable">
+          <thead>
+            <tr>
+              <th>Agent</th><th>Model</th><th>Project</th><th>Title</th>
+              <th>Msgs / Tools</th><th>Score</th><th>Privacy</th><th>Est. Tokens</th><th>Date</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
   </section>
 
@@ -513,13 +716,13 @@
         <div class="field">
           <label>Holdout Splits (valid / test) &amp; Strategy <span class="tip" tabindex="0" data-tip="Supports 2-way (train+valid) or 3-way (train+valid+test, matching mlx-lm-lora --test). Repo-Grouped holds out entire repositories so validation/test measures unseen-repo generalization.">?</span></label>
           <div style="display:flex;gap:6px">
-            <select id="exValidRatio" style="width:48%">
+            <select id="exValidRatio" style="flex:1 1 0;min-width:0">
               <option value="0.05|0" selected>95 / 5 / 0 (train/valid)</option>
               <option value="0.05|0.05">90 / 5 / 5 (+ test.jsonl)</option>
               <option value="0.10|0">90 / 10 / 0 (train/valid)</option>
               <option value="0|0">100 / 0 / 0 (train only)</option>
             </select>
-            <select id="exSplitStrategy" style="width:52%">
+            <select id="exSplitStrategy" style="flex:1 1 0;min-width:0">
               <option value="repo_grouped" selected>Repo-Grouped (Unseen Repos)</option>
               <option value="random">Random Shuffle</option>
             </select>
@@ -545,10 +748,12 @@
 
     <div class="card">
       <h3>Recent Dataset Exports</h3>
-      <table id="exportsTable">
-        <thead><tr><th>ID</th><th>Dataset Name</th><th>Train / Valid</th><th>Options</th><th>Output Path</th><th>Download</th><th>Created</th></tr></thead>
-        <tbody></tbody>
-      </table>
+      <div class="table-wrap">
+        <table id="exportsTable">
+          <thead><tr><th>ID</th><th>Dataset Name</th><th>Train / Valid</th><th>Options</th><th>Output Path</th><th>Download</th><th>Created</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
   </section>
 
@@ -585,7 +790,7 @@
         <div class="field">
           <label>Active Judge & PII Auditor Model</label>
           <div style="display:flex;gap:6px">
-            <input type="text" id="llmModel" list="discoveredModelsList" placeholder="e.g. GLM-5.3-Flash-EXL3" />
+            <input type="text" id="llmModel" list="discoveredModelsList" placeholder="e.g. GLM-5.3-Flash-EXL3" style="flex:1 1 0;min-width:0" />
             <datalist id="discoveredModelsList"></datalist>
             <button onclick="fetchEndpointModels()" id="fetchModelsBtn" title="Query /v1/models live" style="white-space:nowrap">Fetch Models</button>
           </div>
@@ -657,7 +862,7 @@
         <textarea id="llmSystemPrompt" rows="11" class="mono" spellcheck="false" style="font-size:12px;line-height:1.45;resize:vertical"></textarea>
       </div>
 
-      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <div class="action-bar">
         <button class="primary" onclick="saveLlmConfig()">Save Configuration</button>
         <button onclick="testLlmConnection()" id="testLlmBtn">Test Model Connection</button>
         <button onclick="runLlmBatchNow()" id="runLlmBtn" style="border-color:var(--purple);color:var(--purple)">Run Judge Batch Now in Background</button>
@@ -672,11 +877,11 @@
 <div id="drawerBackdrop" class="modal-backdrop hidden" onclick="if(event.target===this)closeDrawer()">
   <div class="drawer">
     <div class="drawer-head">
-      <div>
-        <div id="dTitle" style="font-weight:700;font-size:15px"></div>
-        <div id="dMeta" style="color:var(--muted);font-size:12px"></div>
+      <div style="min-width:0">
+        <div id="dTitle" style="font-weight:700;font-size:15px;word-break:break-word"></div>
+        <div id="dMeta" style="color:var(--muted);font-size:12px;margin-top:2px"></div>
       </div>
-      <div style="display:flex;gap:8px;align-items:center">
+      <div class="drawer-controls">
         <select id="dMode" onchange="reloadDrawer()">
           <option value="archive">Archived Surrogate-Scrubbed Turns</option>
           <option value="inline">SFT Export Preview (inline &lt;think&gt; • native tools)</option>
@@ -860,19 +1065,19 @@ async function loadStats() {
   // Recent exports
   document.querySelector('#exportsTable tbody').innerHTML = (data.recent_exports || []).map(e => `
     <tr>
-      <td class="mono">#${e.id}</td>
-      <td class="mono" style="font-weight:600">${esc(e.name)}</td>
-      <td class="mono">${fmtNum(e.train_records)} train / ${fmtNum(e.valid_records)} valid${(e.report||{}).test_records ? ' / ' + fmtNum(e.report.test_records) + ' test' : ''}</td>
-      <td class="mono" style="font-size:11px;color:var(--muted)">fmt=${esc((e.options||{}).dataset_format||'sft')}, reasoning=${esc((e.options||{}).reasoning_mode||'drop')}, tools=${esc((e.options||{}).tool_mode||'native')}, split=${esc((e.options||{}).split_strategy||'random')}</td>
-      <td class="mono" style="font-size:11px">./exports/${esc(e.name)}/</td>
-      <td>
+      <td class="mono ec-id">#${e.id}</td>
+      <td class="mono ec-name" style="font-weight:600">${esc(e.name)}</td>
+      <td class="mono ec-cnt">${fmtNum(e.train_records)} train / ${fmtNum(e.valid_records)} valid${(e.report||{}).test_records ? ' / ' + fmtNum(e.report.test_records) + ' test' : ''}</td>
+      <td class="mono ec-opts" style="font-size:11px;color:var(--muted)">fmt=${esc((e.options||{}).dataset_format||'sft')}, reasoning=${esc((e.options||{}).reasoning_mode||'drop')}, tools=${esc((e.options||{}).tool_mode||'native')}, split=${esc((e.options||{}).split_strategy||'random')}</td>
+      <td class="mono ec-path" style="font-size:11px">./exports/${esc(e.name)}/</td>
+      <td class="ec-dl">
         <a href="/api/exports/${e.id}/download?file=train" style="color:var(--accent);margin-right:8px">train.jsonl</a>
         <a href="/api/exports/${e.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>
         ${((e.report||{}).files||{}).test ? `<a href="/api/exports/${e.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}
         ${((e.report||{}).files||{}).dataset_info ? `<a href="/api/exports/${e.id}/download?file=dataset_info" style="color:var(--purple);margin-right:8px">dataset_info.json</a>` : ''}
         <a href="/api/exports/${e.id}/download?file=report" style="color:var(--muted)">report</a>
       </td>
-      <td style="color:var(--muted);font-size:12px">${esc((e.created_at||'').slice(0,19).replace('T',' '))}</td>
+      <td class="ec-date" style="color:var(--muted);font-size:12px">${esc((e.created_at||'').slice(0,19).replace('T',' '))}</td>
     </tr>
   `).join('') || '<tr><td colspan="7" style="color:var(--muted)">No exports yet. Configure filters above and click Export.</td></tr>';
 }
@@ -966,15 +1171,15 @@ async function loadSessions(offset) {
 
   document.querySelector('#sessionsTable tbody').innerHTML = (data.sessions || []).map(s => `
     <tr class="clickable" onclick="openSession('${encodeURIComponent(s.id)}')">
-      <td>${agentBadge(s.agent)} ${s.is_subagent ? '<span class="badge" style="color:var(--muted)">sub</span>' : ''}</td>
-      <td class="mono" style="font-size:12px">${esc(s.primary_model)}</td>
-      <td class="mono" style="font-size:12px;color:var(--muted)">${esc(s.project)}</td>
-      <td>${esc((s.title || '').slice(0, 78))} ${s.task_type ? `<span class="badge" style="background:rgba(88,166,255,0.12);color:var(--accent)">${esc(s.task_type)}</span>` : ''} ${s.source_deleted ? '<span class="badge b-rescued">Rescued</span>' : ''}</td>
-      <td class="mono">${s.message_count}m / ${s.tool_call_count}t</td>
-      <td>${scoreBadge(s.effective_score)} ${s.llm_score != null ? '<span style="font-size:10px;color:var(--purple)" title="Scored by Local LLM">LLM</span>' : ''}</td>
-      <td>${privacyBadge(s)}</td>
-      <td class="mono">${fmtTokens(s.estimated_sft_tokens)}</td>
-      <td style="color:var(--muted);font-size:12px">${esc((s.started_at || '').slice(0, 16).replace('T', ' '))}</td>
+      <td class="sc-agent">${agentBadge(s.agent)} ${s.is_subagent ? '<span class="badge" style="color:var(--muted)">sub</span>' : ''}</td>
+      <td class="mono sc-model" style="font-size:12px">${esc(s.primary_model)}</td>
+      <td class="mono sc-proj" style="font-size:12px;color:var(--muted)">${esc(s.project)}</td>
+      <td class="sc-title">${esc((s.title || '').slice(0, 78))} ${s.task_type ? `<span class="badge" style="background:rgba(88,166,255,0.12);color:var(--accent)">${esc(s.task_type)}</span>` : ''} ${s.source_deleted ? '<span class="badge b-rescued">Rescued</span>' : ''}</td>
+      <td class="mono sc-counts">${s.message_count}m / ${s.tool_call_count}t</td>
+      <td class="sc-score">${scoreBadge(s.effective_score)} ${s.llm_score != null ? '<span style="font-size:10px;color:var(--purple)" title="Scored by Local LLM">LLM</span>' : ''}</td>
+      <td class="sc-priv">${privacyBadge(s)}</td>
+      <td class="mono sc-tok">${fmtTokens(s.estimated_sft_tokens)}</td>
+      <td class="sc-date" style="color:var(--muted);font-size:12px">${esc((s.started_at || '').slice(0, 16).replace('T', ' '))}</td>
     </tr>
   `).join('') || '<tr><td colspan="9" style="color:var(--muted)">No matching trajectories.</td></tr>';
 }
@@ -984,13 +1189,35 @@ function pageSessions(dir) { loadSessions(currentOffset + dir * PAGE_LIMIT); }
 async function openSession(encodedId) {
   activeSessionId = encodedId;
   document.getElementById('drawerBackdrop').classList.remove('hidden');
+  document.body.style.overflow = 'hidden';
   await reloadDrawer();
 }
 
 function closeDrawer() {
   document.getElementById('drawerBackdrop').classList.add('hidden');
+  document.body.style.overflow = '';
   activeSessionId = null;
 }
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && activeSessionId) closeDrawer();
+});
+
+// Touch-friendly ? tooltip toggle & auto-collapse legend on compact phone viewports
+if (window.innerWidth <= 720) {
+  document.querySelectorAll('details.guide-box').forEach(d => d.removeAttribute('open'));
+}
+document.addEventListener('click', e => {
+  const tip = e.target.closest('.tip');
+  if (tip) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (document.activeElement === tip) tip.blur();
+    else tip.focus();
+  } else if (document.activeElement && document.activeElement.classList && document.activeElement.classList.contains('tip')) {
+    document.activeElement.blur();
+  }
+});
 
 async function togglePrivacyApproval(approved) {
   if (!activeSessionId) return;
