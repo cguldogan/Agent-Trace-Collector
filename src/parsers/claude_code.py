@@ -16,24 +16,30 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import NormalizedSession, finalize_session
 
-# High-volume non-conversation event types in Claude Code JSONLs
+# High-volume non-DAG telemetry event types in Claude Code JSONLs (never carry message parentUuid links).
+# Note: `"type":"attachment"` and `"type":"system"` (including `compact_boundary`) DO participate in
+# the `uuid -> parentUuid / logicalParentUuid` conversation DAG and MUST NOT be fast-skipped.
 FAST_SKIP_MARKERS = (
     '"type":"api-request-blob"',
     '"type": "api-request-blob"',
     '"type":"api-request"',
     '"type": "api-request"',
     '"type":"data-flow-records"',
-    '"type":"attachment"',
     '"type":"file-history-snapshot"',
     '"type":"queue-operation"',
     '"type":"atis-latch"',
     '"type":"bridge-session"',
 )
+
+_FAST_UUID_RE = re.compile(r'"uuid"\s*:\s*"([^"]+)"')
+_FAST_PARENT_UUID_RE = re.compile(r'"parentUuid"\s*:\s*"([^"]+)"')
+_FAST_LOGICAL_PARENT_RE = re.compile(r'"logicalParentUuid"\s*:\s*"([^"]+)"')
 
 
 def discover_claude_files(root_dir: str) -> List[str]:
@@ -84,6 +90,7 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
     base_id = os.path.splitext(os.path.basename(path))[0]
 
     nodes: Dict[str, Dict[str, Any]] = {}
+    parent_map: Dict[str, Optional[str]] = {}
     order: List[str] = []
     seen_usage_ids = set()
     models: Counter = Counter()
@@ -98,6 +105,13 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 if any(marker in line for marker in FAST_SKIP_MARKERS):
+                    continue
+                # Fast-path large `"type":"attachment"` lines: extract only DAG bridge pointers without full JSON parse
+                if ('"type":"attachment"' in line or '"type": "attachment"' in line) and len(line) > 32768:
+                    mu = _FAST_UUID_RE.search(line)
+                    if mu:
+                        mp = _FAST_PARENT_UUID_RE.search(line) or _FAST_LOGICAL_PARENT_RE.search(line)
+                        parent_map[mu.group(1)] = mp.group(1) if mp else None
                     continue
                 line = line.strip()
                 if not line:
@@ -123,6 +137,17 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
                 if obj.get("cwd") and not cwd:
                     cwd = str(obj["cwd"])
 
+                # Record DAG bridge pointer for EVERY node with a uuid (`attachment`, `system`/`compact_boundary`,
+                # `progress`, `user`, `assistant`). At compaction boundaries `parentUuid` is None and
+                # `logicalParentUuid` links back to the pre-compaction branch.
+                raw_uid = obj.get("uuid")
+                if isinstance(raw_uid, str) and raw_uid:
+                    puid = obj.get("parentUuid")
+                    if not isinstance(puid, str) or not puid:
+                        lpuid = obj.get("logicalParentUuid")
+                        puid = lpuid if isinstance(lpuid, str) and lpuid else None
+                    parent_map[raw_uid] = puid
+
                 if etype == "ai-title" and isinstance(obj.get("aiTitle"), str):
                     ai_title = obj["aiTitle"].strip()
                     continue
@@ -145,9 +170,7 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
                         cr_tok += int(usage.get("cache_read_input_tokens") or 0)
                         cw_tok += int(usage.get("cache_creation_input_tokens") or 0)
 
-                uid = obj.get("uuid")
-                if not isinstance(uid, str) or not uid:
-                    uid = f"_anon_{len(order)}"
+                uid = raw_uid if isinstance(raw_uid, str) and raw_uid else f"_anon_{len(order)}"
                 nodes[uid] = obj
                 order.append(uid)
     except OSError:
@@ -156,7 +179,7 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
     if not nodes:
         return []
 
-    # Reconstruct active branch via uuid -> parentUuid from latest eligible leaf
+    # Reconstruct active branch via uuid -> parentUuid / logicalParentUuid (bridging through attachment & system nodes)
     # For top-level sessions, prefer non-sidechain leaf; for subagent files, sidechain=True is normal.
     leaf_uid: Optional[str] = None
     for uid in reversed(order):
@@ -170,18 +193,27 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
 
     chain_uids: List[str] = []
     visited = set()
-    cur = leaf_uid
-    while cur and cur in nodes and cur not in visited:
+    cur: Optional[str] = leaf_uid
+    while cur and cur not in visited:
         visited.add(cur)
-        chain_uids.append(cur)
-        parent_uid = nodes[cur].get("parentUuid")
-        cur = parent_uid if isinstance(parent_uid, str) else None
+        if cur in nodes:
+            chain_uids.append(cur)
+        cur = parent_map.get(cur)
     chain_uids.reverse()
 
-    # If parentUuid chain was disconnected (e.g. compaction reset parentUuid=None mid-file),
-    # prepend earlier non-sidechain segments if chain is tiny compared to file
-    if len(chain_uids) < 2 and len(order) >= 2:
+    # Safety fallback if a crash or missing intermediate uuid still broke the chain before any real user turn
+    has_chain_user = any(nodes[u].get("type") == "user" and not nodes[u].get("isCompactSummary") for u in chain_uids)
+    has_chain_asst = any(nodes[u].get("type") == "assistant" for u in chain_uids)
+    if (len(chain_uids) < 2 or not (has_chain_user and has_chain_asst)) and len(order) >= 2:
         chain_uids = [u for u in order if is_subagent or not nodes[u].get("isSidechain")]
+
+    # When pre-compaction turns are already present in `chain_uids`, skip synthetic `isCompactSummary` continuation dumps
+    has_real_user_turn = any(
+        nodes[u].get("type") == "user"
+        and not nodes[u].get("isCompactSummary")
+        and not nodes[u].get("isMeta")
+        for u in chain_uids
+    )
 
     raw_messages: List[Dict[str, Any]] = []
     pending_assistant: Optional[Dict[str, Any]] = None
@@ -261,6 +293,8 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
 
         elif etype == "user":
             flush_assistant()
+            if node.get("isCompactSummary") and has_real_user_turn:
+                continue
             content = msg.get("content")
             is_meta = bool(node.get("isMeta"))
             if isinstance(content, str):

@@ -945,6 +945,42 @@ class CollectorTestSuite(unittest.TestCase):
         snapshot_after = json.dumps([err_recovery_session, high_retry, low_retry, extra_clean], sort_keys=True)
         self.assertEqual(snapshot_before, snapshot_after)
 
+    def test_claude_code_attachment_and_compact_boundary_dag_bridging(self) -> None:
+        """Claude Code inserts `attachment` and `system` (`compact_boundary` with `logicalParentUuid`)
+        nodes in the middle of the `uuid -> parentUuid` chain; parser must bridge across them cleanly."""
+        with tempfile.TemporaryDirectory() as tmpd:
+            cc_path = os.path.join(tmpd, "ses-cc-dag.jsonl")
+            big_blob = "X" * 40000
+            events = [
+                {"type": "user", "uuid": "u1", "parentUuid": None, "isSidechain": False, "sessionId": "ses-cc-dag", "cwd": "/Users/jdoeuser/src/ledger", "timestamp": "2026-12-12T10:00:00Z", "message": {"role": "user", "content": "Build double-entry ledger API and run pytest"}},
+                # Small attachment sitting between u1 and a1
+                {"type": "attachment", "uuid": "att1", "parentUuid": "u1", "isSidechain": False, "attachment": {"kind": "hook"}},
+                {"type": "assistant", "uuid": "a1", "parentUuid": "att1", "isSidechain": False, "apiBlockIndex": 0, "message": {"id": "m1", "role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "pytest -q"}}]}},
+                {"type": "user", "uuid": "u2", "parentUuid": "a1", "isSidechain": False, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "is_error": False, "content": "12 passed"}]}},
+                # Compaction boundary resets parentUuid=None and links pre-compaction leaf via logicalParentUuid
+                {"type": "system", "subtype": "compact_boundary", "uuid": "cb1", "parentUuid": None, "logicalParentUuid": "u2", "isSidechain": False},
+                # Synthetic compaction summary user dump should be skipped when real pre-compaction turns are bridged
+                {"type": "user", "uuid": "cs1", "parentUuid": "cb1", "isSidechain": False, "isCompactSummary": True, "message": {"role": "user", "content": "This session is being continued from a previous conversation..."}},
+                # Large (>32KB) attachment fast-path right before final assistant turns
+                {"type": "attachment", "uuid": "att2", "parentUuid": "cs1", "isSidechain": False, "attachment": {"blob": big_blob}},
+                {"type": "assistant", "uuid": "a2", "parentUuid": "att2", "isSidechain": False, "apiBlockIndex": 0, "message": {"id": "m2", "role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "thinking", "thinking": "Summarize final verification."}]}},
+                {"type": "assistant", "uuid": "a3", "parentUuid": "a2", "isSidechain": False, "apiBlockIndex": 1, "message": {"id": "m2", "role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "text", "text": "Implemented the double-entry ledger API and verified all 12 pytest tests pass."}]}},
+            ]
+            with open(cc_path, "w", encoding="utf-8") as fh:
+                for ev in events:
+                    fh.write(json.dumps(ev) + "\n")
+
+            parsed = parse_claude_file(cc_path)
+            self.assertEqual(len(parsed), 1)
+            sess = parsed[0]
+            self.assertEqual(sess.message_count, 4)  # user u1 -> assistant tu1 -> tool -> assistant m2
+            self.assertTrue(sess.has_verification)
+            self.assertEqual(sess.heuristic_score, 5)
+            dumped = json.dumps(sess.messages)
+            self.assertIn("Build double-entry ledger API", dumped)
+            self.assertIn("all 12 pytest tests pass", dumped)
+            self.assertNotIn("being continued from a previous conversation", dumped)
+
 
 if __name__ == "__main__":
     unittest.main()
