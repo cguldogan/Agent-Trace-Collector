@@ -25,11 +25,12 @@ from src.parsers import NormalizedSession
 from src.parsers.antigravity import parse_antigravity_file
 from src.parsers.claude_code import parse_claude_file
 from src.parsers.codex import parse_codex_file
-from src.parsers.omp import parse_omp_file
+from src.parsers.copilot import discover_copilot_files, parse_copilot_file
+from src.parsers.omp import discover_omp_files, parse_omp_file
 from src.parsers.opencode import parse_opencode_db
 from src.privacy import SessionPrivacyFirewall, verify_zero_leaks
 from src.sft_pipeline import export_sft_dataset, prepare_portable_record
-from src.worker import run_scan_cycle
+from src.worker import maybe_run_archive_backup, run_scan_cycle
 
 
 class FakeMemoryStore:
@@ -76,12 +77,15 @@ class FakeMemoryStore:
                     # Monotonic anti-truncation guard (<)
                     row = dict(prev)
                     row["source_deleted"] = False
-                elif row["message_count"] == prev["message_count"]:
-                    # Same-length re-scan (=): preserve in-place LLM semantic PII scrubs & existing LLM Judge score
+                elif row["message_count"] == prev["message_count"] and row["estimated_sft_tokens"] <= prev.get("estimated_sft_tokens", 0) + 32:
+                    # Same-length unchanged re-scan (= and <= +32 tokens): preserve in-place LLM semantic PII scrubs & existing LLM Judge score
                     row = dict(prev)
+                    if s.primary_model != "unknown":
+                        row["primary_model"] = s.primary_model
+                        row["models_used"] = list(s.models_used)
                     row["source_deleted"] = False
                 else:
-                    # Live session grew (>): take new turns and reset llm_score so background worker re-judges!
+                    # Live session grew (> turns OR mid-stream > +32 tokens): take new content and reset llm_score!
                     row["llm_score"] = None
                     row["judged_by_model"] = None
                     row["effective_score"] = s.heuristic_score
@@ -105,6 +109,17 @@ class FakeMemoryStore:
                     if s["source_key"] == sk:
                         s["source_deleted"] = True
         return rescued
+
+    def export_backup_snapshot(self, out_path: str) -> int:
+        import gzip
+
+        if not self.sessions and os.path.isfile(out_path) and os.path.getsize(out_path) > 64:
+            return 0
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        with gzip.open(out_path, "wt", encoding="utf-8") as gz:
+            for sid in sorted(self.sessions):
+                gz.write(json.dumps(self.sessions[sid], ensure_ascii=False) + "\n")
+        return len(self.sessions)
 
 
 class CollectorTestSuite(unittest.TestCase):
@@ -980,6 +995,195 @@ class CollectorTestSuite(unittest.TestCase):
             self.assertIn("Build double-entry ledger API", dumped)
             self.assertIn("all 12 pytest tests pass", dumped)
             self.assertNotIn("being continued from a previous conversation", dumped)
+
+    def test_omp_model_usage_dag_bridging_and_changes_exclusion(self) -> None:
+        """OMP emits `model_usage` and `model_change` events with `id`/`parentId` inside the active branch;
+        parser must bridge across them and ignore non-session `changes.jsonl` files."""
+        with tempfile.TemporaryDirectory() as tmpd:
+            sdir = os.path.join(tmpd, "agent", "sessions", "proj")
+            os.makedirs(sdir, exist_ok=True)
+            # Non-session file that must be ignored by discover_omp_files
+            with open(os.path.join(sdir, "changes.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write('{"file":"a.py"}\n')
+
+            omp_p = os.path.join(sdir, "sub-review.jsonl")
+            events = [
+                {"type": "session", "id": "omp-sub-1", "parentSession": "/Users/jdoeuser/.omp/agent/sessions/parent-main.jsonl", "cwd": "/Users/jdoeuser/src/app", "timestamp": "2026-12-12T11:00:00Z"},
+                {"type": "model_change", "id": "mc1", "parentId": None, "model": "claude-opus-4-6"},
+                {"type": "message", "id": "m1", "parentId": "mc1", "message": {"role": "user", "content": [{"type": "text", "text": "Review HTML accessibility and run pytest"}]}},
+                {"type": "model_usage", "id": "mu1", "parentId": "m1"},
+                {"type": "message", "id": "m2", "parentId": "mu1", "message": {"role": "assistant", "model": "claude-opus-4-6", "content": [{"type": "thinking", "thinking": "Run pytest"}, {"type": "toolCall", "id": "tc1", "name": "bash", "arguments": {"command": "pytest -q"}}]}},
+                {"type": "message", "id": "m3", "parentId": "m2", "message": {"role": "toolResult", "toolCallId": "tc1", "isError": False, "content": [{"type": "text", "text": "8 passed"}]}},
+                {"type": "model_usage", "id": "mu2", "parentId": "m3", "activeLeafId": "m4"},
+                {"type": "message", "id": "m4", "parentId": "mu2", "message": {"role": "assistant", "model": "claude-opus-4-6", "content": [{"type": "text", "text": "Completed the HTML review and verified all 8 tests pass."}]}},
+            ]
+            with open(omp_p, "w", encoding="utf-8") as fh:
+                for ev in events:
+                    fh.write(json.dumps(ev) + "\n")
+
+            found = discover_omp_files(tmpd)
+            self.assertEqual(found, [omp_p])
+            parsed = parse_omp_file(omp_p)
+            self.assertEqual(len(parsed), 1)
+            s = parsed[0]
+            self.assertEqual(s.message_count, 4)
+            self.assertTrue(s.is_subagent)
+            self.assertEqual(s.parent_session_id, "omp:parent-main")
+            self.assertTrue(s.has_verification)
+            self.assertEqual(s.heuristic_score, 5)
+
+    def test_copilot_cli_parser_and_codex_state_sqlite_enrichment(self) -> None:
+        """Verify 6th agent GitHub Copilot CLI (`events.jsonl`) and Codex `state_5.sqlite` metadata backfill."""
+        with tempfile.TemporaryDirectory() as tmpd:
+            # 1. GitHub Copilot CLI fixture (`session-state/<uuid>/events.jsonl` preferred over stub `<uuid>.jsonl`)
+            cp_root = os.path.join(tmpd, "copilot")
+            sid = "9a1b2c3d-0000-4000-8000-111122223333"
+            ev_dir = os.path.join(cp_root, "session-state", sid)
+            os.makedirs(ev_dir, exist_ok=True)
+            with open(os.path.join(cp_root, "session-state", f"{sid}.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write("{}\n")
+            ev_path = os.path.join(ev_dir, "events.jsonl")
+            cp_events = [
+                {"type": "session.start", "timestamp": "2026-12-12T14:00:00Z", "data": {"sessionId": sid, "selectedModel": "gpt-5.6-sol", "context": {"cwd": "/Users/jdoeuser/src/copilot-demo"}}},
+                {"type": "user.message", "timestamp": "2026-12-12T14:00:01Z", "data": {"content": "Create calc.py and run pytest"}},
+                {"type": "assistant.message", "timestamp": "2026-12-12T14:00:03Z", "data": {"reasoningText": "Let's run pytest via bash.", "content": "", "toolRequests": [{"toolCallId": "cp_1", "name": "bash", "arguments": {"command": "pytest -q"}}]}},
+                {"type": "tool.execution_complete", "timestamp": "2026-12-12T14:00:05Z", "data": {"toolCallId": "cp_1", "success": True, "result": {"content": "6 passed in 0.08s"}}},
+                {"type": "assistant.message", "timestamp": "2026-12-12T14:00:07Z", "data": {"content": "Created calc.py and verified all 6 pytest unit tests pass."}},
+                {"type": "session.shutdown", "timestamp": "2026-12-12T14:00:09Z", "data": {"currentModel": "gpt-5.6-sol", "tokenDetails": {"inputTokens": 450, "outputTokens": 120}}},
+            ]
+            with open(ev_path, "w", encoding="utf-8") as fh:
+                for ev in cp_events:
+                    fh.write(json.dumps(ev) + "\n")
+
+            cp_files = discover_copilot_files(cp_root)
+            self.assertEqual(cp_files, [ev_path])
+            cp_sessions = parse_copilot_file(ev_path)
+            self.assertEqual(len(cp_sessions), 1)
+            cps = cp_sessions[0]
+            self.assertEqual(cps.agent, "copilot-cli")
+            self.assertEqual(cps.primary_model, "gpt-5.6-sol")
+            self.assertEqual(cps.project, "copilot-demo")
+            self.assertEqual(cps.message_count, 4)
+            self.assertTrue(cps.has_thinking)
+            self.assertTrue(cps.has_verification)
+            self.assertEqual(cps.heuristic_score, 5)
+            self.assertEqual(cps.input_tokens, 450)
+            self.assertEqual(verify_zero_leaks(json.dumps(cps.messages), host_user="jdoeuser"), [])
+
+            # 2. Codex `state_5.sqlite` threads enrichment for older rollouts lacking `turn_context.model`
+            cx_root = os.path.join(tmpd, "codex")
+            os.makedirs(os.path.join(cx_root, "sessions", "2026"), exist_ok=True)
+            con = sqlite3.connect(os.path.join(cx_root, "state_5.sqlite"))
+            con.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, model TEXT, model_provider TEXT, cwd TEXT, title TEXT, attached_thread_parent_id TEXT)"
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)",
+                ("cx-old-1", "gpt-5.6-sol", "openai", "/Users/jdoeuser/src/estate-erp", "Estate ERP audit", "cx-parent-0"),
+            )
+            con.commit()
+            con.close()
+
+            rollout_p = os.path.join(cx_root, "sessions", "2026", "rollout-cx-old-1.jsonl")
+            with open(rollout_p, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"timestamp": "2026-12-11T09:00:00Z", "type": "session_meta", "payload": {"id": "cx-old-1"}}) + "\n")
+                fh.write(json.dumps({"timestamp": "2026-12-11T09:00:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Audit ERP modules"}]}}) + "\n")
+                fh.write(json.dumps({"timestamp": "2026-12-11T09:00:05Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Completed the ERP module audit cleanly."}]}}) + "\n")
+
+            cx_parsed = parse_codex_file(rollout_p)
+            self.assertEqual(len(cx_parsed), 1)
+            cxs = cx_parsed[0]
+            self.assertEqual(cxs.primary_model, "gpt-5.6-sol")
+            self.assertEqual(cxs.title, "Estate ERP audit")
+            self.assertEqual(cxs.project, "estate-erp")
+            self.assertTrue(cxs.is_subagent)
+            self.assertEqual(cxs.parent_session_id, "codex:cx-parent-0")
+
+    def test_mid_stream_token_growth_mount_drop_guard_and_archive_backup(self) -> None:
+        """Verify mid-stream same-turn growth updates content + resets LLM score, empty-mount guard skips
+        catastrophic false tombstones when >2 active files exist, and rolling `.jsonl.gz` backup writes cleanly."""
+        import gzip
+
+        store = FakeMemoryStore()
+        s_partial = NormalizedSession(
+            id="claude-code:stream-1",
+            agent="claude-code",
+            raw_session_id="stream-1",
+            source_key="/tmp/stream-1.jsonl",
+            project="repo-stream",
+            cwd="/workspace/project",
+            title="Write report",
+            primary_model="claude-opus-4-6",
+            message_count=2,
+            user_turn_count=1,
+            assistant_turn_count=1,
+            estimated_sft_tokens=20,
+            heuristic_score=2,
+            messages=[
+                {"role": "user", "content": "Write detailed architecture report"},
+                {"role": "assistant", "content": "Starting..."},
+            ],
+        )
+        store.upsert_source_and_sessions(source_key="/tmp/stream-1.jsonl", agent="claude-code", mtime_ns=1, size_bytes=80, sessions=[s_partial])
+        store.sessions["claude-code:stream-1"]["llm_score"] = 2
+
+        # Same 2 turns, but assistant finished streaming (+300 SFT tokens > +32 threshold) -> updates content & resets llm_score!
+        full_reply = "Architecture summary: " + ("clean modular design with full test coverage. " * 30)
+        s_finished = NormalizedSession(
+            id="claude-code:stream-1",
+            agent="claude-code",
+            raw_session_id="stream-1",
+            source_key="/tmp/stream-1.jsonl",
+            project="repo-stream",
+            cwd="/workspace/project",
+            title="Write report",
+            primary_model="claude-opus-4-6",
+            message_count=2,
+            user_turn_count=1,
+            assistant_turn_count=1,
+            estimated_sft_tokens=360,
+            heuristic_score=4,
+            messages=[
+                {"role": "user", "content": "Write detailed architecture report"},
+                {"role": "assistant", "content": full_reply},
+            ],
+        )
+        store.upsert_source_and_sessions(source_key="/tmp/stream-1.jsonl", agent="claude-code", mtime_ns=2, size_bytes=1600, sessions=[s_finished])
+        self.assertIsNone(store.sessions["claude-code:stream-1"]["llm_score"])
+        self.assertIn("clean modular design", store.sessions["claude-code:stream-1"]["messages"][1]["content"])
+
+        # VirtioFS Empty-Mount Guard: 4 active sources exist, then mount transiently looks empty -> 0 false tombstones!
+        with tempfile.TemporaryDirectory() as tmpd:
+            cdir = os.path.join(tmpd, "claude")
+            os.makedirs(cdir, exist_ok=True)
+            paths = []
+            for idx in range(4):
+                p = os.path.join(cdir, f"s{idx}.jsonl")
+                paths.append(p)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "user", "uuid": "u1", "parentUuid": None, "isSidechain": False, "message": {"role": "user", "content": f"Task {idx}"}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "uuid": "a1", "parentUuid": "u1", "isSidechain": False, "message": {"id": "m1", "role": "assistant", "model": "claude-opus-4-6", "content": [{"type": "text", "text": f"Completed task {idx} cleanly."}]}}) + "\n")
+
+            mstore = FakeMemoryStore()
+            roots = {"claude-code": cdir}
+            r1 = run_scan_cycle(mstore, roots=roots, concurrency=2)
+            self.assertEqual(r1["sessions_upserted"], 4)
+
+            # Simulate transient mount drop (all 4 files disappear at once while active_known == 4 > 2)
+            for p in paths:
+                os.remove(p)
+            r_drop = run_scan_cycle(mstore, roots=roots, concurrency=2)
+            self.assertEqual(r_drop["files_rescued"], 0)
+            self.assertTrue(all(not s["source_deleted"] for s in mstore.sessions.values()))
+
+            # Verify rolling gzipped archive backup snapshot
+            bpath = os.path.join(tmpd, "exports", "_archive_backup", "sessions-latest.jsonl.gz")
+            written = maybe_run_archive_backup(mstore, force=True, backup_path=bpath)
+            self.assertEqual(written, 4)
+            self.assertTrue(os.path.isfile(bpath))
+            with gzip.open(bpath, "rt", encoding="utf-8") as gz:
+                backed_rows = [json.loads(line) for line in gz if line.strip()]
+            self.assertEqual(len(backed_rows), 4)
 
 
 if __name__ == "__main__":

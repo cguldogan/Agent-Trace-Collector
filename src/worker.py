@@ -1,6 +1,6 @@
 """Dedicated 24/7 Background Trace Collector Worker (`agent-trace-worker`).
 
-- Runs an initial incremental scan across all 5 agent trace mounts on startup.
+- Runs an initial incremental scan across all 6 agent trace mounts on startup.
 - Sleeps completely idle for `scan_interval_sec` (default 3600s = 1h, configurable
   via `SCAN_INTERVAL_SEC` or dynamically in the Web UI).
 - Listens on Postgres `LISTEN trace_scan_wake` so "Scan Now" or `POST /api/wake`
@@ -30,6 +30,7 @@ from .parsers import NormalizedSession
 from .parsers.antigravity import discover_antigravity_files, parse_antigravity_file
 from .parsers.claude_code import discover_claude_files, parse_claude_file
 from .parsers.codex import discover_codex_files, parse_codex_file
+from .parsers.copilot import discover_copilot_files, parse_copilot_file
 from .parsers.omp import discover_omp_files, parse_omp_file
 from .parsers.opencode import get_opencode_signature, parse_opencode_db
 
@@ -45,6 +46,7 @@ def default_trace_roots() -> Dict[str, str]:
         "opencode": os.environ.get("OPENCODE_DIR", os.path.join(home, ".local", "share", "opencode")),
         "omp": os.environ.get("OMP_DIR", os.path.join(home, ".omp")),
         "antigravity": os.environ.get("ANTIGRAVITY_DIR", os.path.join(home, ".gemini", "antigravity-cli", "brain")),
+        "copilot-cli": os.environ.get("COPILOT_DIR", os.path.join(home, ".copilot")),
     }
 
 
@@ -53,7 +55,49 @@ FILE_AGENTS: List[Tuple[str, Callable[[str], List[str]], Callable[[str], List[No
     ("codex", discover_codex_files, parse_codex_file),
     ("omp", discover_omp_files, parse_omp_file),
     ("antigravity", discover_antigravity_files, parse_antigravity_file),
+    ("copilot-cli", discover_copilot_files, parse_copilot_file),
 ]
+
+
+def default_backup_path() -> Optional[str]:
+    exports_dir = os.environ.get("EXPORTS_DIR")
+    if not exports_dir:
+        if os.path.isdir("/app/exports"):
+            exports_dir = "/app/exports"
+        else:
+            return None
+    return os.path.join(exports_dir, "_archive_backup", "sessions-latest.jsonl.gz")
+
+
+def maybe_run_archive_backup(
+    store: Any,
+    *,
+    force: bool = False,
+    min_age_sec: int = 3600,
+    backup_path: Optional[str] = None,
+) -> int:
+    """Write an atomic rolling `.jsonl.gz` snapshot to the host-mounted exports folder so
+    rescued trajectories and LLM judgments survive even if the Docker DB volume is deleted."""
+    if not hasattr(store, "export_backup_snapshot"):
+        return 0
+    bpath = backup_path or default_backup_path()
+    if not bpath:
+        return 0
+    if not force and os.path.isfile(bpath):
+        try:
+            age = time.time() - os.stat(bpath).st_mtime
+            if age < min_age_sec:
+                return 0
+        except OSError:
+            pass
+    try:
+        written = store.export_backup_snapshot(bpath)
+        if written > 0:
+            log.info("archive backup snapshot updated: %d session(s) -> %s", written, bpath)
+        return written
+    except Exception as exc:
+        log.warning("archive backup snapshot failed: %s", exc)
+        return 0
 
 
 def run_scan_cycle(
@@ -90,8 +134,18 @@ def run_scan_cycle(
         seen_keys = set(discovered_paths)
 
         # Detect files deleted by CLI cleanup -> mark rescued!
-        rescued = store.mark_missing_sources_deleted(agent_name, seen_keys)
-        total_files_rescued += rescued
+        # Guard against transient empty VirtioFS/Docker bind-mount blips during macOS sleep/wake:
+        active_known = sum(1 for v in known_sigs.values() if v[2] == "active")
+        if seen_keys or active_known <= 2:
+            rescued = store.mark_missing_sources_deleted(agent_name, seen_keys)
+            total_files_rescued += rescued
+        else:
+            log.warning(
+                "%s: mount %s returned 0 files while %d active sources exist; skipping tombstone sweep",
+                agent_name,
+                root_dir,
+                active_known,
+            )
 
         to_parse: List[Tuple[str, int, int]] = []
         for path in discovered_paths:
@@ -203,6 +257,10 @@ def run_scan_cycle(
         total_files_rescued,
         total_files_skipped,
     )
+    maybe_run_archive_backup(
+        store,
+        force=(total_sessions_upserted > 0 or total_files_rescued > 0),
+    )
     return {
         "files_ingested": total_files_ingested,
         "sessions_upserted": total_sessions_upserted,
@@ -286,6 +344,8 @@ def run_llm_judge_batch(store: Any, force_run: bool = False) -> Dict[str, int]:
 
     store.update_heartbeat(scan_interval_sec=interval_sec, mode="idle", current_agent=None)
     log.info("LLM judge batch complete: scored=%d failed=%d", scored, failed)
+    if scored > 0:
+        maybe_run_archive_backup(store, force=True)
     return {"scored": scored, "failed": failed}
 
 
@@ -381,6 +441,8 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
 
     store.update_heartbeat(scan_interval_sec=interval_sec, mode="idle", current_agent=None)
     log.info("Auto-scrub quarantined finished: promoted=%d kept_quarantined=%d", promoted, kept)
+    if promoted > 0:
+        maybe_run_archive_backup(store, force=True)
     return {"promoted": promoted, "kept_quarantined": kept}
 
 
@@ -495,6 +557,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--once", action="store_true", help="Run a single scan cycle and exit")
     ap.add_argument("--force", action="store_true", help="Re-parse all files ignoring mtime/size cache")
     ap.add_argument("--check-heartbeat", action="store_true", help="Exit 0 if worker heartbeat is fresh")
+    ap.add_argument("--backup-now", action="store_true", help="Export an immediate rolling .jsonl.gz archive backup")
+    ap.add_argument("--restore-backup", type=str, default="", help="Restore/merge sessions from a .jsonl.gz archive backup")
     ap.add_argument("--concurrency", type=int, default=int(os.environ.get("WORKER_CONCURRENCY", "3")))
     args = ap.parse_args(argv)
 
@@ -503,6 +567,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.check_heartbeat:
         return 0 if store.check_worker_healthy(max_age_sec=180) else 1
+
+    if args.restore_backup:
+        store.init_schema(default_interval_sec=int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
+        restored = store.restore_backup_snapshot(args.restore_backup)
+        log.info("restored/merged %d session(s) from %s", restored, args.restore_backup)
+        return 0
+
+    if args.backup_now:
+        store.init_schema(default_interval_sec=int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
+        bpath = default_backup_path() or os.path.abspath("./exports/_archive_backup/sessions-latest.jsonl.gz")
+        written = maybe_run_archive_backup(store, force=True, backup_path=bpath)
+        log.info("backup complete: %d session(s) -> %s", written, bpath)
+        return 0
 
     if args.once:
         store.init_schema(default_interval_sec=int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))

@@ -1,6 +1,6 @@
 # Agent Trace Collector — Multi-Agent SFT Dataset Platform
 
-Continuously archives coding-agent trajectories from **Claude Code**, **Codex**, **OpenCode**, **Oh-My-Pi (`omp`)**, and **Antigravity / Gemini CLI** into **PostgreSQL 16 (`JSONB`)** via a dedicated background worker — scrubbing PII/secrets *before* database storage using format-preserving surrogates, curating with a web-configurable **Local LLM Judge & Semantic PII Auto-Scrubber**, and exporting validated `opencode-sft/v2` (`train.jsonl` + `valid.jsonl`) datasets ready for **NVIDIA CUDA (TRL / Unsloth / Axolotl / LLaMA-Factory)** and **Apple Silicon (`mlx_lm.lora`)**.
+Continuously archives coding-agent trajectories from **Claude Code**, **Codex**, **OpenCode**, **Oh-My-Pi (`omp`)**, **Antigravity / Gemini CLI**, and **GitHub Copilot CLI** into **PostgreSQL 16 (`JSONB`)** via a dedicated background worker — scrubbing PII/secrets *before* database storage using format-preserving surrogates, curating with a web-configurable **Local LLM Judge & Semantic PII Auto-Scrubber**, and exporting validated `opencode-sft/v2` (`train.jsonl` + `valid.jsonl`) datasets ready for **NVIDIA CUDA (TRL / Unsloth / Axolotl / LLaMA-Factory)** and **Apple Silicon (`mlx_lm.lora`)**.
 
 ---
 
@@ -23,8 +23,9 @@ open http://127.0.0.1:8430
    - Stores normalized multi-turn trajectories in TOAST-compressed `JSONB` (handling 150+ MB agent sessions cleanly without BSON size caps) with `GIN` indexes on tools/metadata and full-text search.
 2. **`agent-trace-worker` (`src/worker.py`):**
    - Dedicated background collector (`SCAN_INTERVAL_SEC=3600` = 1h by default; adjustable live in the Web UI, plus `<1s` Postgres `LISTEN/NOTIFY` wakeups via `POST /api/wake` or `hooks/notify-collector.sh`).
-   - **Never-Delete Retention:** When any CLI deletes or rotates old transcripts on disk, Postgres marks `source_deleted = TRUE` (**Rescued**) and preserves 100% of the archived conversation.
-   - **Monotonic Anti-Truncation:** Truncated files on disk never overwrite richer stored trajectories.
+   - **Never-Delete Retention & Mount-Drop Guard:** When any CLI deletes or rotates old transcripts on disk, Postgres marks `source_deleted = TRUE` (**Rescued**) and preserves 100% of the archived conversation (with a VirtioFS empty-mount safety check so transient macOS sleep/wake mount blips never trigger false tombstones).
+   - **Monotonic & Mid-Stream Growth Protection:** Truncated files never overwrite richer stored trajectories, while mid-stream response completions (same turn count, more tokens) automatically update and re-queue for LLM judging.
+   - **Automatic Rolling Disaster-Recovery Snapshots:** Writes atomic gzipped JSONL snapshots (`./exports/_archive_backup/sessions-latest.jsonl.gz` + 7 daily rolling snapshots) on the host filesystem so rescued trajectories and LLM judgments survive even if the Docker DB volume is ever wiped.
 3. **SFT-Safe Privacy Firewall (`src/privacy.py`):**
    - Runs **on ingest before Postgres `INSERT`** using session-consistent, format-preserving surrogates (`dev1@example.com`, `10.10.0.10`, `/workspace/project`, `dev`, `local_dev_pw`, test-shaped vendor tokens) so URLs, JSON arguments, and code syntax remain valid for the learner model.
    - Blanks `.env*`, `*.pem`, `*.key`, `.ssh/*`, `auth.json`, and credential file reads while preserving git SHAs, UUIDs, and lockfile hashes.
@@ -37,9 +38,9 @@ open http://127.0.0.1:8430
 
 ## SFT Dataset Builder (`src/sft_pipeline.py`)
 
-Raw CLI logs across 5 different agents have incompatible event schemas, missing tool JSON Schemas, orphaned tool calls, and 100k+ char terminal dumps. The **SFT Dataset Builder** runs a 6-stage preparation pipeline whenever an export is triggered from the Web UI or `POST /api/export`:
+Raw CLI logs across 6 different agents have incompatible event schemas, missing tool JSON Schemas, orphaned tool calls, and 100k+ char terminal dumps. The **SFT Dataset Builder** runs a 6-stage preparation pipeline whenever an export is triggered from the Web UI or `POST /api/export`:
 
-1. **Multi-Agent Normalization:** Unifies Claude Code (+ `subagents/`), Codex, OpenCode (`opencode.db` v1 & v2), OMP, and Antigravity into canonical OpenAI `messages` (`system` → `user` → `assistant` → `tool`).
+1. **Multi-Agent Normalization:** Unifies Claude Code (+ `subagents/`), Codex (+ `state_*.sqlite` metadata), OpenCode (`opencode.db` v1 & v2), OMP, Antigravity, and GitHub Copilot CLI into canonical OpenAI `messages` (`system` → `user` → `assistant` → `tool`).
 2. **OpenAI Tool-Schema Synthesis (`synthesize_tool_schemas`):** Reconstructs valid `type: "function"` JSON Schemas for every tool invoked in the trajectory so HuggingFace / vLLM / SGLang / MLX `apply_chat_template(..., tools=record["tools"])` renders tool declarations accurately.
 3. **Strict Call/Result Pairing (`normalize_call_result_pairing`):** Guarantees every `assistant.tool_calls[i].id` is followed in exact order by a matching `role: "tool"` message with valid JSON object `arguments` (dropping trailing aborted calls or orphaned tool outputs that crash strict chat templates).
 4. **Smart Context Budgeting (`sanitize_and_cap_messages`):** Strips base64 `data:` URIs, `<svg>` blocks, and binary noise, then smart-truncates oversized tool outputs (**35% head + middle `error/traceback/fail` lines + 25% tail**) scaled proportionally to `student_context` (`16k` / `32k` / `64k` / `128k`).
@@ -57,7 +58,7 @@ Raw CLI logs across 5 different agents have incompatible event schemas, missing 
 | :--- | :--- | :--- |
 | `dataset_format` | `"sft"` | `"sft"`, `"preference"`, `"grpo"`, `"online_rl"`, `"kto"`, `"verl"`, `"llama_factory"`, `"prm"`, or `"nemo_steerlm"` |
 | `name` | `sft-export-<ts>` | Output folder under `./exports/<name>/` |
-| `filters.agent` | `"all"` | `"all"` or one of `claude-code`, `codex`, `opencode`, `omp`, `antigravity` |
+| `filters.agent` | `"all"` | `"all"` or one of `claude-code`, `codex`, `opencode`, `omp`, `antigravity`, `copilot-cli` |
 | `filters.model_prefix` | `""` | Filter teacher prefix (e.g. `"claude-opus"`, `"gpt-5"`) |
 | `filters.min_score` | `4` | Minimum `effective_score` (`1–5`, uses LLM Judge score when available) |
 | `filters.min_tool_calls` | `1` | Minimum paired tool calls per session (`≥ 1` skips plain Q&A chat) |
@@ -321,10 +322,14 @@ mlx_lm_lora.train --model <your-model> --train --train-mode online_dpo --judge <
 
 ---
 
-## Optional: Instant Capture & Remote Laptop Push
+## Optional: Instant Capture, Remote Laptop Push & Disaster Recovery
 
 - **Claude Code `SessionEnd` Hook (`<1s` wakeup):** Add `~/src/agent-trace-collector/hooks/notify-collector.sh` (`chmod +x`) to `~/.claude/settings.json`.
 - **Push Traces from Another Machine:** Use `laptop/push_traces.py` against `POST /api/ingest` with `Authorization: Bearer <INGEST_TOKEN>`.
+- **Automatic Archive Backup & Restore (`./exports/_archive_backup/`):** The worker automatically writes atomic gzipped snapshots (`sessions-latest.jsonl.gz` + 7 daily snapshots) onto your host folder whenever sessions are ingested, rescued, or LLM-judged. To restore or merge a snapshot into a fresh PostgreSQL volume:
+  ```bash
+  docker exec agent-trace-worker python3 -m src.worker --restore-backup /app/exports/_archive_backup/sessions-latest.jsonl.gz
+  ```
 
 ## Tests
 

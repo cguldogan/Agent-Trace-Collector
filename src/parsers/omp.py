@@ -18,7 +18,7 @@ def discover_omp_files(root_dir: str) -> List[str]:
     search_root = sessions_dir if os.path.isdir(sessions_dir) else root_dir
     return sorted(
         p for p in glob.glob(os.path.join(search_root, "**", "*.jsonl"), recursive=True)
-        if os.path.isfile(p)
+        if os.path.isfile(p) and os.path.basename(p) != "changes.jsonl"
     )
 
 
@@ -36,6 +36,8 @@ def _extract_omp_text(content: Any) -> str:
 
 def parse_omp_file(path: str) -> List[NormalizedSession]:
     session_id = os.path.splitext(os.path.basename(path))[0]
+    parent_session_id: Optional[str] = None
+    is_subagent = False
     cwd = ""
     title = ""
     min_ts: Optional[str] = None
@@ -44,6 +46,7 @@ def parse_omp_file(path: str) -> List[NormalizedSession]:
     in_tok = out_tok = cr_tok = cw_tok = 0
 
     nodes: Dict[str, Dict[str, Any]] = {}
+    parent_map: Dict[str, Optional[str]] = {}
     order: List[str] = []
     active_leaf_id: Optional[str] = None
 
@@ -68,21 +71,39 @@ def parse_omp_file(path: str) -> List[NormalizedSession]:
                         max_ts = ts
 
                 etype = obj.get("type")
+                nid = obj.get("id")
+                # Record `id -> parentId` bridge for EVERY event with an `id` (`model_usage`, `custom`,
+                # `model_change`, `session_init`, `message`) so intermediate non-message nodes never break the DAG!
+                if isinstance(nid, str) and nid and etype != "session":
+                    pid = obj.get("parentId")
+                    parent_map[nid] = pid if isinstance(pid, str) and pid else None
+
                 if etype == "session":
                     if isinstance(obj.get("id"), str) and obj["id"]:
                         session_id = obj["id"]
                     if isinstance(obj.get("cwd"), str) and obj["cwd"]:
                         cwd = obj["cwd"]
+                    if isinstance(obj.get("title"), str) and obj["title"].strip() and not title:
+                        title = obj["title"].strip()
+                    psess = obj.get("parentSession")
+                    if isinstance(psess, str) and psess.strip():
+                        is_subagent = True
+                        parent_session_id = f"omp:{os.path.splitext(os.path.basename(psess.strip()))[0]}"
                     continue
                 if etype in ("title", "title_change") and isinstance(obj.get("title"), str):
                     title = obj["title"].strip()
+                    continue
+                if etype == "model_change":
+                    m_val = obj.get("model")
+                    if isinstance(m_val, str) and m_val:
+                        # Strip provider prefix like `openai/GLM-5.3` only if needed, or keep informative label
+                        models[m_val] += 1
                     continue
                 if etype == "model_usage":
                     if isinstance(obj.get("activeLeafId"), str) and obj["activeLeafId"]:
                         active_leaf_id = obj["activeLeafId"]
                     continue
 
-                nid = obj.get("id")
                 if isinstance(nid, str) and nid:
                     nodes[nid] = obj
                     order.append(nid)
@@ -92,18 +113,21 @@ def parse_omp_file(path: str) -> List[NormalizedSession]:
     if not order:
         return []
 
-    # Reconstruct active id -> parentId branch
-    leaf = active_leaf_id if (active_leaf_id and active_leaf_id in nodes) else order[-1]
+    # Reconstruct active id -> parentId branch (bridging across `model_usage` / `model_change` / `custom` nodes)
+    leaf = active_leaf_id if (active_leaf_id and (active_leaf_id in nodes or active_leaf_id in parent_map)) else order[-1]
     chain_ids: List[str] = []
     visited = set()
     cur: Optional[str] = leaf
-    while cur and cur in nodes and cur not in visited:
+    while cur and cur not in visited:
         visited.add(cur)
-        chain_ids.append(cur)
-        pid = nodes[cur].get("parentId")
-        cur = pid if isinstance(pid, str) else None
+        if cur in nodes:
+            chain_ids.append(cur)
+        cur = parent_map.get(cur)
     chain_ids.reverse()
-    if len(chain_ids) < 2 and len(order) >= 2:
+
+    has_u = any(nodes[i].get("type") == "message" and (nodes[i].get("message") or {}).get("role") == "user" for i in chain_ids)
+    has_a = any(nodes[i].get("type") == "message" and (nodes[i].get("message") or {}).get("role") == "assistant" for i in chain_ids)
+    if (len(chain_ids) < 2 or not (has_u and has_a)) and len(order) >= 2:
         chain_ids = order
 
     raw_messages: List[Dict[str, Any]] = []
@@ -185,6 +209,8 @@ def parse_omp_file(path: str) -> List[NormalizedSession]:
         raw_session_id=session_id,
         source_key=path,
         raw_messages=raw_messages,
+        parent_session_id=parent_session_id,
+        is_subagent=is_subagent,
         raw_cwd=cwd,
         raw_title=title,
         models_counter=dict(models),

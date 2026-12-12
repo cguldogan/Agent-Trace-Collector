@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 from datetime import datetime, timezone
@@ -320,130 +321,144 @@ class PostgresTraceStore:
         sessions: Sequence[NormalizedSession],
         error: Optional[str] = None,
     ) -> int:
-        """Atomically upsert all extracted sessions for a source file with monotonic anti-truncation protection."""
+        """Atomically upsert extracted sessions for a source file with per-session SAVEPOINT isolation,
+        mid-stream growth capture, and monotonic anti-truncation protection."""
         Jsonb = self._Jsonb
         upserted = 0
+        first_err: Optional[str] = error
         with self.connect() as conn:
             with conn.cursor() as cur:
-                for s in sessions:
-                    cur.execute(
-                        """
-                        INSERT INTO sessions (
-                            id, agent, raw_session_id, parent_session_id, is_subagent,
-                            source_key, source_deleted, source_deleted_at,
-                            project, cwd, title, primary_model, models_used,
-                            started_at, updated_at, ingested_at,
-                            message_count, user_turn_count, assistant_turn_count,
-                            tool_call_count, tool_success_count, tool_error_count,
-                            has_thinking, has_verification, outcome, heuristic_score,
-                            privacy_quarantine, privacy_risk, judge,
-                            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                            estimated_sft_tokens, tools_used, tool_definitions, messages, metadata
-                        ) VALUES (
-                            %(id)s, %(agent)s, %(raw_session_id)s, %(parent_session_id)s, %(is_subagent)s,
-                            %(source_key)s, FALSE, NULL,
-                            %(project)s, %(cwd)s, %(title)s, %(primary_model)s, %(models_used)s,
-                            %(started_at)s, %(updated_at)s, NOW(),
-                            %(message_count)s, %(user_turn_count)s, %(assistant_turn_count)s,
-                            %(tool_call_count)s, %(tool_success_count)s, %(tool_error_count)s,
-                            %(has_thinking)s, %(has_verification)s, %(outcome)s, %(heuristic_score)s,
-                            %(privacy_quarantine)s, %(privacy_risk)s, %(judge)s,
-                            %(input_tokens)s, %(output_tokens)s, %(cache_read_tokens)s, %(cache_write_tokens)s,
-                            %(estimated_sft_tokens)s, %(tools_used)s, %(tool_definitions)s, %(messages)s, %(metadata)s
+                for idx, s in enumerate(sessions):
+                    sp_name = f"sp_sess_{idx}"
+                    cur.execute(f"SAVEPOINT {sp_name}")
+                    try:
+                        cur.execute(
+                            """
+                            INSERT INTO sessions (
+                                id, agent, raw_session_id, parent_session_id, is_subagent,
+                                source_key, source_deleted, source_deleted_at,
+                                project, cwd, title, primary_model, models_used,
+                                started_at, updated_at, ingested_at,
+                                message_count, user_turn_count, assistant_turn_count,
+                                tool_call_count, tool_success_count, tool_error_count,
+                                has_thinking, has_verification, outcome, heuristic_score,
+                                privacy_quarantine, privacy_risk, judge,
+                                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                                estimated_sft_tokens, tools_used, tool_definitions, messages, metadata
+                            ) VALUES (
+                                %(id)s, %(agent)s, %(raw_session_id)s, %(parent_session_id)s, %(is_subagent)s,
+                                %(source_key)s, FALSE, NULL,
+                                %(project)s, %(cwd)s, %(title)s, %(primary_model)s, %(models_used)s,
+                                %(started_at)s, %(updated_at)s, NOW(),
+                                %(message_count)s, %(user_turn_count)s, %(assistant_turn_count)s,
+                                %(tool_call_count)s, %(tool_success_count)s, %(tool_error_count)s,
+                                %(has_thinking)s, %(has_verification)s, %(outcome)s, %(heuristic_score)s,
+                                %(privacy_quarantine)s, %(privacy_risk)s, %(judge)s,
+                                %(input_tokens)s, %(output_tokens)s, %(cache_read_tokens)s, %(cache_write_tokens)s,
+                                %(estimated_sft_tokens)s, %(tools_used)s, %(tool_definitions)s, %(messages)s, %(metadata)s
+                            )
+                            ON CONFLICT (id) DO UPDATE SET
+                                source_key = COALESCE(EXCLUDED.source_key, sessions.source_key),
+                                source_deleted = FALSE,
+                                source_deleted_at = NULL,
+                                parent_session_id = COALESCE(EXCLUDED.parent_session_id, sessions.parent_session_id),
+                                is_subagent = sessions.is_subagent OR EXCLUDED.is_subagent,
+                                project = CASE WHEN EXCLUDED.project <> '' AND (sessions.project = '' OR EXCLUDED.message_count > sessions.message_count) THEN EXCLUDED.project ELSE sessions.project END,
+                                cwd = CASE WHEN EXCLUDED.cwd <> '' AND (sessions.cwd = '' OR EXCLUDED.message_count > sessions.message_count) THEN EXCLUDED.cwd ELSE sessions.cwd END,
+                                title = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR sessions.title = '') AND EXCLUDED.title <> '' THEN EXCLUDED.title ELSE sessions.title END,
+                                primary_model = CASE WHEN EXCLUDED.primary_model <> 'unknown' THEN EXCLUDED.primary_model ELSE sessions.primary_model END,
+                                models_used = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR sessions.models_used = '[]'::jsonb OR sessions.primary_model = 'unknown') AND EXCLUDED.models_used <> '[]'::jsonb THEN EXCLUDED.models_used ELSE sessions.models_used END,
+                                updated_at = GREATEST(sessions.updated_at, EXCLUDED.updated_at),
+                                ingested_at = NOW(),
+                                -- Monotonic, streaming-aware & scrub-preserving guard (`is_richer`):
+                                -- 1) Never overwrite a richer stored trajectory with fewer turns (<).
+                                -- 2) Preserve in-place LLM semantic PII scrubs on unchanged re-scans (= turns and <= +32 tokens).
+                                -- 3) Capture BOTH new turns (>) AND finished mid-stream responses (= turns, > +32 tokens), resetting stale mid-run LLM scores!
+                                messages = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.messages ELSE sessions.messages END,
+                                tool_definitions = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tool_definitions ELSE sessions.tool_definitions END,
+                                tools_used = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tools_used ELSE sessions.tools_used END,
+                                metadata = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.metadata ELSE sessions.metadata END,
+                                message_count = GREATEST(sessions.message_count, EXCLUDED.message_count),
+                                user_turn_count = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.user_turn_count ELSE sessions.user_turn_count END,
+                                assistant_turn_count = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.assistant_turn_count ELSE sessions.assistant_turn_count END,
+                                tool_call_count = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tool_call_count ELSE sessions.tool_call_count END,
+                                tool_success_count = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tool_success_count ELSE sessions.tool_success_count END,
+                                tool_error_count = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tool_error_count ELSE sessions.tool_error_count END,
+                                has_thinking = sessions.has_thinking OR EXCLUDED.has_thinking,
+                                has_verification = CASE
+                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.has_verification
+                                    ELSE sessions.has_verification OR EXCLUDED.has_verification
+                                END,
+                                outcome = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.outcome ELSE sessions.outcome END,
+                                heuristic_score = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.heuristic_score ELSE sessions.heuristic_score END,
+                                llm_score = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL ELSE sessions.llm_score END,
+                                judged_by_model = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL ELSE sessions.judged_by_model END,
+                                judged_at = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL ELSE sessions.judged_at END,
+                                llm_pii_clean = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL ELSE sessions.llm_pii_clean END,
+                                llm_pii_findings = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN '[]'::jsonb ELSE sessions.llm_pii_findings END,
+                                privacy_quarantine = CASE
+                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.privacy_quarantine
+                                    ELSE sessions.privacy_quarantine
+                                END,
+                                privacy_risk = CASE
+                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.privacy_risk
+                                    ELSE sessions.privacy_risk
+                                END,
+                                judge = CASE
+                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.judge
+                                    ELSE sessions.judge
+                                END,
+                                input_tokens = GREATEST(sessions.input_tokens, EXCLUDED.input_tokens),
+                                output_tokens = GREATEST(sessions.output_tokens, EXCLUDED.output_tokens),
+                                cache_read_tokens = GREATEST(sessions.cache_read_tokens, EXCLUDED.cache_read_tokens),
+                                cache_write_tokens = GREATEST(sessions.cache_write_tokens, EXCLUDED.cache_write_tokens),
+                                estimated_sft_tokens = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.estimated_sft_tokens ELSE sessions.estimated_sft_tokens END
+                            """,
+                            {
+                                "id": s.id,
+                                "agent": s.agent,
+                                "raw_session_id": s.raw_session_id,
+                                "parent_session_id": s.parent_session_id,
+                                "is_subagent": s.is_subagent,
+                                "source_key": s.source_key,
+                                "project": s.project,
+                                "cwd": s.cwd,
+                                "title": s.title,
+                                "primary_model": s.primary_model,
+                                "models_used": Jsonb(s.models_used),
+                                "started_at": s.started_at,
+                                "updated_at": s.updated_at,
+                                "message_count": s.message_count,
+                                "user_turn_count": s.user_turn_count,
+                                "assistant_turn_count": s.assistant_turn_count,
+                                "tool_call_count": s.tool_call_count,
+                                "tool_success_count": s.tool_success_count,
+                                "tool_error_count": s.tool_error_count,
+                                "has_thinking": s.has_thinking,
+                                "has_verification": s.has_verification,
+                                "outcome": s.outcome,
+                                "heuristic_score": s.heuristic_score,
+                                "privacy_quarantine": s.privacy_quarantine,
+                                "privacy_risk": s.privacy_risk,
+                                "judge": Jsonb(s.judge),
+                                "input_tokens": s.input_tokens,
+                                "output_tokens": s.output_tokens,
+                                "cache_read_tokens": s.cache_read_tokens,
+                                "cache_write_tokens": s.cache_write_tokens,
+                                "estimated_sft_tokens": s.estimated_sft_tokens,
+                                "tools_used": Jsonb(s.tools_used),
+                                "tool_definitions": Jsonb(s.tool_definitions),
+                                "messages": Jsonb(s.messages),
+                                "metadata": Jsonb(s.metadata),
+                            },
                         )
-                        ON CONFLICT (id) DO UPDATE SET
-                            source_key = COALESCE(EXCLUDED.source_key, sessions.source_key),
-                            source_deleted = FALSE,
-                            source_deleted_at = NULL,
-                            project = CASE WHEN EXCLUDED.project <> '' AND (sessions.project = '' OR EXCLUDED.message_count > sessions.message_count) THEN EXCLUDED.project ELSE sessions.project END,
-                            title = CASE WHEN EXCLUDED.message_count > sessions.message_count AND EXCLUDED.title <> '' THEN EXCLUDED.title ELSE sessions.title END,
-                            primary_model = CASE WHEN EXCLUDED.primary_model <> 'unknown' THEN EXCLUDED.primary_model ELSE sessions.primary_model END,
-                            models_used = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.models_used ELSE sessions.models_used END,
-                            updated_at = GREATEST(sessions.updated_at, EXCLUDED.updated_at),
-                            ingested_at = NOW(),
-                            -- Monotonic & scrub-preserving guard:
-                            -- 1) Never overwrite a richer stored trajectory with fewer turns (<).
-                            -- 2) Preserve in-place LLM semantic PII scrubs when turn count is unchanged (=).
-                            -- 3) Update messages & invalidate stale mid-session LLM Judge scores when new turns arrive (>).
-                            messages = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.messages ELSE sessions.messages END,
-                            tool_definitions = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tool_definitions ELSE sessions.tool_definitions END,
-                            tools_used = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tools_used ELSE sessions.tools_used END,
-                            metadata = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.metadata ELSE sessions.metadata END,
-                            message_count = GREATEST(sessions.message_count, EXCLUDED.message_count),
-                            user_turn_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.user_turn_count ELSE sessions.user_turn_count END,
-                            assistant_turn_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.assistant_turn_count ELSE sessions.assistant_turn_count END,
-                            tool_call_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tool_call_count ELSE sessions.tool_call_count END,
-                            tool_success_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tool_success_count ELSE sessions.tool_success_count END,
-                            tool_error_count = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.tool_error_count ELSE sessions.tool_error_count END,
-                            has_thinking = sessions.has_thinking OR EXCLUDED.has_thinking,
-                            has_verification = CASE
-                                WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.has_verification
-                                ELSE sessions.has_verification OR EXCLUDED.has_verification
-                            END,
-                            outcome = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.outcome ELSE sessions.outcome END,
-                            heuristic_score = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.heuristic_score ELSE sessions.heuristic_score END,
-                            llm_score = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN NULL ELSE sessions.llm_score END,
-                            judged_by_model = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN NULL ELSE sessions.judged_by_model END,
-                            judged_at = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN NULL ELSE sessions.judged_at END,
-                            llm_pii_clean = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN NULL ELSE sessions.llm_pii_clean END,
-                            llm_pii_findings = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN '[]'::jsonb ELSE sessions.llm_pii_findings END,
-                            privacy_quarantine = CASE
-                                WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.privacy_quarantine
-                                ELSE sessions.privacy_quarantine
-                            END,
-                            privacy_risk = CASE
-                                WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.privacy_risk
-                                ELSE sessions.privacy_risk
-                            END,
-                            judge = CASE
-                                WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.judge
-                                ELSE sessions.judge
-                            END,
-                            input_tokens = GREATEST(sessions.input_tokens, EXCLUDED.input_tokens),
-                            output_tokens = GREATEST(sessions.output_tokens, EXCLUDED.output_tokens),
-                            cache_read_tokens = GREATEST(sessions.cache_read_tokens, EXCLUDED.cache_read_tokens),
-                            cache_write_tokens = GREATEST(sessions.cache_write_tokens, EXCLUDED.cache_write_tokens),
-                            estimated_sft_tokens = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.estimated_sft_tokens ELSE sessions.estimated_sft_tokens END
-                        """,
-                        {
-                            "id": s.id,
-                            "agent": s.agent,
-                            "raw_session_id": s.raw_session_id,
-                            "parent_session_id": s.parent_session_id,
-                            "is_subagent": s.is_subagent,
-                            "source_key": s.source_key,
-                            "project": s.project,
-                            "cwd": s.cwd,
-                            "title": s.title,
-                            "primary_model": s.primary_model,
-                            "models_used": Jsonb(s.models_used),
-                            "started_at": s.started_at,
-                            "updated_at": s.updated_at,
-                            "message_count": s.message_count,
-                            "user_turn_count": s.user_turn_count,
-                            "assistant_turn_count": s.assistant_turn_count,
-                            "tool_call_count": s.tool_call_count,
-                            "tool_success_count": s.tool_success_count,
-                            "tool_error_count": s.tool_error_count,
-                            "has_thinking": s.has_thinking,
-                            "has_verification": s.has_verification,
-                            "outcome": s.outcome,
-                            "heuristic_score": s.heuristic_score,
-                            "privacy_quarantine": s.privacy_quarantine,
-                            "privacy_risk": s.privacy_risk,
-                            "judge": Jsonb(s.judge),
-                            "input_tokens": s.input_tokens,
-                            "output_tokens": s.output_tokens,
-                            "cache_read_tokens": s.cache_read_tokens,
-                            "cache_write_tokens": s.cache_write_tokens,
-                            "estimated_sft_tokens": s.estimated_sft_tokens,
-                            "tools_used": Jsonb(s.tools_used),
-                            "tool_definitions": Jsonb(s.tool_definitions),
-                            "messages": Jsonb(s.messages),
-                            "metadata": Jsonb(s.metadata),
-                        },
-                    )
-                    upserted += 1
+                        cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+                        upserted += 1
+                    except Exception as sess_exc:
+                        cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+                        if not first_err:
+                            first_err = f"{s.id}: {str(sess_exc)[:300]}"
 
                 cur.execute(
                     """
@@ -468,9 +483,9 @@ class PostgresTraceStore:
                         agent,
                         int(mtime_ns),
                         int(size_bytes),
-                        len(sessions),
-                        "error" if error else "active",
-                        error,
+                        upserted,
+                        "error" if (first_err and upserted == 0) else "active",
+                        first_err,
                     ),
                 )
             conn.commit()
@@ -1045,3 +1060,188 @@ class PostgresTraceStore:
             "llm_config": llm_cfg,
             "recent_exports": exports,
         }
+
+    def export_backup_snapshot(self, out_path: str, keep_daily: int = 7) -> int:
+        """Atomically stream all archived sessions (including rescued `source_deleted=TRUE` rows
+        and LLM curation judgments) to a gzipped JSONL snapshot on the host-mounted volume.
+        Refuses to overwrite an existing non-empty snapshot if the database is unexpectedly empty."""
+        abs_out = os.path.abspath(out_path)
+        bdir = os.path.dirname(abs_out)
+        os.makedirs(bdir, exist_ok=True)
+
+        def _json_default(val: Any) -> Any:
+            if isinstance(val, datetime):
+                return val.isoformat()
+            return str(val)
+
+        with self.connect() as conn:
+            total_row = conn.execute("SELECT COUNT(*) AS c FROM sessions").fetchone()
+            total_count = int((total_row or {}).get("c") or 0)
+            if total_count == 0 and os.path.isfile(abs_out) and os.path.getsize(abs_out) > 64:
+                return 0
+
+            tmp_path = f"{abs_out}.tmp.{os.getpid()}"
+            written = 0
+            try:
+                with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=6) as gz:
+                    with conn.cursor(name="backup_stream_cursor") as cur:
+                        cur.itersize = 100
+                        cur.execute("SELECT * FROM sessions ORDER BY id")
+                        for row in cur:
+                            rec = dict(row)
+                            rec.pop("effective_score", None)
+                            gz.write(json.dumps(rec, ensure_ascii=False, default=_json_default) + "\n")
+                            written += 1
+                os.replace(tmp_path, abs_out)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+
+        # Maintain one immutable daily snapshot (`sessions-YYYY-MM-DD.jsonl.gz`) for disaster recovery
+        if written > 0 and keep_daily > 0:
+            day_tag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            daily_path = os.path.join(bdir, f"sessions-{day_tag}.jsonl.gz")
+            if not os.path.isfile(daily_path):
+                try:
+                    import shutil
+                    shutil.copy2(abs_out, daily_path)
+                except OSError:
+                    pass
+            try:
+                dailies = sorted(
+                    os.path.join(bdir, fn)
+                    for fn in os.listdir(bdir)
+                    if fn.startswith("sessions-20") and fn.endswith(".jsonl.gz")
+                )
+                for old_p in dailies[:-keep_daily]:
+                    try:
+                        os.remove(old_p)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+        return written
+
+    def restore_backup_snapshot(self, backup_path: str) -> int:
+        """Non-destructively restore/merge archived sessions from a `.jsonl.gz` (or `.jsonl`) snapshot."""
+        if not os.path.isfile(backup_path):
+            raise FileNotFoundError(f"Backup snapshot not found: {backup_path}")
+
+        Jsonb = self._Jsonb
+        opener = gzip.open if backup_path.endswith(".gz") else open
+        restored = 0
+
+        with self.connect() as conn:
+            with conn.cursor() as cur, opener(backup_path, "rt", encoding="utf-8") as fh:
+                for idx, line in enumerate(fh):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    if not isinstance(rec, dict) or not rec.get("id"):
+                        continue
+                    sp_name = f"sp_rest_{idx}"
+                    cur.execute(f"SAVEPOINT {sp_name}")
+                    try:
+                        cur.execute(
+                            """
+                            INSERT INTO sessions (
+                                id, agent, raw_session_id, parent_session_id, is_subagent,
+                                source_key, source_deleted, source_deleted_at,
+                                project, cwd, title, primary_model, models_used,
+                                started_at, updated_at, ingested_at,
+                                message_count, user_turn_count, assistant_turn_count,
+                                tool_call_count, tool_success_count, tool_error_count,
+                                has_thinking, has_verification, outcome, heuristic_score, llm_score,
+                                privacy_quarantine, privacy_approved, privacy_risk,
+                                judged_by_model, judged_at, task_type, difficulty,
+                                llm_pii_clean, llm_pii_findings, judge,
+                                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                                estimated_sft_tokens, tools_used, tool_definitions, messages, metadata
+                            ) VALUES (
+                                %(id)s, %(agent)s, %(raw_session_id)s, %(parent_session_id)s, %(is_subagent)s,
+                                %(source_key)s, %(source_deleted)s, %(source_deleted_at)s,
+                                %(project)s, %(cwd)s, %(title)s, %(primary_model)s, %(models_used)s,
+                                %(started_at)s, %(updated_at)s, COALESCE(%(ingested_at)s, NOW()),
+                                %(message_count)s, %(user_turn_count)s, %(assistant_turn_count)s,
+                                %(tool_call_count)s, %(tool_success_count)s, %(tool_error_count)s,
+                                %(has_thinking)s, %(has_verification)s, %(outcome)s, %(heuristic_score)s, %(llm_score)s,
+                                %(privacy_quarantine)s, %(privacy_approved)s, %(privacy_risk)s,
+                                %(judged_by_model)s, %(judged_at)s, %(task_type)s, %(difficulty)s,
+                                %(llm_pii_clean)s, %(llm_pii_findings)s, %(judge)s,
+                                %(input_tokens)s, %(output_tokens)s, %(cache_read_tokens)s, %(cache_write_tokens)s,
+                                %(estimated_sft_tokens)s, %(tools_used)s, %(tool_definitions)s, %(messages)s, %(metadata)s
+                            )
+                            ON CONFLICT (id) DO UPDATE SET
+                                messages = CASE WHEN EXCLUDED.message_count > sessions.message_count THEN EXCLUDED.messages ELSE sessions.messages END,
+                                message_count = GREATEST(sessions.message_count, EXCLUDED.message_count),
+                                estimated_sft_tokens = GREATEST(sessions.estimated_sft_tokens, EXCLUDED.estimated_sft_tokens),
+                                llm_score = COALESCE(sessions.llm_score, EXCLUDED.llm_score),
+                                judged_by_model = COALESCE(sessions.judged_by_model, EXCLUDED.judged_by_model),
+                                judged_at = COALESCE(sessions.judged_at, EXCLUDED.judged_at),
+                                task_type = COALESCE(sessions.task_type, EXCLUDED.task_type),
+                                difficulty = COALESCE(sessions.difficulty, EXCLUDED.difficulty),
+                                llm_pii_clean = COALESCE(sessions.llm_pii_clean, EXCLUDED.llm_pii_clean),
+                                judge = CASE WHEN sessions.judge = '{}'::jsonb THEN EXCLUDED.judge ELSE sessions.judge END,
+                                privacy_approved = sessions.privacy_approved OR EXCLUDED.privacy_approved
+                            """,
+                            {
+                                "id": rec["id"],
+                                "agent": rec.get("agent", "unknown"),
+                                "raw_session_id": rec.get("raw_session_id", rec["id"]),
+                                "parent_session_id": rec.get("parent_session_id"),
+                                "is_subagent": bool(rec.get("is_subagent", False)),
+                                "source_key": rec.get("source_key"),
+                                "source_deleted": bool(rec.get("source_deleted", False)),
+                                "source_deleted_at": rec.get("source_deleted_at"),
+                                "project": rec.get("project", ""),
+                                "cwd": rec.get("cwd", ""),
+                                "title": rec.get("title", ""),
+                                "primary_model": rec.get("primary_model", "unknown"),
+                                "models_used": Jsonb(rec.get("models_used") or []),
+                                "started_at": rec.get("started_at"),
+                                "updated_at": rec.get("updated_at"),
+                                "ingested_at": rec.get("ingested_at"),
+                                "message_count": int(rec.get("message_count") or 0),
+                                "user_turn_count": int(rec.get("user_turn_count") or 0),
+                                "assistant_turn_count": int(rec.get("assistant_turn_count") or 0),
+                                "tool_call_count": int(rec.get("tool_call_count") or 0),
+                                "tool_success_count": int(rec.get("tool_success_count") or 0),
+                                "tool_error_count": int(rec.get("tool_error_count") or 0),
+                                "has_thinking": bool(rec.get("has_thinking", False)),
+                                "has_verification": bool(rec.get("has_verification", False)),
+                                "outcome": rec.get("outcome", "unknown"),
+                                "heuristic_score": int(rec.get("heuristic_score") or 3),
+                                "llm_score": rec.get("llm_score"),
+                                "privacy_quarantine": bool(rec.get("privacy_quarantine", False)),
+                                "privacy_approved": bool(rec.get("privacy_approved", False)),
+                                "privacy_risk": rec.get("privacy_risk", "clean"),
+                                "judged_by_model": rec.get("judged_by_model"),
+                                "judged_at": rec.get("judged_at"),
+                                "task_type": rec.get("task_type"),
+                                "difficulty": rec.get("difficulty"),
+                                "llm_pii_clean": rec.get("llm_pii_clean"),
+                                "llm_pii_findings": Jsonb(rec.get("llm_pii_findings") or []),
+                                "judge": Jsonb(rec.get("judge") or {}),
+                                "input_tokens": int(rec.get("input_tokens") or 0),
+                                "output_tokens": int(rec.get("output_tokens") or 0),
+                                "cache_read_tokens": int(rec.get("cache_read_tokens") or 0),
+                                "cache_write_tokens": int(rec.get("cache_write_tokens") or 0),
+                                "estimated_sft_tokens": int(rec.get("estimated_sft_tokens") or 0),
+                                "tools_used": Jsonb(rec.get("tools_used") or []),
+                                "tool_definitions": Jsonb(rec.get("tool_definitions") or []),
+                                "messages": Jsonb(rec.get("messages") or []),
+                                "metadata": Jsonb(rec.get("metadata") or {}),
+                            },
+                        )
+                        cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+                        restored += 1
+                    except Exception:
+                        cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+            conn.commit()
+        return restored

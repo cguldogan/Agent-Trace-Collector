@@ -268,6 +268,7 @@ CANONICAL_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
 
 _UNIFIED_NAME_MAP: Dict[str, str] = {
     "bash": "bash",
+    "exec": "bash",
     "exec_command": "bash",
     "shell": "bash",
     "shell_command": "bash",
@@ -276,19 +277,23 @@ _UNIFIED_NAME_MAP: Dict[str, str] = {
     "terminal": "bash",
     "read": "read_file",
     "read_file": "read_file",
+    "view": "read_file",
     "view_file": "read_file",
     "cat": "read_file",
     "write": "write_file",
     "write_file": "write_file",
+    "create": "write_file",
     "create_file": "write_file",
     "edit": "edit_file",
     "edit_file": "edit_file",
     "multiedit": "edit_file",
+    "str_replace": "edit_file",
     "str_replace_editor": "edit_file",
     "replace_string": "edit_file",
     "apply_patch": "edit_file",
     "patch": "edit_file",
     "grep": "grep",
+    "rg": "grep",
     "grep_search": "grep",
     "ripgrep": "grep",
     "search_files": "grep",
@@ -310,7 +315,7 @@ def _remap_unified_args(canonical_name: str, raw_args: Dict[str, Any]) -> Dict[s
     args = dict(raw_args)
     if canonical_name == "bash":
         out: Dict[str, Any] = {}
-        for k in ("command", "cmd", "CommandLine", "script"):
+        for k in ("command", "cmd", "CommandLine", "script", "input"):
             if k in args and args[k] is not None:
                 val = args.pop(k)
                 out["command"] = " ".join(str(x) for x in val) if isinstance(val, list) else str(val)
@@ -350,7 +355,7 @@ def _remap_unified_args(canonical_name: str, raw_args: Dict[str, Any]) -> Dict[s
             if k in args and args[k] is not None:
                 out["path"] = str(args.pop(k))
                 break
-        for k in ("content", "Content", "text"):
+        for k in ("content", "Content", "text", "file_text"):
             if k in args and args[k] is not None:
                 out["content"] = str(args.pop(k))
                 break

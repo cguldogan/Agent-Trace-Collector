@@ -42,12 +42,16 @@ services:
       OPENCODE_DIR: /traces/opencode
       OMP_DIR: /traces/omp
       ANTIGRAVITY_DIR: /traces/antigravity
+      COPILOT_DIR: /traces/copilot
+      EXPORTS_DIR: /app/exports
     volumes:
       - ${HOME}/.claude/projects:/traces/claude:ro
       - ${HOME}/.codex:/traces/codex:ro
       - ${HOME}/.local/share/opencode:/traces/opencode:ro
       - ${HOME}/.omp:/traces/omp:ro
       - ${HOME}/.gemini/antigravity-cli/brain:/traces/antigravity:ro
+      - ${HOME}/.copilot:/traces/copilot:ro
+      - ./exports:/app/exports
     healthcheck:
       test: ["CMD", "python3", "-m", "src.worker", "--check-heartbeat"]
       interval: 60s
