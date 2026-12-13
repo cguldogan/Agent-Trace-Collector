@@ -59,7 +59,8 @@ Raw CLI logs across 6 different agents have incompatible event schemas, missing 
 | `dataset_format` | `"sft"` | `"sft"`, `"preference"`, `"grpo"`, `"online_rl"`, `"kto"`, `"verl"`, `"llama_factory"`, `"prm"`, or `"nemo_steerlm"` |
 | `name` | `sft-export-<ts>` | Output folder under `./exports/<name>/` |
 | `filters.agent` | `"all"` | `"all"` or one of `claude-code`, `codex`, `opencode`, `omp`, `antigravity`, `copilot-cli` |
-| `filters.model_prefix` | `""` | Filter teacher prefix (e.g. `"claude-opus"`, `"gpt-5"`) |
+| `filters.model_prefix` | `""` | Filter teacher prefix or comma-separated prefixes (e.g. `"claude-opus, claude-sonnet, gpt-5, gpt-6"`) |
+| `filters.exclude_local_models` | `true` (UI) | Excludes local/quantized student runs (`GLM-*`, `litellm/*`, `*-exl3*`, `*-4bit*`, `7B–35B`) |
 | `filters.min_score` | `4` | Minimum `effective_score` (`1–5`, uses LLM Judge score when available) |
 | `filters.min_tool_calls` | `1` | Minimum paired tool calls per session (`≥ 1` skips plain Q&A chat) |
 | `filters.exclude_quarantined` | `true` | Excludes unapproved `privacy_quarantine = TRUE` sessions (`Clean` & `Scrubbed` are included) |
@@ -69,6 +70,7 @@ Raw CLI logs across 6 different agents have incompatible event schemas, missing 
 | `tool_mode` | `"native"` | `"native"` (keep per-agent tool names) or `"unified"` (canonical `bash`, `read_file`, `write_file`, `edit_file`, `grep`, `glob`, `web_search`, `web_fetch`) |
 | `split_strategy` | `"repo_grouped"` | `"repo_grouped"` (hold out whole repos for `valid.jsonl`) or `"random"` (session shuffle) |
 | `deduplicate_prefixes` | `true` | Drops shorter forked/resumed sessions whose turns are an exact prefix of a longer trajectory |
+| `split_long_sessions` | `true` | Splits `> student_context` multi-turn sessions at user-turn/step checkpoints with workspace file handoff headers |
 | `student_context` | `32768` | Target student sequence length (`16384`, `32768`, `65536`, `131072`) |
 | `valid_ratio` | `0.05` | Holdout fraction written to `valid.jsonl` (`0.0` – `0.5`) |
 | `test_ratio` | `0.0` | Optional holdout fraction written to `test.jsonl` (`0.0` – `0.25`, for `mlx_lm_lora.train --test`) |

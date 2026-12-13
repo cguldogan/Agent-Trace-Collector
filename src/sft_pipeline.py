@@ -734,6 +734,296 @@ def prepare_portable_record(
     return record, []
 
 
+def _extract_touched_files_from_step(step_msgs: Sequence[Dict[str, Any]]) -> List[str]:
+    found: List[str] = []
+    write_like = {
+        "write", "edit", "multiedit", "write_file", "edit_file",
+        "create", "create_file", "str_replace", "str_replace_editor",
+        "replace_string", "apply_patch", "patch",
+    }
+    for m in step_msgs:
+        if m.get("role") != "assistant":
+            continue
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            tname = str(fn.get("name") or "").lower()
+            if tname not in write_like:
+                continue
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except Exception:
+                args = {}
+            if isinstance(args, dict):
+                for k in ("path", "file_path", "filePath", "Path", "file", "TargetFile"):
+                    val = args.get(k)
+                    if isinstance(val, str) and val.strip():
+                        clean_p = val.strip().removeprefix("/workspace/project/").removeprefix("./")
+                        if clean_p and clean_p not in found:
+                            found.append(clean_p)
+                        break
+    return found
+
+
+def _strip_think_for_summary(text: str) -> str:
+    cleaned = THINK_BLOCK_RE.sub("", text or "").strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:340]
+
+
+def split_record_into_context_windows(
+    record: Dict[str, Any],
+    session_row: Dict[str, Any],
+    student_context: int = 32768,
+    tool_mode: str = "native",
+    stats: Optional[Counter] = None,
+) -> List[Dict[str, Any]]:
+    """Split an oversized `opencode-sft/v2` record (`payload_tokens > student_context`) into
+    self-contained `<= student_context` sub-trajectories aligned on user-turn boundaries
+    (and safe assistant+tool step boundaries when a single turn exceeds `student_context`)."""
+    meta = record.get("metadata") or {}
+    payload_tokens = int(((meta.get("token_estimate") or {}).get("payload_tokens")) or 0)
+    if payload_tokens <= student_context:
+        return [record]
+
+    messages = record.get("messages") or []
+    if len(messages) < 4 or messages[0].get("role") != "system":
+        return [record]
+
+    sys_msg = messages[0]
+    base_tools = record.get("tools") or []
+    tools_chars = len(json.dumps(base_tools, ensure_ascii=False))
+    sys_chars = len(json.dumps(sys_msg, ensure_ascii=False))
+    # Target ~88% of student_context in chars//4 so chat-template special tokens + tool defs fit cleanly
+    window_char_budget = max(12000, int(student_context * 4 * 0.88) - sys_chars - tools_chars)
+
+    # 1. Group messages[1:] into atomic units: either a [user] unit or an [assistant + paired tools] step
+    units: List[Tuple[str, List[Dict[str, Any]]]] = []
+    idx = 1
+    n = len(messages)
+    while idx < n:
+        m = messages[idx]
+        role = m.get("role")
+        if role == "user":
+            units.append(("user", [m]))
+            idx += 1
+        elif role == "assistant":
+            step = [m]
+            idx += 1
+            while idx < n and messages[idx].get("role") == "tool":
+                step.append(messages[idx])
+                idx += 1
+            units.append(("step", step))
+        else:
+            idx += 1
+
+    # 2. Group atomic units into user-turn episodes: (user_msg_dict, [step_1, step_2, ...])
+    episodes: List[Tuple[Dict[str, Any], List[List[Dict[str, Any]]]]] = []
+    cur_user: Optional[Dict[str, Any]] = None
+    cur_steps: List[List[Dict[str, Any]]] = []
+    for kind, u_msgs in units:
+        if kind == "user":
+            if cur_user is not None and cur_steps:
+                episodes.append((cur_user, cur_steps))
+                cur_steps = []
+            if cur_user is not None and not cur_steps:
+                # Merge consecutive user prompts before any assistant step
+                merged_txt = f"{cur_user.get('content', '').strip()}\n\n{u_msgs[0].get('content', '').strip()}".strip()
+                cur_user = {"role": "user", "content": merged_txt}
+            else:
+                cur_user = u_msgs[0]
+        elif kind == "step":
+            if cur_user is None:
+                cur_user = {"role": "user", "content": "Continue the task."}
+            cur_steps.append(u_msgs)
+    if cur_user is not None and cur_steps:
+        episodes.append((cur_user, cur_steps))
+
+    if not episodes:
+        return [record]
+
+    def _msgs_chars(ms: Sequence[Dict[str, Any]]) -> int:
+        return sum(len(json.dumps(x, ensure_ascii=False)) for x in ms)
+
+    def _build_handoff_prefix(
+        prior_goals: Sequence[str],
+        touched_files: Sequence[str],
+        last_summary: str,
+        is_intra_turn: bool,
+    ) -> str:
+        header = "[Continuation Context]" if is_intra_turn else "[Prior Session Context]"
+        lines = [header]
+        if prior_goals and not is_intra_turn:
+            goals_preview = " -> ".join(prior_goals[-3:])
+            lines.append(f"- Completed earlier turn(s): {goals_preview}")
+        if touched_files:
+            files_preview = ", ".join(touched_files[-24:])
+            lines.append(f"- Workspace files created/updated so far: {files_preview}")
+        if last_summary:
+            lines.append(f"- Latest status: {last_summary}")
+        return "\n".join(lines)
+
+    raw_windows: List[List[Dict[str, Any]]] = []
+    cur_win: List[Dict[str, Any]] = []
+    cur_chars = 0
+
+    prior_goals: List[str] = []
+    touched_files: List[str] = []
+    last_summary = ""
+
+    def _record_step_history(step_msgs: Sequence[Dict[str, Any]]) -> None:
+        nonlocal last_summary
+        for fp in _extract_touched_files_from_step(step_msgs):
+            if fp not in touched_files:
+                touched_files.append(fp)
+        asst_txt = _strip_think_for_summary(str(step_msgs[0].get("content") or ""))
+        if asst_txt:
+            last_summary = asst_txt
+
+    for ep_idx, (u_msg, ep_steps) in enumerate(episodes):
+        orig_u_text = str(u_msg.get("content") or "").strip()
+        goal_one_line = re.sub(r"\s+", " ", orig_u_text)[:130]
+        ep_flat = [u_msg] + [m for st in ep_steps for m in st]
+        ep_chars = _msgs_chars(ep_flat)
+
+        # Does the whole episode fit into the active window?
+        if cur_win and (cur_chars + ep_chars <= window_char_budget):
+            cur_win.extend(ep_flat)
+            cur_chars += ep_chars
+            for st in ep_steps:
+                _record_step_history(st)
+            prior_goals.append(goal_one_line)
+            continue
+
+        # Flush active window before starting a new one
+        if cur_win:
+            raw_windows.append(cur_win)
+            cur_win = []
+            cur_chars = 0
+
+        # Prepend prior-turn context handoff if this is episode >= 1
+        if ep_idx > 0 and (prior_goals or touched_files or last_summary):
+            handoff = _build_handoff_prefix(prior_goals, touched_files, last_summary, is_intra_turn=False)
+            ep_user_for_win = {"role": "user", "content": f"{handoff}\n\n{orig_u_text}"}
+        else:
+            ep_user_for_win = u_msg
+
+        u_chars = _msgs_chars([ep_user_for_win])
+        steps_chars = sum(_msgs_chars(st) for st in ep_steps)
+
+        # Whole episode fits in its own fresh window!
+        if u_chars + steps_chars <= window_char_budget or len(ep_steps) <= 1:
+            cur_win = [ep_user_for_win] + [m for st in ep_steps for m in st]
+            cur_chars = u_chars + steps_chars
+            for st in ep_steps:
+                _record_step_history(st)
+            prior_goals.append(goal_one_line)
+            continue
+
+        # Single mammoth episode exceeds window_char_budget -> split cleanly across step checkpoints!
+        step_chunks: List[List[List[Dict[str, Any]]]] = []
+        active_chunk: List[List[Dict[str, Any]]] = []
+        active_c_chars = u_chars
+        cont_overhead = 1400
+        for st in ep_steps:
+            st_c = _msgs_chars(st)
+            if active_chunk and (active_c_chars + st_c > window_char_budget):
+                step_chunks.append(active_chunk)
+                active_chunk = [st]
+                active_c_chars = cont_overhead + st_c
+            else:
+                active_chunk.append(st)
+                active_c_chars += st_c
+        if active_chunk:
+            step_chunks.append(active_chunk)
+
+        # Rebalance a tiny 1-step tail chunk if previous chunk has >= 4 steps
+        if len(step_chunks) >= 2 and len(step_chunks[-1]) == 1 and len(step_chunks[-2]) >= 4:
+            moved = step_chunks[-2].pop()
+            step_chunks[-1].insert(0, moved)
+
+        capped_goal = orig_u_text if len(orig_u_text) <= 1800 else (orig_u_text[:1800] + "\n...[truncated]...")
+        for c_idx, chunk in enumerate(step_chunks):
+            if c_idx == 0:
+                c_user = ep_user_for_win
+            else:
+                handoff = _build_handoff_prefix(prior_goals, touched_files, last_summary, is_intra_turn=True)
+                c_user = {
+                    "role": "user",
+                    "content": (
+                        f"{handoff}\n\n"
+                        f"Continue completing the active task from the current workspace state:\n{capped_goal}"
+                    ),
+                }
+            win_msgs = [c_user] + [m for st in chunk for m in st]
+            raw_windows.append(win_msgs)
+            for st in chunk:
+                _record_step_history(st)
+        prior_goals.append(goal_one_line)
+
+    if cur_win:
+        raw_windows.append(cur_win)
+
+    if len(raw_windows) <= 1:
+        return [record]
+
+    # 3. Materialize & validate each sub-trajectory window as a first-class `opencode-sft/v2` record
+    base_conv_id = str(meta.get("conversation_id") or "")
+    all_outcomes = dict(meta.get("tool_outcomes") or {})
+    built_windows: List[Dict[str, Any]] = []
+
+    for w_idx, body_msgs in enumerate(raw_windows):
+        full_msgs = [dict(sys_msg)] + body_msgs
+        w_tools = synthesize_tool_schemas(
+            full_msgs,
+            session_row.get("tool_definitions") or [],
+            tool_mode=tool_mode,
+        )
+        w_outcomes: Dict[str, str] = {}
+        w_tool_chars = 0
+        for m in body_msgs:
+            if m.get("role") == "assistant":
+                for tc in m.get("tool_calls") or []:
+                    cid = str(tc.get("id") or "")
+                    if cid:
+                        w_outcomes[cid] = all_outcomes.get(cid, "completed")
+            elif m.get("role") == "tool":
+                w_tool_chars += len(str(m.get("content") or ""))
+
+        w_payload_chars = len(json.dumps(full_msgs, ensure_ascii=False)) + len(json.dumps(w_tools, ensure_ascii=False))
+        w_meta = json.loads(json.dumps(meta))
+        w_meta["parent_conversation_id"] = base_conv_id
+        w_meta["conversation_id"] = f"{base_conv_id}:w{w_idx + 1}"
+        w_meta["window_index"] = w_idx + 1
+        w_meta["window_count"] = len(raw_windows)
+        w_meta["message_count"] = len(full_msgs)
+        w_meta["tool_call_count"] = len(w_outcomes)
+        w_meta["tool_success_count"] = sum(1 for v in w_outcomes.values() if v == "completed")
+        w_meta["tool_error_count"] = sum(1 for v in w_outcomes.values() if v == "error")
+        w_meta["tool_outcomes"] = w_outcomes
+        w_meta["total_tool_tokens"] = w_tool_chars // 4
+        w_meta["token_estimate"] = {
+            "method": "characters_div_4",
+            "payload_tokens": w_payload_chars // 4,
+            "tool_tokens": w_tool_chars // 4,
+        }
+        w_rec = {
+            "schema_version": PORTABLE_SCHEMA_VERSION,
+            "messages": full_msgs,
+            "tools": w_tools,
+            "metadata": w_meta,
+        }
+        if not validate_record(w_rec) and not verify_zero_leaks(json.dumps(w_rec, ensure_ascii=False)):
+            built_windows.append(w_rec)
+
+    if len(built_windows) <= 1:
+        return [record]
+
+    if stats is not None:
+        stats["oversized_sessions_split"] += 1
+        stats["context_windows_emitted"] += len(built_windows)
+    return built_windows
+
+
 def validate_record(record: Dict[str, Any]) -> List[str]:
     """Validate OpenAI tool-call pairing, JSON arguments, and 100% tool-schema coverage."""
     errors: List[str] = []
@@ -1630,8 +1920,10 @@ def split_train_valid(
         generic_labels = {"", "unknown", "workspace", "home", "src"}
         buckets: Dict[str, List[Dict[str, Any]]] = {}
         for idx, rec in enumerate(records):
-            proj = str((rec.get("metadata") or {}).get("project") or "").strip().lower()
-            key = f"__singleton_{idx}" if proj in generic_labels else f"proj:{proj}"
+            meta = rec.get("metadata") or {}
+            proj = str(meta.get("project") or "").strip().lower()
+            parent_cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or f"idx_{idx}")
+            key = f"__conv_{parent_cid}" if proj in generic_labels else f"proj:{proj}"
             buckets.setdefault(key, []).append(rec)
 
         named_project_count = sum(1 for k in buckets if k.startswith("proj:"))
@@ -1661,6 +1953,25 @@ def split_train_valid(
                         train_records.extend(buckets[k])
                 return train_records, valid_records, "repo_grouped"
 
+    # Group sibling context windows by parent_conversation_id even in `random` mode so windows never leak across splits
+    conv_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for idx, rec in enumerate(records):
+        meta = rec.get("metadata") or {}
+        cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or f"idx_{idx}")
+        conv_buckets.setdefault(cid, []).append(rec)
+    if len(conv_buckets) >= 2:
+        c_keys = list(conv_buckets.keys())
+        rng.shuffle(c_keys)
+        valid_out: List[Dict[str, Any]] = []
+        train_out: List[Dict[str, Any]] = []
+        for ck in c_keys:
+            if len(valid_out) < target_valid and (len(valid_out) + len(conv_buckets[ck]) < total):
+                valid_out.extend(conv_buckets[ck])
+            else:
+                train_out.extend(conv_buckets[ck])
+        if valid_out and train_out:
+            return train_out, valid_out, "random"
+
     shuffled = list(records)
     rng.shuffle(shuffled)
     return shuffled[target_valid:], shuffled[:target_valid], "random"
@@ -1680,6 +1991,7 @@ def export_sft_dataset(
     dataset_format: str = "sft",
     negative_rows: Sequence[Dict[str, Any]] = (),
     test_ratio: float = 0.0,
+    split_long_sessions: bool = True,
 ) -> Dict[str, Any]:
     """Prepare, validate, deduplicate, split into train.jsonl + valid.jsonl (+ optional test.jsonl), and write report.json.
     Never modifies the stored PostgreSQL archive; derives trainer-ready views non-destructively."""
@@ -1714,6 +2026,21 @@ def export_sft_dataset(
         kept_ids = {id(r) for r in deduped_sft}
         sft_with_rows = [(r, row) for r, row in sft_with_rows if id(r) in kept_ids]
     dedup_dropped = pre_dedup_count - len(sft_with_rows)
+
+    # Apply `<= student_context` turn-checkpoint window splitting for multi-turn trajectory formats
+    # (Skip for single-prompt RL formats `grpo`, `online_rl`, `verl` which roll out from standalone opening prompts)
+    if split_long_sessions and dataset_format not in ("grpo", "online_rl", "verl"):
+        windowed_sft: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        for rec, row in sft_with_rows:
+            for w_rec in split_record_into_context_windows(
+                rec,
+                row,
+                student_context=student_context,
+                tool_mode=tool_mode,
+                stats=stats,
+            ):
+                windowed_sft.append((w_rec, row))
+        sft_with_rows = windowed_sft
 
     prepared: List[Dict[str, Any]] = []
     if dataset_format == "sft":
@@ -1904,6 +2231,8 @@ def export_sft_dataset(
         "effective_split_strategy": effective_split,
         "deduplicate_prefixes": deduplicate_prefixes,
         "prefix_duplicates_dropped": dedup_dropped,
+        "split_long_sessions": split_long_sessions,
+        "oversized_sessions_split": int(stats.get("oversized_sessions_split", 0)),
         "student_context": student_context,
         "split_seed": seed,
         "input_sessions": len(session_rows),

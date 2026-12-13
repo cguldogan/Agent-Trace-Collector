@@ -613,6 +613,7 @@
         <option value="research">research</option>
         <option value="config">config</option>
       </select>
+      <label class="chk"><input type="checkbox" id="fFrontierOnly" onchange="loadSessions(0)" /> Frontier Only <span class="tip" tabindex="0" data-tip="Hide local/quantized student runs (GLM, EXL3, 4-bit, LiteLLM) so you inspect only frontier teacher trajectories.">?</span></label>
       <label class="chk"><input type="checkbox" id="fSub" onchange="loadSessions(0)" /> Include Subagents <span class="tip" tabindex="0" data-tip="Show child subagent transcripts alongside main user sessions.">?</span></label>
       <label class="chk"><input type="checkbox" id="fVerif" onchange="loadSessions(0)" /> Verified Only <span class="tip" tabindex="0" data-tip="Only sessions where tests/builds/linters ran and passed.">?</span></label>
       <label class="chk"><input type="checkbox" id="fRescued" onchange="loadSessions(0)" /> Rescued <span class="tip" tabindex="0" data-tip="Sessions whose source log file was deleted on disk by CLI cleanup.">?</span></label>
@@ -677,8 +678,8 @@
           <select id="exAgent" onchange="previewExportCount()"><option value="all">All Agents</option></select>
         </div>
         <div class="field">
-          <label>Teacher Model Prefix <span class="tip" tabindex="0" data-tip="Recommended: filter to strong frontier teachers (e.g. 'claude-opus' or 'gpt-5') for chosen/positive trajectories.">?</span></label>
-          <input type="text" id="exModelPrefix" placeholder="All models (or e.g. claude-opus)" oninput="previewExportCount()" />
+          <label>Teacher Model Prefix(es) <span class="tip" tabindex="0" data-tip="Optional comma-separated teacher prefixes (e.g. 'claude-opus, claude-sonnet, gpt-5, gpt-6'). Leave blank with 'Frontier Teachers Only' checked to include all frontier teachers automatically.">?</span></label>
+          <input type="text" id="exModelPrefix" placeholder="All frontier teachers (or e.g. claude-opus, gpt-5)" oninput="previewExportCount()" />
         </div>
         <div class="field">
           <label>Minimum Quality Score (Positive / Chosen) <span class="tip" tabindex="0" data-tip="Uses Local LLM score when available. For Preference (DPO/ORPO/DSLA), ≥ 4 selects 'chosen' trajectories while real failed steps &amp; ≤ 2★ retries automatically supply 'rejected' pairs.">?</span></label>
@@ -734,6 +735,8 @@
         </div>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin-bottom:14px">
+        <label class="chk"><input type="checkbox" id="exFrontierOnly" checked onchange="previewExportCount()" /> Frontier Teachers Only (Exclude local GLM / EXL3 / 4-bit) <span class="tip" tabindex="0" data-tip="Prevents self-distillation degradation by excluding local/quantized runs (GLM, LiteLLM, EXL3, 4-bit, 7B–35B) while keeping frontier teachers (Claude Opus/Sonnet, GPT-5/6, Codex, Gemini).">?</span></label>
+        <label class="chk"><input type="checkbox" id="exSplitWindows" checked /> Split Oversized Sessions at Turn Checkpoints (≤ Context Window) <span class="tip" tabindex="0" data-tip="Splits multi-turn 60k–130k trajectories at user-turn boundaries (with prior workspace file &amp; goal handoff headers) so Turns 2–4 (tests &amp; verification) are never clipped by max_seq_length.">?</span></label>
         <label class="chk"><input type="checkbox" id="exExcludeQuarantined" checked onchange="previewExportCount()" /> Exclude Privacy-Quarantined Sessions (Recommended)</label>
         <label class="chk"><input type="checkbox" id="exDedupPrefixes" checked /> Deduplicate Forked / Resumed Prefixes <span class="tip" tabindex="0" data-tip="Drops shorter forked/resumed sessions whose turn history is an exact prefix of a longer completed trajectory so early turns aren't overweighted.">?</span></label>
         <label class="chk"><input type="checkbox" id="exIncludeSub" onchange="previewExportCount()" /> Include Subagent Runs</label>
@@ -1158,6 +1161,7 @@ async function loadSessions(offset) {
     task_type: document.getElementById('fTaskType').value,
     q: document.getElementById('fQuery').value.trim(),
     include_subagents: document.getElementById('fSub').checked ? '1' : '0',
+    exclude_local_models: document.getElementById('fFrontierOnly').checked ? '1' : '0',
     has_verification: document.getElementById('fVerif').checked ? '1' : '0',
     only_rescued: document.getElementById('fRescued').checked ? '1' : '0',
     only_quarantined: document.getElementById('fQuarantined').checked ? '1' : '0',
@@ -1305,6 +1309,7 @@ function getBuilderFilters() {
     min_score: Number(document.getElementById('exMinScore').value),
     min_tool_calls: Number(document.getElementById('exMinTools').value || 0),
     exclude_quarantined: document.getElementById('exExcludeQuarantined').checked,
+    exclude_local_models: document.getElementById('exFrontierOnly').checked,
     include_subagents: document.getElementById('exIncludeSub').checked,
     has_verification: document.getElementById('exVerifOnly').checked ? true : undefined,
   };
@@ -1320,6 +1325,7 @@ async function previewExportCount() {
     min_score: f.min_score,
     min_tool_calls: f.min_tool_calls,
     exclude_quarantined: f.exclude_quarantined ? '1' : '0',
+    exclude_local_models: f.exclude_local_models ? '1' : '0',
     include_subagents: f.include_subagents ? '1' : '0',
     has_verification: f.has_verification ? '1' : '0',
   });
@@ -1413,6 +1419,7 @@ async function runExport() {
       tool_mode: document.getElementById('exToolMode').value,
       split_strategy: document.getElementById('exSplitStrategy').value,
       deduplicate_prefixes: document.getElementById('exDedupPrefixes').checked,
+      split_long_sessions: document.getElementById('exSplitWindows').checked,
       student_context: Number(document.getElementById('exContext').value),
       valid_ratio: Number(valRatioStr || 0),
       test_ratio: Number(testRatioStr || 0),
@@ -1432,7 +1439,7 @@ async function runExport() {
     box.innerHTML = `
       <div class="card" style="background:#0d1520;border-color:#238636">
         <div style="font-weight:700;color:var(--green);margin-bottom:6px">
-          ✓ Exported [${esc(rep.dataset_format||'sft')}] ${fmtNum(rep.train_records)} train + ${fmtNum(rep.valid_records)} valid${hasTest ? ' + ' + fmtNum(rep.test_records) + ' test' : ''} records (tools=${esc(rep.tool_mode||'native')}, split=${esc(rep.effective_split_strategy||'random')}, ${fmtNum(rep.prefix_duplicates_dropped||0)} prefix dupes dropped, 0 leaks)
+          ✓ Exported [${esc(rep.dataset_format||'sft')}] ${fmtNum(rep.train_records)} train + ${fmtNum(rep.valid_records)} valid${hasTest ? ' + ' + fmtNum(rep.test_records) + ' test' : ''} records (tools=${esc(rep.tool_mode||'native')}, split=${esc(rep.effective_split_strategy||'random')}, ${fmtNum(rep.oversized_sessions_split||0)} oversized windowed, ${fmtNum(rep.prefix_duplicates_dropped||0)} prefix dupes dropped, 0 leaks)
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
           Download:

@@ -43,6 +43,7 @@ services:
       OMP_DIR: /traces/omp
       ANTIGRAVITY_DIR: /traces/antigravity
       COPILOT_DIR: /traces/copilot
+      CORPUS_RESULTS_FILE: /traces/corpus_meta/corpus-results.jsonl
       EXPORTS_DIR: /app/exports
     volumes:
       - ${HOME}/.claude/projects:/traces/claude:ro
@@ -51,6 +52,7 @@ services:
       - ${HOME}/.omp:/traces/omp:ro
       - ${HOME}/.gemini/antigravity-cli/brain:/traces/antigravity:ro
       - ${HOME}/.copilot:/traces/copilot:ro
+      - ${CORPUS_RESULTS_DIR:-./exports}:/traces/corpus_meta:ro
       - ./exports:/app/exports
     healthcheck:
       test: ["CMD", "python3", "-m", "src.worker", "--check-heartbeat"]

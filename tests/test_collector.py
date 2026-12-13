@@ -121,6 +121,33 @@ class FakeMemoryStore:
                 gz.write(json.dumps(self.sessions[sid], ensure_ascii=False) + "\n")
         return len(self.sessions)
 
+    def sync_corpus_verification_results(self, results_path: str) -> int:
+        if not results_path or not os.path.isfile(results_path):
+            return 0
+        latest: Dict[str, Dict[str, Any]] = {}
+        with open(results_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    rec = json.loads(line)
+                    if isinstance(rec.get("session_id"), str) and rec["session_id"].strip():
+                        latest[rec["session_id"].strip()] = rec
+        updated = 0
+        for sid, rec in latest.items():
+            row = self.sessions.get(f"claude-code:{sid}")
+            if not row:
+                continue
+            passed = bool(rec.get("passed_verification"))
+            row.setdefault("metadata", {})["corpus_verification"] = {
+                "passed": passed,
+                "checks": rec.get("checks") or {},
+            }
+            if passed:
+                row["has_verification"] = True
+                row["outcome"] = "success"
+                row["heuristic_score"] = max(int(row.get("heuristic_score") or 3), 5)
+            updated += 1
+        return updated
+
 
 class CollectorTestSuite(unittest.TestCase):
     def setUp(self) -> None:
@@ -1184,6 +1211,163 @@ class CollectorTestSuite(unittest.TestCase):
             with gzip.open(bpath, "rt", encoding="utf-8") as gz:
                 backed_rows = [json.loads(line) for line in gz if line.strip()]
             self.assertEqual(len(backed_rows), 4)
+
+    def test_oversized_session_turn_checkpoint_window_splitting_and_split_grouping(self) -> None:
+        """Verify 4-turn >32k trajectories split cleanly at user-turn/step boundaries with workspace file
+        handoff headers, stay <= student_context, keep sibling windows in the same train/valid split,
+        and leave single-prompt RL formats (grpo) unsplit."""
+        from src.sft_pipeline import validate_record
+
+        code_blob_a = "public class LedgerService {\n" + ("    // balanced journal validation line\n" * 650) + "}\n"
+        code_blob_b = "export function LedgerApp() {\n" + ("  // interactive balance row component\n" * 650) + "}\n"
+        code_blob_c = "public class LedgerIntegrationTests {\n" + ("    // xUnit WebApplicationFactory test assertion\n" * 650) + "}\n"
+
+        oversized_row = {
+            "id": "claude-code:big-4turn",
+            "agent": "claude-code",
+            "raw_session_id": "big-4turn",
+            "project": "corpus-simple-double-entry-ledger",
+            "cwd": "/workspace/project",
+            "primary_model": "claude-opus-5-5",
+            "has_verification": True,
+            "outcome": "success",
+            "effective_score": 5,
+            "messages": [
+                {"role": "user", "content": "Build .NET 10 + React 19 Double-Entry Ledger app"},
+                {
+                    "role": "assistant",
+                    "content": "Scaffolding backend and frontend.",
+                    "tool_calls": [
+                        {"id": "w1", "type": "function", "function": {"name": "Write", "arguments": json.dumps({"file_path": "/workspace/project/api/Program.cs", "content": code_blob_a})}},
+                        {"id": "w2", "type": "function", "function": {"name": "Write", "arguments": json.dumps({"file_path": "/workspace/project/web/src/App.tsx", "content": code_blob_b})}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "w1", "content": "Wrote api/Program.cs"},
+                {"role": "tool", "tool_call_id": "w2", "content": "Wrote web/src/App.tsx"},
+                {"role": "assistant", "content": "Initial backend and React UI build cleanly."},
+                {"role": "user", "content": "Add Reversing Entry endpoint and wire reversal badges into React"},
+                {
+                    "role": "assistant",
+                    "content": "Updating backend endpoints for reversals.",
+                    "tool_calls": [
+                        {"id": "e1", "type": "function", "function": {"name": "Edit", "arguments": json.dumps({"file_path": "/workspace/project/api/Endpoints/ReversalEndpoints.cs", "old_string": "a", "new_string": code_blob_a})}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "e1", "content": "Updated ReversalEndpoints.cs"},
+                {"role": "assistant", "content": "Added atomic reversing entries and verified dotnet build."},
+                {"role": "user", "content": "Add xUnit WebApplicationFactory integration tests in /api.Tests and run dotnet test"},
+                {
+                    "role": "assistant",
+                    "content": "Creating xUnit integration suite.",
+                    "tool_calls": [
+                        {"id": "w3", "type": "function", "function": {"name": "Write", "arguments": json.dumps({"file_path": "/workspace/project/api.Tests/LedgerTests.cs", "content": code_blob_c})}},
+                        {"id": "b1", "type": "function", "function": {"name": "Bash", "arguments": json.dumps({"command": "dotnet test"})}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "w3", "content": "Wrote api.Tests/LedgerTests.cs"},
+                {"role": "tool", "tool_call_id": "b1", "content": "Passed! - Failed: 0, Passed: 18"},
+                {"role": "assistant", "content": "All 18 xUnit integration tests pass."},
+            ],
+        }
+        other_repo_row = {
+            "id": "claude-code:small-other",
+            "agent": "claude-code",
+            "raw_session_id": "small-other",
+            "project": "corpus-simple-expense-tracker",
+            "cwd": "/workspace/project",
+            "primary_model": "claude-sonnet-5-5",
+            "has_verification": True,
+            "outcome": "success",
+            "effective_score": 5,
+            "messages": [
+                {"role": "user", "content": "Run dotnet test on expense tracker"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "s1", "type": "function", "function": {"name": "Bash", "arguments": '{"command":"dotnet test"}'}}]},
+                {"role": "tool", "tool_call_id": "s1", "content": "Passed: 10"},
+                {"role": "assistant", "content": "All 10 expense tracker tests pass."},
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            out_sft = Path(tmpd) / "sft_windowed"
+            rep = export_sft_dataset(
+                [oversized_row, other_repo_row],
+                output_dir=out_sft,
+                student_context=16384,
+                split_long_sessions=True,
+                valid_ratio=0.35,
+                split_strategy="repo_grouped",
+            )
+            self.assertEqual(rep["oversized_sessions_split"], 1)
+            self.assertGreaterEqual(rep["emitted_total"], 4)  # 3+ windows for big-4turn + 1 for small-other
+
+            train_recs = [json.loads(l) for l in (out_sft / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            valid_recs = [json.loads(l) for l in (out_sft / "valid.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            all_recs = train_recs + valid_recs
+
+            for r in all_recs:
+                self.assertEqual(validate_record(r), [])
+                self.assertLessEqual(r["metadata"]["token_estimate"]["payload_tokens"], 16384)
+
+            # Continuation windows include [Prior Session Context] with touched file paths (api/Program.cs)
+            cont_windows = [r for r in all_recs if r["metadata"].get("window_index", 1) >= 2]
+            self.assertGreaterEqual(len(cont_windows), 2)
+            self.assertTrue(any("api/Program.cs" in r["messages"][1]["content"] for r in cont_windows))
+            # Final xUnit test turn was preserved in the final window (not clipped!)
+            self.assertTrue(any("All 18 xUnit integration tests pass." in json.dumps(r["messages"]) for r in cont_windows))
+
+            # Sibling windows never leak across train.jsonl and valid.jsonl
+            train_parents = {r["metadata"].get("parent_conversation_id") or r["metadata"]["conversation_id"] for r in train_recs}
+            valid_parents = {r["metadata"].get("parent_conversation_id") or r["metadata"]["conversation_id"] for r in valid_recs}
+            self.assertEqual(train_parents & valid_parents, set())
+
+            # Single-prompt GRPO export does NOT emit synthetic continuation windows
+            out_grpo = Path(tmpd) / "grpo_unsplit"
+            rep_grpo = export_sft_dataset(
+                [oversized_row, other_repo_row],
+                output_dir=out_grpo,
+                dataset_format="grpo",
+                student_context=16384,
+                split_long_sessions=True,
+                valid_ratio=0.0,
+            )
+            self.assertEqual(rep_grpo["emitted_total"], 2)
+
+    def test_frontier_teacher_model_classifier_and_corpus_results_sync(self) -> None:
+        """Verify local/quantized student model filtering and `corpus-results.jsonl` ground-truth sync."""
+        from src.db import is_local_student_model
+
+        for local_m in ("GLM-5.3-Flash-EXL3", "glm-5.3", "litellm/qwen4-35b-a3b", "Qwen3.8-27B-4bit", "unknown", ""):
+            self.assertTrue(is_local_student_model(local_m), f"expected local/excluded: {local_m}")
+
+        for frontier_m in ("claude-opus-5-5", "claude-sonnet-5-5", "gpt-5.6-sol", "gpt-6.1-sol", "openai-codex", "gemini-4-carbon-medium"):
+            self.assertFalse(is_local_student_model(frontier_m), f"expected frontier teacher: {frontier_m}")
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            cdir = os.path.join(tmpd, "claude")
+            os.makedirs(cdir, exist_ok=True)
+            sid = "38cf9e9c-13f6-4f31-84a5-c16b408ead5d"
+            cc_p = os.path.join(cdir, f"{sid}.jsonl")
+            with open(cc_p, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u1", "parentUuid": None, "isSidechain": False, "sessionId": sid, "message": {"role": "user", "content": "Build expense tracker"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "uuid": "a1", "parentUuid": "u1", "isSidechain": False, "sessionId": sid, "message": {"id": "m1", "role": "assistant", "model": "claude-sonnet-5-5", "content": [{"type": "text", "text": "Implemented expense tracker endpoints and UI."}]}}) + "\n")
+
+            cr_path = os.path.join(tmpd, "corpus-results.jsonl")
+            with open(cr_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "id": "corpus-simple-expense-tracker",
+                    "category": "Core CRUD & Search",
+                    "session_id": sid,
+                    "passed_verification": True,
+                    "checks": {"dotnet_build": True, "dotnet_test": True, "web_tsc": True, "web_build": True},
+                }) + "\n")
+
+            os.environ["CORPUS_RESULTS_FILE"] = cr_path
+            mstore = FakeMemoryStore()
+            run_scan_cycle(mstore, roots={"claude-code": cdir}, concurrency=1)
+            row = mstore.sessions[f"claude-code:{sid}"]
+            self.assertTrue(row["has_verification"])
+            self.assertEqual(row["heuristic_score"], 5)
+            self.assertTrue(row["metadata"]["corpus_verification"]["passed"])
 
 
 if __name__ == "__main__":

@@ -235,6 +235,28 @@ def run_scan_cycle(
         else:
             total_files_skipped += 1
 
+    # 3. Optional deterministic corpus build/test verification metadata (`corpus-results.jsonl`)
+    corpus_res_path = os.environ.get("CORPUS_RESULTS_FILE") or os.path.join(
+        os.environ.get("HOST_HOME") or os.path.expanduser("~"), "src", "corpus-results.jsonl"
+    )
+    if corpus_res_path and os.path.isfile(corpus_res_path) and hasattr(store, "sync_corpus_verification_results"):
+        try:
+            st_cr = os.stat(corpus_res_path)
+            known_cr = store.load_source_signatures(agent="corpus-meta")
+            prev_cr = known_cr.get(corpus_res_path)
+            if force or not prev_cr or prev_cr[0] != st_cr.st_mtime_ns or prev_cr[1] != st_cr.st_size:
+                synced = store.sync_corpus_verification_results(corpus_res_path)
+                store.upsert_source_and_sessions(
+                    source_key=corpus_res_path,
+                    agent="corpus-meta",
+                    mtime_ns=st_cr.st_mtime_ns,
+                    size_bytes=st_cr.st_size,
+                    sessions=[],
+                )
+                log.info("corpus-meta: linked ground-truth build checks onto %d session(s)", synced)
+        except Exception as exc:
+            log.warning("corpus-meta sync error: %s", exc)
+
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     next_scan = datetime.now(timezone.utc) + timedelta(seconds=interval_sec)
     store.update_heartbeat(

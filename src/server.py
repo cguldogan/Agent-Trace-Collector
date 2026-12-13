@@ -72,6 +72,7 @@ def _query_to_filters(qs: Dict[str, Any]) -> Dict[str, Any]:
     filters["only_rescued"] = _parse_bool(first("only_rescued"), False)
     filters["only_quarantined"] = _parse_bool(first("only_quarantined"), False)
     filters["exclude_quarantined"] = _parse_bool(first("exclude_quarantined"), False)
+    filters["exclude_local_models"] = _parse_bool(first("exclude_local_models"), False)
     if first("has_thinking") in ("1", "true"):
         filters["has_thinking"] = True
     if first("has_verification") in ("1", "true"):
@@ -289,6 +290,7 @@ def create_handler(store: PostgresTraceStore):
                     if split_strategy not in ("repo_grouped", "random"):
                         split_strategy = "repo_grouped"
                     deduplicate_prefixes = bool(body.get("deduplicate_prefixes", True))
+                    split_long_sessions = bool(body.get("split_long_sessions", True))
                     student_context = int(body.get("student_context") or 32768)
                     valid_ratio = float(body.get("valid_ratio") if body.get("valid_ratio") is not None else 0.05)
                     test_ratio = float(body.get("test_ratio") if body.get("test_ratio") is not None else 0.0)
@@ -325,6 +327,7 @@ def create_handler(store: PostgresTraceStore):
                         dataset_format=dataset_format,
                         negative_rows=negative_rows,
                         test_ratio=test_ratio,
+                        split_long_sessions=split_long_sessions,
                     )
                     run_row = store.record_export_run(
                         name=safe_name,
@@ -335,6 +338,7 @@ def create_handler(store: PostgresTraceStore):
                             "tool_mode": tool_mode,
                             "split_strategy": split_strategy,
                             "deduplicate_prefixes": deduplicate_prefixes,
+                            "split_long_sessions": split_long_sessions,
                             "student_context": student_context,
                             "valid_ratio": valid_ratio,
                             "test_ratio": test_ratio,

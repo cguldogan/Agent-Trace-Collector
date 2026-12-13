@@ -12,6 +12,31 @@ from .curation import JUDGE_SYSTEM
 from .parsers import NormalizedSession
 from .privacy import apply_llm_pii_replacements
 
+LOCAL_STUDENT_MODEL_PATTERNS: Tuple[str, ...] = (
+    "%glm%",
+    "litellm/%",
+    "%-exl3%",
+    "%-4bit%",
+    "%-8bit%",
+    "%-gguf%",
+    "%-mlx%",
+    "%-awq%",
+    "%35b%",
+    "%27b%",
+    "%14b%",
+    "%7b%",
+    "%8b%",
+)
+
+
+def is_local_student_model(model_name: str) -> bool:
+    """Return True if `model_name` matches a local/quantized student model or unknown label."""
+    low = (model_name or "").strip().lower()
+    if not low or low == "unknown" or low.startswith("litellm/"):
+        return True
+    substrs = ("glm", "-exl3", "-4bit", "-8bit", "-gguf", "-mlx", "-awq", "35b", "27b", "14b", "7b", "8b")
+    return any(sub in low for sub in substrs)
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS worker_config (
     key TEXT PRIMARY KEY,
@@ -614,9 +639,22 @@ class PostgresTraceStore:
             clauses.append("primary_model = ANY(%s)")
             params.append(models)
 
-        if filters.get("model_prefix"):
-            clauses.append("primary_model ILIKE %s")
-            params.append(str(filters["model_prefix"]) + "%")
+        raw_prefixes = str(filters.get("model_prefix") or "").strip()
+        if raw_prefixes:
+            prefs = [p.strip() for p in raw_prefixes.split(",") if p.strip()]
+            if len(prefs) == 1:
+                clauses.append("primary_model ILIKE %s")
+                params.append(prefs[0] + "%")
+            elif prefs:
+                or_sql = " OR ".join("primary_model ILIKE %s" for _ in prefs)
+                clauses.append(f"({or_sql})")
+                params.extend(p + "%" for p in prefs)
+
+        if filters.get("exclude_local_models"):
+            clauses.append("primary_model <> 'unknown'")
+            for pat in LOCAL_STUDENT_MODEL_PATTERNS:
+                clauses.append("primary_model NOT ILIKE %s")
+                params.append(pat)
 
         min_score = filters.get("min_score")
         if min_score is not None and str(min_score) != "":
@@ -1060,6 +1098,60 @@ class PostgresTraceStore:
             "llm_config": llm_cfg,
             "recent_exports": exports,
         }
+
+    def sync_corpus_verification_results(self, results_path: str) -> int:
+        """Link deterministic build/test verification flags from `corpus-results.jsonl` onto
+        matching `claude-code:<session_id>` rows in PostgreSQL."""
+        if not results_path or not os.path.isfile(results_path):
+            return 0
+        latest_by_sid: Dict[str, Dict[str, Any]] = {}
+        try:
+            with open(results_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    sid = rec.get("session_id")
+                    if isinstance(sid, str) and sid.strip():
+                        latest_by_sid[sid.strip()] = rec
+        except OSError:
+            return 0
+
+        if not latest_by_sid:
+            return 0
+
+        Jsonb = self._Jsonb
+        updated = 0
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                for sid, rec in latest_by_sid.items():
+                    passed = bool(rec.get("passed_verification"))
+                    payload = {
+                        "passed": passed,
+                        "checks": rec.get("checks") or {},
+                        "category": rec.get("category") or "",
+                        "project_id": rec.get("id") or "",
+                    }
+                    cur.execute(
+                        """
+                        UPDATE sessions
+                        SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('corpus_verification', %s::jsonb),
+                            has_verification = CASE WHEN %s THEN TRUE ELSE has_verification END,
+                            outcome = CASE WHEN %s THEN 'success' ELSE outcome END,
+                            heuristic_score = CASE WHEN %s THEN GREATEST(heuristic_score, 5) ELSE heuristic_score END
+                        WHERE id = %s
+                        """,
+                        (Jsonb(payload), passed, passed, passed, f"claude-code:{sid}"),
+                    )
+                    updated += cur.rowcount
+            conn.commit()
+        return updated
 
     def export_backup_snapshot(self, out_path: str, keep_daily: int = 7) -> int:
         """Atomically stream all archived sessions (including rescued `source_deleted=TRUE` rows
