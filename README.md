@@ -1,6 +1,6 @@
 # Agent Trace Collector — Multi-Agent SFT Dataset Platform
 
-Continuously archives coding-agent trajectories from **Claude Code**, **Codex**, **OpenCode**, **Oh-My-Pi (`omp`)**, **Antigravity / Gemini CLI**, and **GitHub Copilot CLI** into **PostgreSQL 16 (`JSONB`)** via a dedicated background worker — scrubbing PII/secrets *before* database storage using format-preserving surrogates, curating with a web-configurable **Local LLM Judge & Semantic PII Auto-Scrubber**, and exporting validated `opencode-sft/v2` (`train.jsonl` + `valid.jsonl`) datasets ready for **NVIDIA CUDA (TRL / Unsloth / Axolotl / LLaMA-Factory)** and **Apple Silicon (`mlx_lm.lora`)**.
+Continuously archives coding-agent trajectories from **Claude Code**, **Codex**, **OpenCode**, **Kilo Code**, **Oh-My-Pi (`omp`)**, **Antigravity / Gemini CLI**, and **GitHub Copilot CLI** into **PostgreSQL 16 (`JSONB`)** via a dedicated background worker — scrubbing PII/secrets *before* database storage using format-preserving surrogates, curating with a web-configurable **Local LLM Judge & Semantic PII Auto-Scrubber**, and exporting validated `opencode-sft/v2` (`train.jsonl` + `valid.jsonl`) datasets ready for **NVIDIA CUDA (TRL / Unsloth / Axolotl / LLaMA-Factory)** and **Apple Silicon (`mlx_lm.lora`)**.
 
 ---
 
@@ -14,6 +14,7 @@ open http://127.0.0.1:8430
 
 - **Web UI & REST API:** `http://127.0.0.1:8430` (or across your Tailnet via `http://<tailscale-ip>:8430` when `BIND_HOST=0.0.0.0` in `.env`)
 - **PostgreSQL 16:** `postgresql://traces:<POSTGRES_PASSWORD>@127.0.0.1:5433/agent_traces` (always bound strictly to `127.0.0.1`)
+- **Kilo Code:** the CLI and its v7+ VS Code / JetBrains extensions keep every session in `kilo.db` under `$XDG_DATA_HOME/kilo`, which is `~/.local/share/kilo` on macOS, Linux and Windows (`%USERPROFILE%\.local\share\kilo`). Compose mounts that folder read-only; set `KILO_HOST_DIR` in `.env` if yours differs. Sessions are stored as `kilo:<ses_id>`, separate from OpenCode, and a SQLite authorizer only allows the conversation tables to be read, so Kilo's `credential` table (plaintext provider keys) is never queried.
 
 ---
 
@@ -38,9 +39,9 @@ open http://127.0.0.1:8430
 
 ## SFT Dataset Builder (`src/sft_pipeline.py`)
 
-Raw CLI logs across 6 different agents have incompatible event schemas, missing tool JSON Schemas, orphaned tool calls, and 100k+ char terminal dumps. The **SFT Dataset Builder** runs a 6-stage preparation pipeline whenever an export is triggered from the Web UI or `POST /api/export`:
+Raw CLI logs across 7 different agents have incompatible event schemas, missing tool JSON Schemas, orphaned tool calls, and 100k+ char terminal dumps. The **SFT Dataset Builder** runs a 6-stage preparation pipeline whenever an export is triggered from the Web UI or `POST /api/export`:
 
-1. **Multi-Agent Normalization:** Unifies Claude Code (+ `subagents/`), Codex (+ `state_*.sqlite` metadata), OpenCode (`opencode.db` v1 & v2), OMP, Antigravity, and GitHub Copilot CLI into canonical OpenAI `messages` (`system` → `user` → `assistant` → `tool`).
+1. **Multi-Agent Normalization:** Unifies Claude Code (+ `subagents/`), Codex (+ `state_*.sqlite` metadata), OpenCode (`opencode.db` v1 & v2), Kilo Code (`kilo.db`, an OpenCode fork; its `credential` table is never read), OMP, Antigravity, and GitHub Copilot CLI into canonical OpenAI `messages` (`system` → `user` → `assistant` → `tool`).
 2. **OpenAI Tool-Schema Synthesis (`synthesize_tool_schemas`):** Reconstructs valid `type: "function"` JSON Schemas for every tool invoked in the trajectory so HuggingFace / vLLM / SGLang / MLX `apply_chat_template(..., tools=record["tools"])` renders tool declarations accurately.
 3. **Strict Call/Result Pairing (`normalize_call_result_pairing`):** Guarantees every `assistant.tool_calls[i].id` is followed in exact order by a matching `role: "tool"` message with valid JSON object `arguments` (dropping trailing aborted calls or orphaned tool outputs that crash strict chat templates).
 4. **Smart Context Budgeting (`sanitize_and_cap_messages`):** Strips base64 `data:` URIs, `<svg>` blocks, and binary noise, then smart-truncates oversized tool outputs (**35% head + middle `error/traceback/fail` lines + 25% tail**) scaled proportionally to `student_context` (`16k` / `32k` / `64k` / `128k`).
@@ -58,7 +59,7 @@ Raw CLI logs across 6 different agents have incompatible event schemas, missing 
 | :--- | :--- | :--- |
 | `dataset_format` | `"sft"` | `"sft"`, `"preference"`, `"grpo"`, `"online_rl"`, `"kto"`, `"verl"`, `"llama_factory"`, `"prm"`, or `"nemo_steerlm"` |
 | `name` | `sft-export-<ts>` | Output folder under `./exports/<name>/` |
-| `filters.agent` | `"all"` | `"all"` or one of `claude-code`, `codex`, `opencode`, `omp`, `antigravity`, `copilot-cli` |
+| `filters.agent` | `"all"` | `"all"` or one of `claude-code`, `codex`, `opencode`, `kilo`, `omp`, `antigravity`, `copilot-cli` |
 | `filters.model_prefix` | `""` | Filter teacher prefix or comma-separated prefixes (e.g. `"claude-opus, claude-sonnet, gpt-5, gpt-6"`) |
 | `filters.exclude_local_models` | `true` (UI) | Excludes local/quantized student runs (`GLM-*`, `litellm/*`, `*-exl3*`, `*-4bit*`, `7B–35B`) |
 | `filters.min_score` | `4` | Minimum `effective_score` (`1–5`, uses LLM Judge score when available) |

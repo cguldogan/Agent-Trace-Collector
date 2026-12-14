@@ -7,6 +7,10 @@ supporting both table generations found on disk:
 
 Safely handles read-only (`:ro`) Docker volume mounts even when `opencode.db-wal` is present by
 copying the DB (+ `-wal` if non-empty) into a temporary directory during extraction.
+
+The same reader serves Kilo Code (`kilo.db`, an OpenCode fork with the same schema) via `db_filename`/`agent`.
+A SQLite authorizer only lets the conversation tables be read, so OpenCode/Kilo's `credential` table
+(plaintext provider keys) can never be queried.
 """
 
 from __future__ import annotations
@@ -22,9 +26,53 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import NormalizedSession, finalize_session
 
 
-def get_opencode_signature(root_dir: str) -> Optional[Tuple[str, int, int]]:
+# Tables the parser may read. Everything else (OpenCode/Kilo `credential` with plaintext provider keys,
+# kilo_board*, account tables, ...) is denied by a SQLite authorizer, so it can never be queried by mistake.
+_READABLE_TABLES = frozenset({
+    "session", "message", "part", "session_v2", "session_message", "sqlite_master", "sqlite_schema",
+})
+# Session columns the converters use (selected explicitly: share_url, permission, metadata, ... are never loaded).
+_SESSION_COLUMNS = (
+    "id", "parent_id", "directory", "title", "model", "time_created", "time_updated",
+    "tokens_input", "tokens_output", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write",
+)
+
+
+def _authorizer(action: int, arg1: Optional[str], _arg2: Optional[str], _db: Optional[str], _trigger: Optional[str]) -> int:
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_READ:
+        return sqlite3.SQLITE_OK if (arg1 or "") in _READABLE_TABLES else sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() == "table_info":
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def _session_select(con: sqlite3.Connection, table: str) -> str:
+    present = {str(r[1]) for r in con.execute(f"PRAGMA table_info({table})")}
+    cols = [c for c in _SESSION_COLUMNS if c in present] or ["id"]
+    return f"SELECT {', '.join(cols)} FROM {table}"
+
+
+def _model_name(raw: Any) -> Optional[str]:
+    """session.model is a JSON string ({"id": "glm-5.3", "providerID": ...}) in newer OpenCode/Kilo builds."""
+    if raw is None or raw == "":
+        return None
+    val: Any = raw
+    if isinstance(raw, str) and raw.lstrip().startswith("{"):
+        try:
+            val = json.loads(raw)
+        except Exception:
+            return raw
+    if isinstance(val, dict):
+        name = val.get("id") or val.get("modelID")
+        return str(name) if name else None
+    return str(val)
+
+
+def get_opencode_signature(root_dir: str, db_filename: str = "opencode.db") -> Optional[Tuple[str, int, int]]:
     """Return (db_path, combined_mtime_ns, combined_size_bytes) for incremental scan checks."""
-    db_path = os.path.join(root_dir, "opencode.db")
+    db_path = os.path.join(root_dir, db_filename)
     if not os.path.isfile(db_path):
         return None
     mtime_ns = 0
@@ -46,14 +94,16 @@ def _open_readonly_sqlite(db_path: str) -> Tuple[sqlite3.Connection, Optional[st
     has_wal = os.path.isfile(wal_path) and os.path.getsize(wal_path) > 0
     if has_wal:
         tmpdir = tempfile.mkdtemp(prefix="opencode_ro_")
-        dst = os.path.join(tmpdir, "opencode.db")
+        dst = os.path.join(tmpdir, os.path.basename(db_path))
         shutil.copy2(db_path, dst)
         shutil.copy2(wal_path, dst + "-wal")
         if os.path.isfile(db_path + "-shm"):
             shutil.copy2(db_path + "-shm", dst + "-shm")
         con = sqlite3.connect(dst)
+        con.set_authorizer(_authorizer)
         return con, tmpdir
     con = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
+    con.set_authorizer(_authorizer)
     return con, None
 
 
@@ -62,13 +112,15 @@ def _convert_v1_session(
     messages_rows: List[Tuple[str, int, str]],
     parts_by_msg: Dict[str, List[Dict[str, Any]]],
     source_key: str,
+    agent: str = "opencode",
 ) -> Optional[NormalizedSession]:
     sid = str(srow["id"])
-    parent_id = f"opencode:{srow['parent_id']}" if srow.get("parent_id") else None
+    parent_id = f"{agent}:{srow['parent_id']}" if srow.get("parent_id") else None
     is_sub = bool(srow.get("parent_id"))
     models: Counter = Counter()
-    if srow.get("model"):
-        models[str(srow["model"])] += 1
+    session_model = _model_name(srow.get("model"))
+    if session_model:
+        models[session_model] += 1
 
     raw_messages: List[Dict[str, Any]] = []
     for mid, _tcreated, mdata_raw in messages_rows:
@@ -152,7 +204,7 @@ def _convert_v1_session(
         flush_step()
 
     return finalize_session(
-        agent="opencode",
+        agent=agent,
         raw_session_id=sid,
         source_key=source_key,
         raw_messages=raw_messages,
@@ -174,13 +226,15 @@ def _convert_v2_session(
     srow: Dict[str, Any],
     msg_rows: List[Tuple[str, str, str]],
     source_key: str,
+    agent: str = "opencode",
 ) -> Optional[NormalizedSession]:
     sid = str(srow["id"])
-    parent_id = f"opencode:{srow['parent_id']}" if srow.get("parent_id") else None
+    parent_id = f"{agent}:{srow['parent_id']}" if srow.get("parent_id") else None
     is_sub = bool(srow.get("parent_id"))
     models: Counter = Counter()
-    if srow.get("model"):
-        models[str(srow["model"])] += 1
+    session_model = _model_name(srow.get("model"))
+    if session_model:
+        models[session_model] += 1
 
     raw_messages: List[Dict[str, Any]] = []
     for _mid, mtype, data_raw in msg_rows:
@@ -260,7 +314,7 @@ def _convert_v2_session(
                 })
 
     return finalize_session(
-        agent="opencode",
+        agent=agent,
         raw_session_id=sid,
         source_key=source_key,
         raw_messages=raw_messages,
@@ -278,8 +332,10 @@ def _convert_v2_session(
     )
 
 
-def parse_opencode_db(root_dir: str) -> List[NormalizedSession]:
-    db_path = os.path.join(root_dir, "opencode.db")
+def parse_opencode_db(
+    root_dir: str, *, db_filename: str = "opencode.db", agent: str = "opencode"
+) -> List[NormalizedSession]:
+    db_path = os.path.join(root_dir, db_filename)
     if not os.path.isfile(db_path):
         return []
 
@@ -301,10 +357,10 @@ def parse_opencode_db(root_dir: str) -> List[NormalizedSession]:
             for mrow in con.execute("SELECT id, session_id, time_created, data FROM message ORDER BY time_created ASC, id ASC"):
                 msgs_by_ses[str(mrow["session_id"])].append((str(mrow["id"]), int(mrow["time_created"] or 0), str(mrow["data"])))
 
-            for srow in con.execute("SELECT * FROM session"):
+            for srow in con.execute(_session_select(con, "session")):
                 sdict = dict(srow)
                 sid = str(sdict["id"])
-                norm = _convert_v1_session(sdict, msgs_by_ses.get(sid, []), parts_by_msg, db_path)
+                norm = _convert_v1_session(sdict, msgs_by_ses.get(sid, []), parts_by_msg, db_path, agent=agent)
                 if norm:
                     emitted[norm.id] = norm
 
@@ -313,11 +369,11 @@ def parse_opencode_db(root_dir: str) -> List[NormalizedSession]:
             for mrow in con.execute("SELECT id, session_id, type, data FROM session_message ORDER BY seq ASC, time_created ASC"):
                 v2_msgs[str(mrow["session_id"])].append((str(mrow["id"]), str(mrow["type"]), str(mrow["data"])))
 
-            for srow in con.execute("SELECT * FROM session_v2"):
+            for srow in con.execute(_session_select(con, "session_v2")):
                 sdict = dict(srow)
                 sid = str(sdict["id"])
-                full_id = f"opencode:{sid}"
-                norm = _convert_v2_session(sdict, v2_msgs.get(sid, []), db_path)
+                full_id = f"{agent}:{sid}"
+                norm = _convert_v2_session(sdict, v2_msgs.get(sid, []), db_path, agent=agent)
                 if norm and (full_id not in emitted or norm.message_count > emitted[full_id].message_count):
                     emitted[full_id] = norm
     finally:

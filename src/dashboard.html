@@ -158,6 +158,7 @@
   .b-omp { background: rgba(210,153,34,0.18); color: #e3b341; }
   .b-antigravity { background: rgba(247,120,186,0.16); color: #ff9bce; }
   .b-copilot { background: rgba(46,160,67,0.16); color: #3fb950; }
+  .b-kilo { background: rgba(255,166,87,0.16); color: #ffa657; }
   .b-score5, .b-score4 { background: rgba(63,185,80,0.18); color: var(--green); }
   .b-score3 { background: rgba(210,153,34,0.18); color: var(--yellow); }
   .b-score2, .b-score1 { background: rgba(248,81,73,0.18); color: var(--red); }
@@ -674,7 +675,7 @@
           <input type="text" id="exName" placeholder="e.g. opus-coding-v1" />
         </div>
         <div class="field">
-          <label>Agent Source <span class="tip" tabindex="0" data-tip="Export trajectories from one coding CLI (e.g. claude-code only) or combine all 6 supported agents into a unified dataset.">?</span></label>
+          <label>Agent Source <span class="tip" tabindex="0" data-tip="Export trajectories from one coding CLI (e.g. claude-code only) or combine all 7 supported agents into a unified dataset.">?</span></label>
           <select id="exAgent" onchange="previewExportCount()"><option value="all">All Agents</option></select>
         </div>
         <div class="field">
@@ -987,7 +988,7 @@ async function loadStats() {
   // KPIs
   document.getElementById('kpiGrid').innerHTML = `
     <div class="kpi">
-      <div class="kpi-label">Top-Level Trajectories <span class="tip tip-right" tabindex="0" data-tip="Primary user-started coding sessions across Claude Code, Codex, OpenCode, OMP, Antigravity, and GitHub Copilot CLI. Subagent runs are tracked separately.">?</span></div>
+      <div class="kpi-label">Top-Level Trajectories <span class="tip tip-right" tabindex="0" data-tip="Primary user-started coding sessions across Claude Code, Codex, OpenCode, Kilo Code, OMP, Antigravity, and GitHub Copilot CLI. Subagent runs are tracked separately.">?</span></div>
       <div class="kpi-val">${fmtNum(t.top_level_sessions)}</div>
       <div class="kpi-sub">+ ${fmtNum(t.subagent_sessions)} subagent traces (${fmtNum(t.total_sessions)} total)</div>
     </div>

@@ -1,5 +1,6 @@
 """Unit & integration tests for agent-trace-collector:
 - All 5 agent trace parsers (Claude Code + subagents + partial line, Codex, OpenCode v1+v2, OMP, Antigravity)
+- Kilo Code (`kilo.db`, OpenCode fork): own `kilo:` namespace, credential table unreadable, default data dir
 - SFT-Safe Privacy Firewall (format-preserving surrogates, .env blanking, assistant-secret quarantine, SHA/UUID preservation)
 - Background worker incremental cache, anti-truncation monotonic guard, and deleted-file rescue tombstoning
 - SFT dataset export (`opencode-sft/v2` schema, reasoning modes, zero-leak gate, train/valid split)
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -26,11 +28,12 @@ from src.parsers.antigravity import parse_antigravity_file
 from src.parsers.claude_code import parse_claude_file
 from src.parsers.codex import parse_codex_file
 from src.parsers.copilot import discover_copilot_files, parse_copilot_file
+from src.parsers.kilo import parse_kilo_db
 from src.parsers.omp import discover_omp_files, parse_omp_file
-from src.parsers.opencode import parse_opencode_db
+from src.parsers.opencode import _open_readonly_sqlite, parse_opencode_db
 from src.privacy import SessionPrivacyFirewall, verify_zero_leaks
 from src.sft_pipeline import export_sft_dataset, prepare_portable_record
-from src.worker import maybe_run_archive_backup, run_scan_cycle
+from src.worker import default_trace_roots, maybe_run_archive_backup, run_scan_cycle
 
 
 class FakeMemoryStore:
@@ -1369,6 +1372,114 @@ class CollectorTestSuite(unittest.TestCase):
             self.assertEqual(row["heuristic_score"], 5)
             self.assertTrue(row["metadata"]["corpus_verification"]["passed"])
 
+
+    def test_kilo_code_namespace_credential_guard_and_data_dir(self) -> None:
+        secret = "sk-kilo-PLAINTEXT-provider-key-0123456789"
+        with tempfile.TemporaryDirectory() as tmp:
+            kilo_root = os.path.join(tmp, "kilo")
+            oc_root = os.path.join(tmp, "opencode")
+            os.makedirs(kilo_root)
+            os.makedirs(oc_root)
+
+            # Kilo keeps OpenCode's tables (session columns in a different order, plus extras) and adds a
+            # `credential` table holding plaintext provider keys.
+            kilo_db = os.path.join(kilo_root, "kilo.db")
+            con = sqlite3.connect(kilo_db)
+            con.executescript("""
+                CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, parent_id TEXT, share_url TEXT, model TEXT, time_created INT, time_updated INT, tokens_input INT, tokens_output INT, tokens_reasoning INT, tokens_cache_read INT, tokens_cache_write INT);
+                CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INT, data TEXT);
+                CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INT, data TEXT);
+                CREATE TABLE credential (id TEXT PRIMARY KEY, provider TEXT, key TEXT);
+            """)
+            con.execute("INSERT INTO credential VALUES ('c1', 'openrouter', ?)", (secret,))
+            con.execute(
+                "INSERT INTO session VALUES ('ses_k1', 'Kilo task', '/Users/jdoeuser/src/kilo-app', NULL, ?, ?, 1765000000000, 1765000060000, 120, 40, 10, 0, 0)",
+                (f"https://share.example/{secret}", json.dumps({"id": "glm-5.3", "providerID": "kilo"})),
+            )
+            con.execute(
+                "INSERT INTO session VALUES ('ses_k2', 'Sub task', '/Users/jdoeuser/src/kilo-app', 'ses_k1', NULL, 'glm-5.3', 1765000010000, 1765000020000, 10, 5, 0, 0, 0)"
+            )
+            for sid in ("ses_k1", "ses_k2"):
+                con.execute("INSERT INTO message VALUES (?, ?, 1, ?)", (f"{sid}_m1", sid, json.dumps({"role": "user"})))
+                con.execute("INSERT INTO part VALUES (?, ?, ?, 1, ?)", (f"{sid}_p1", f"{sid}_m1", sid, json.dumps({"type": "text", "text": "Run the test suite"})))
+                con.execute("INSERT INTO message VALUES (?, ?, 2, ?)", (f"{sid}_m2", sid, json.dumps({"role": "assistant", "modelID": "glm-5.3"})))
+                con.execute("INSERT INTO part VALUES (?, ?, ?, 2, ?)", (f"{sid}_p2", f"{sid}_m2", sid, json.dumps({"type": "tool", "tool": "bash", "callID": f"{sid}_c1", "state": {"status": "completed", "input": {"command": "pytest"}, "output": "4 passed"}})))
+                con.execute("INSERT INTO part VALUES (?, ?, ?, 3, ?)", (f"{sid}_p3", f"{sid}_m2", sid, json.dumps({"type": "step-finish"})))
+                con.execute("INSERT INTO part VALUES (?, ?, ?, 4, ?)", (f"{sid}_p4", f"{sid}_m2", sid, json.dumps({"type": "text", "text": "Ran pytest and all 4 tests passed."})))
+            con.commit()
+            con.close()
+
+            # The same session id in OpenCode must stay a separate row.
+            con = sqlite3.connect(os.path.join(oc_root, "opencode.db"))
+            con.executescript("""
+                CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, model TEXT, time_created INT, time_updated INT, tokens_input INT, tokens_output INT, tokens_reasoning INT, tokens_cache_read INT, tokens_cache_write INT);
+                CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INT, data TEXT);
+                CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INT, data TEXT);
+            """)
+            con.execute("INSERT INTO session VALUES ('ses_k1', NULL, '/Users/jdoeuser/src/oc-app', 'OpenCode task', 'claude-opus-5-5', 1765000000000, 1765000060000, 10, 5, 0, 0, 0)")
+            con.execute("INSERT INTO message VALUES ('om1', 'ses_k1', 1, ?)", (json.dumps({"role": "user"}),))
+            con.execute("INSERT INTO part VALUES ('op1', 'om1', 'ses_k1', 1, ?)", (json.dumps({"type": "text", "text": "Explain the module"}),))
+            con.execute("INSERT INTO message VALUES ('om2', 'ses_k1', 2, ?)", (json.dumps({"role": "assistant", "modelID": "claude-opus-5-5"}),))
+            con.execute("INSERT INTO part VALUES ('op2', 'om2', 'ses_k1', 2, ?)", (json.dumps({"type": "text", "text": "The module wires storage to the HTTP layer."}),))
+            con.commit()
+            con.close()
+
+            # Parser: kilo: namespace for ids and parents, JSON session.model reduced to its id, no credential leak.
+            kilo_sessions = {s.id: s for s in parse_kilo_db(kilo_root)}
+            self.assertEqual(set(kilo_sessions), {"kilo:ses_k1", "kilo:ses_k2"})
+            self.assertEqual(kilo_sessions["kilo:ses_k1"].agent, "kilo")
+            self.assertEqual(kilo_sessions["kilo:ses_k1"].primary_model, "glm-5.3")
+            self.assertTrue(kilo_sessions["kilo:ses_k2"].is_subagent)
+            self.assertEqual(kilo_sessions["kilo:ses_k2"].parent_session_id, "kilo:ses_k1")
+            self.assertNotIn(secret, json.dumps([asdict(s) for s in kilo_sessions.values()], default=str))
+            self.assertEqual(parse_opencode_db(kilo_root), [])  # opencode.db is not kilo.db
+
+            # Authorizer: the credential table can't be read, neither from the immutable mount nor a WAL snapshot.
+            ro_con, tmpdir = _open_readonly_sqlite(kilo_db)
+            try:
+                self.assertIsNone(tmpdir)
+                with self.assertRaises(sqlite3.DatabaseError):
+                    ro_con.execute("SELECT key FROM credential").fetchall()
+            finally:
+                ro_con.close()
+            writer = sqlite3.connect(kilo_db)
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("UPDATE session SET title = 'Kilo task (renamed)' WHERE id = 'ses_k1'")
+            writer.commit()
+            try:
+                self.assertGreater(os.path.getsize(kilo_db + "-wal"), 0)
+                ro_con, tmpdir = _open_readonly_sqlite(kilo_db)
+                try:
+                    self.assertIsNotNone(tmpdir)
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        ro_con.execute("SELECT key FROM credential").fetchall()
+                finally:
+                    ro_con.close()
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+            finally:
+                writer.close()
+
+            # Worker: kilo and opencode are ingested side by side, then skipped while unchanged.
+            store = FakeMemoryStore()
+            roots = {"opencode": oc_root, "kilo": kilo_root}
+            res1 = run_scan_cycle(store, roots=roots, concurrency=1)
+            self.assertEqual(res1["errors"], 0)
+            self.assertEqual(res1["files_ingested"], 2)
+            self.assertEqual(set(store.sessions), {"kilo:ses_k1", "kilo:ses_k2", "opencode:ses_k1"})
+            self.assertEqual(store.sources[kilo_db]["agent"], "kilo")
+            res2 = run_scan_cycle(store, roots=roots, concurrency=1)
+            self.assertEqual(res2["files_ingested"], 0)
+            self.assertEqual(res2["files_skipped"], 2)
+
+        # Data dir: ~/.local/share/kilo on macOS/Linux/Windows, $XDG_DATA_HOME/kilo when set, KILO_DIR wins.
+        os.environ.pop("KILO_DIR", None)
+        os.environ.pop("XDG_DATA_HOME", None)
+        self.assertEqual(default_trace_roots()["kilo"], os.path.join("/Users/jdoeuser", ".local", "share", "kilo"))
+        os.environ["XDG_DATA_HOME"] = "/Users/jdoeuser/.data"
+        self.assertEqual(default_trace_roots()["kilo"], "/Users/jdoeuser/.data/kilo")
+        os.environ["KILO_DIR"] = "/traces/kilo"
+        self.assertEqual(default_trace_roots()["kilo"], "/traces/kilo")
 
 if __name__ == "__main__":
     unittest.main()
