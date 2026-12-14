@@ -394,11 +394,13 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
     for row in rows:
         priv = (row.get("metadata") or {}).get("privacy") or {}
         sens_written = bool(priv.get("sensitive_files_written"))
+        fin_or_mail = bool(priv.get("financial_records_detected") or priv.get("personal_mail_detected"))
         asst_turns = int(row.get("assistant_turn_count") or 1)
         asst_hits = int(priv.get("assistant_secret_hits") or 0)
         asst_sec_turns = int(priv.get("assistant_secret_turns") or (1 if asst_hits > 0 else 0))
         regex_must_quarantine = (
             sens_written
+            or fin_or_mail
             or (asst_turns <= 2 and asst_hits > 0)
             or (asst_sec_turns >= 3 and (asst_sec_turns / max(1, asst_turns)) > 0.30)
         )

@@ -1369,6 +1369,65 @@ class CollectorTestSuite(unittest.TestCase):
             self.assertEqual(row["heuristic_score"], 5)
             self.assertTrue(row["metadata"]["corpus_verification"]["passed"])
 
+    def test_financial_ofx_gmail_quarantine_and_case_insensitive_org_scrub(self) -> None:
+        """Verify `.ofx` bank statements, `<ACCTID>` tags, Google Drive folder IDs, and Gmail URLs
+        scrub & force mandatory Quarantine, and multi-word `org_name` replacements match case-insensitively."""
+        from src.privacy import apply_llm_pii_replacements, scrub_strings_with_replacements
+
+        fw = SessionPrivacyFirewall(session_id="claude-code:fin-1")
+        msgs = [
+            {
+                "role": "user",
+                "content": "Reconcile https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz99 and https://mail.google.com/mail/u/0/#inbox for VAT GB123456789",
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "ofx_1",
+                    "type": "function",
+                    "function": {"name": "Read", "arguments": '{"file_path":"/Users/jdoeuser/Downloads/STATEMENT987654.ofx"}'},
+                }],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "ofx_1",
+                "content": "<OFX><ACCTID>87654321\n<STMTTRN><NAME>SECRET CLIENT LTD",
+            },
+            {
+                "role": "assistant",
+                "content": "Parsed <OFX><ACCTID>87654321 and <NAME>SECRET CLIENT LTD.",
+            },
+        ]
+        scrubbed = fw.scrub_messages(msgs)
+        dumped = json.dumps(scrubbed)
+        self.assertTrue(fw.audit.financial_records_detected)
+        self.assertTrue(fw.audit.personal_mail_detected)
+        self.assertTrue(fw.audit.privacy_quarantine)
+        self.assertNotIn("1AbCdEfGhIjKlMnOpQrStUvWxYz99", dumped)
+        self.assertNotIn("87654321", dumped)
+        self.assertNotIn("GB123456789", dumped)
+        self.assertIn("0000_example_doc_id", dumped)
+        self.assertIn("GB000000000", dumped)
+        self.assertEqual(verify_zero_leaks(dumped, host_user="jdoeuser"), [])
+        self.assertIn("unredacted OFX bank account identifier", verify_zero_leaks("<ACCTID>87654321"))
+
+        repls = [{"find": "ZephyrWidgets Software", "replace": "ExampleCorp Software", "category": "org_name"}]
+        m_out, _, _, applied = apply_llm_pii_replacements(
+            [{"role": "assistant", "content": "Paid ZEPHYRWIDGETS SOFTWARE and billed zephyrwidgets invoice #4."}],
+            "ZephyrWidgets project",
+            "src",
+            repls,
+        )
+        out_txt = m_out[0]["content"]
+        self.assertNotIn("zephyrwidgets", out_txt.lower())
+        self.assertGreaterEqual(len(applied), 2)
+        cleaned_findings = scrub_strings_with_replacements(
+            ["Real client name (ZephyrWidgets Software) in invoice"],
+            repls,
+        )
+        self.assertNotIn("zephyrwidgets", cleaned_findings[0].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

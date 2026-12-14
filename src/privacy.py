@@ -46,6 +46,7 @@ SAFE_EMAIL_DOMAINS = {
 }
 
 # Sensitive file patterns (excludes .env.example / .env.sample / .env.template)
+# Includes financial bank statement exports (.ofx, .qif, .qbo, .qfx, .mt940)
 SENSITIVE_FILE_BASENAME_RE = re.compile(
     r"(?i)^("
     r"\.env(?:\.(?!example$|sample$|template$|schema$|defaults$)[A-Za-z0-9._-]+)?"
@@ -53,7 +54,7 @@ SENSITIVE_FILE_BASENAME_RE = re.compile(
     r"|authorized_keys|known_hosts"
     r"|\.(?:npmrc|pypirc|netrc|pgpass|my\.cnf|docker/config\.json)"
     r"|auth\.json|credentials\.json|client_secret[A-Za-z0-9._-]*\.json"
-    r"|.*\.(?:pem|key|p12|pfx|keystore|jks|mobileprovision)"
+    r"|.*\.(?:pem|key|p12|pfx|keystore|jks|mobileprovision|ofx|qif|qbo|qfx|mt940)"
     r")$"
 )
 SENSITIVE_PATH_FRAGMENT_RE = re.compile(
@@ -61,7 +62,7 @@ SENSITIVE_PATH_FRAGMENT_RE = re.compile(
 )
 BASH_SENSITIVE_READ_RE = re.compile(
     r"""(?ix)
-    \b(?:cat|head|tail|less|more|bat|sed|awk|grep|rg|source|\.|cp|mv|strings)\b
+    \b(?:cat|head|tail|less|more|bat|sed|awk|grep|rg|source|\.|cp|mv|strings|python3?)\b
     [^\n;|]*?
     (?:
         (?<![A-Za-z0-9._-])\.env(?:\.(?!example\b|sample\b|template\b)[A-Za-z0-9._-]+)?(?![A-Za-z0-9._-])
@@ -70,7 +71,7 @@ BASH_SENSITIVE_READ_RE = re.compile(
         |/\.aws/credentials\b
         |copilot-auth/[A-Za-z0-9._-]+
         |\bauth\.json\b
-        |[A-Za-z0-9._/-]+\.(?:pem|key|p12|pfx)\b
+        |[A-Za-z0-9._/-]+\.(?:pem|key|p12|pfx|ofx|qif|qbo|qfx|mt940)\b
     )
     """
 )
@@ -107,6 +108,19 @@ VENDOR_PATTERNS: List[Tuple[str, re.Pattern, str]] = [
     ("private_nuget", re.compile(r"https?://pkgs\.dev\.azure\.com/\S+"), "https://pkgs.example.com/nuget/v3/index.json"),
     ("corp_feed_id", re.compile(r"\b(?:TGB|EDP)_[A-Za-z0-9_.-]+"), "EXAMPLE_FEED_ID"),
 ]
+
+# Financial / Bank Statement (OFX) & Personal Cloud Workspace Identifiers
+OFX_SENSITIVE_TAG_RE = re.compile(
+    r"(?i)(<(?:ACCTID|BANKID|NAME|MEMO|FITID)>)([^\r\n<]+)"
+)
+OFX_MARKER_RE = re.compile(r"(?i)<(?:OFX|BANKMSGSRSV1|STMTTRN|LEDGERBAL)>")
+GOOGLE_DRIVE_URL_RE = re.compile(
+    r"(https?://(?:drive|docs)\.google\.com/(?:drive/(?:u/\d+/)?folders|document/d|spreadsheets/d|presentation/d|file/d)/)"
+    r"(?!0000_example_doc_id)([A-Za-z0-9_-]{18,})"
+)
+PERSONAL_WEBMAIL_URL_RE = re.compile(r"https?://mail\.google\.com/mail/\S*")
+UK_VAT_RE = re.compile(r"\bGB\s?(?!000\s?0000\s?00)\d{3}\s?\d{4}\s?\d{2}\b")
+IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?!EXAM0000)[A-Z]{4}\d{14,22}\b")
 
 # URI embedded credentials: scheme://user:password@host
 URI_CRED_RE = re.compile(
@@ -195,11 +209,14 @@ class PrivacyAudit:
     assistant_turn_count: int = 0
     sensitive_files_read: Set[str] = field(default_factory=set)
     sensitive_files_written: Set[str] = field(default_factory=set)
+    financial_records_detected: bool = False
+    personal_mail_detected: bool = False
 
     @property
     def privacy_quarantine(self) -> bool:
-        # Always quarantine if the assistant directly wrote/edited a sensitive credential file (.env, .pem, .ssh, auth.json)
-        if self.sensitive_files_written:
+        # Always quarantine if the assistant directly wrote/edited a sensitive credential file
+        # OR if the session processed real bank/financial statements (.ofx/OFX) or personal Gmail inbox scrapes!
+        if self.sensitive_files_written or self.financial_records_detected or self.personal_mail_detected:
             return True
         if self.assistant_secret_hits <= 0:
             return False
@@ -231,6 +248,8 @@ class PrivacyAudit:
             "total_redactions": sum(self.counts.values()),
             "sensitive_files_read": sorted(self.sensitive_files_read),
             "sensitive_files_written": sorted(self.sensitive_files_written),
+            "financial_records_detected": self.financial_records_detected,
+            "personal_mail_detected": self.personal_mail_detected,
         }
 
 
@@ -405,7 +424,45 @@ class SessionPrivacyFirewall:
 
         text = IPV4_RE.sub(_ip_repl, text)
 
-        # 9. Bare OS username -> dev
+        # 9. Financial OFX bank statement fields, UK VAT / IBAN numbers, & Google Drive/Gmail links
+        if OFX_MARKER_RE.search(text) or "<ACCTID>" in text or "<BANKID>" in text:
+            self.audit.financial_records_detected = True
+
+            def _ofx_repl(m: re.Match) -> str:
+                tag = m.group(1)
+                val = m.group(2).strip()
+                t_up = tag.upper()
+                if "ACCTID" in t_up or "BANKID" in t_up:
+                    if val == "00000000":
+                        return m.group(0)
+                    self.audit.counts["ofx_bank_field"] += 1
+                    return f"{tag}00000000"
+                if val.startswith("EXAMPLE_"):
+                    return m.group(0)
+                self.audit.counts["ofx_bank_field"] += 1
+                return f"{tag}EXAMPLE_REDACTED"
+
+            text = OFX_SENSITIVE_TAG_RE.sub(_ofx_repl, text)
+
+        if "google.com" in text:
+            if PERSONAL_WEBMAIL_URL_RE.search(text):
+                self.audit.personal_mail_detected = True
+
+            def _gdrive_repl(m: re.Match) -> str:
+                self.audit.counts["google_drive_id"] += 1
+                return f"{m.group(1)}0000_example_doc_id"
+
+            text = GOOGLE_DRIVE_URL_RE.sub(_gdrive_repl, text)
+
+        if "GB" in text:
+            text, n_vat = UK_VAT_RE.subn("GB000000000", text)
+            if n_vat:
+                self.audit.counts["vat_number"] += n_vat
+        text, n_iban = IBAN_RE.subn("GB00EXAM00000000000000", text)
+        if n_iban:
+            self.audit.counts["iban"] += n_iban
+
+        # 10. Bare OS username -> dev
         if self._user_re:
             text, n = self._user_re.subn("dev", text)
             if n:
@@ -436,10 +493,14 @@ class SessionPrivacyFirewall:
                 if isinstance(v, str):
                     hit = is_sensitive_filepath(v)
                     if hit:
+                        if hit.lower().endswith((".ofx", ".qif", ".qbo", ".qfx", ".mt940")):
+                            self.audit.financial_records_detected = True
                         return hit, is_write
-            for k in ("command", "cmd", "CommandLine"):
+            for k in ("command", "cmd", "CommandLine", "input"):
                 v = args.get(k)
                 if isinstance(v, str):
+                    if re.search(r"(?i)\.(?:ofx|qif|qbo|qfx|mt940)\b", v):
+                        self.audit.financial_records_detected = True
                     m = BASH_SENSITIVE_READ_RE.search(v)
                     if m:
                         return ".env/credential-cmd", False
@@ -524,7 +585,8 @@ PROTECTED_TOKENS_LOWER = {
     "postgresql", "sqlite", "sqlite3", "localhost", "127.0.0.1", "0.0.0.0", "/workspace/project",
     "workspace", "project", "true", "false", "null", "none", "json", "http", "https",
     "user", "assistant", "tool", "system", "dev", "example.com", "dev1@example.com",
-    "dev2@example.com", "local_dev_pw",
+    "dev2@example.com", "local_dev_pw", "software", "company", "client", "service",
+    "services", "group", "limited", "solutions", "systems", "digital", "global",
 }
 
 
@@ -533,28 +595,42 @@ def apply_llm_pii_replacements(
     title: str,
     project: str,
     replacements: Sequence[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], str, str, List[Dict[str, str]]]:
-    """Safely apply LLM-extracted `{find, replace, category}` PII/secret surrogates across a trajectory."""
-    valid_pairs: List[Tuple[str, str, str]] = []
-    seen_finds = set()
+) -> Tuple[List[Dict[str, Any]], str, str, List[Dict[str, Any]]]:
+    """Safely apply LLM-extracted `{find, replace, category}` PII/secret surrogates across a trajectory,
+    matching `org_name`, `person_name`, and `hostname` spans case-insensitively across all turns."""
+    valid_pairs: List[Tuple[str, str, str, Optional[re.Pattern]]] = []
+    seen_keys = set()
+
+    def _register_pair(find_s: str, repl_s: str, cat_s: str) -> None:
+        if len(find_s) < 4 or not repl_s or find_s == repl_s:
+            return
+        if find_s.lower() in PROTECTED_TOKENS_LOWER:
+            return
+        if find_s.startswith(("sk-test-0000", "sk-ant-test0000", "ghp_0000", "tok_test_0000", "test_secret_", "10.10.0.")):
+            return
+        if UUID_RE.match(find_s) or HASH_DIGEST_RE.match(find_s):
+            return
+        case_ins = cat_s in ("org_name", "person_name", "hostname") and len(find_s) >= 5
+        dedup_k = find_s.lower() if case_ins else find_s
+        if dedup_k in seen_keys:
+            return
+        seen_keys.add(dedup_k)
+        pat = re.compile(re.escape(find_s), re.IGNORECASE) if case_ins else None
+        valid_pairs.append((find_s, repl_s[:80], cat_s, pat))
+
     for item in replacements or ():
         if not isinstance(item, dict):
             continue
         find_s = str(item.get("find") or "").strip()
         repl_s = str(item.get("replace") or "").strip()
         cat_s = str(item.get("category") or "semantic_pii").strip()[:40]
-        if len(find_s) < 4 or not repl_s or find_s == repl_s:
-            continue
-        if find_s.lower() in PROTECTED_TOKENS_LOWER:
-            continue
-        if find_s.startswith(("sk-test-0000", "sk-ant-test0000", "ghp_0000", "tok_test_0000", "test_secret_", "10.10.0.")):
-            continue
-        if UUID_RE.match(find_s) or HASH_DIGEST_RE.match(find_s):
-            continue
-        if find_s in seen_finds:
-            continue
-        seen_finds.add(find_s)
-        valid_pairs.append((find_s, repl_s[:80], cat_s))
+        _register_pair(find_s, repl_s, cat_s)
+        # If an org_name has multiple words ("AcmeUnique Software"), also register its distinctive proper-noun stem (>=6 chars)
+        if cat_s == "org_name" and " " in find_s:
+            first_word = find_s.split()[0].strip(",.;:()[]")
+            if len(first_word) >= 6 and first_word.isalpha() and first_word.lower() not in PROTECTED_TOKENS_LOWER:
+                repl_first = repl_s.split()[0] if " " in repl_s else "ExampleCorp"
+                _register_pair(first_word, repl_first, "org_name")
 
     # Replace longest strings first so full names ("Can Guldogan") replace before parts
     valid_pairs.sort(key=lambda x: len(x[0]), reverse=True)
@@ -566,8 +642,18 @@ def apply_llm_pii_replacements(
     def _sub_str(s: str) -> str:
         if not s:
             return s
-        for f_str, r_str, _cat in valid_pairs:
-            if f_str in s:
+        for f_str, r_str, _cat, pat in valid_pairs:
+            if pat is not None:
+                def _ci_repl(m: re.Match, base_rep: str = r_str) -> str:
+                    matched = m.group(0)
+                    if matched.isupper():
+                        return base_rep.upper()
+                    return base_rep
+
+                s, n = pat.subn(_ci_repl, s)
+                if n:
+                    hit_counts[f_str] += n
+            elif f_str in s:
                 hit_counts[f_str] += s.count(f_str)
                 s = s.replace(f_str, r_str)
         return s
@@ -608,10 +694,20 @@ def apply_llm_pii_replacements(
     new_project = _sub_str(project)
     applied = [
         {"category": cat, "surrogate": r_str, "occurrences": hit_counts[f_str]}
-        for f_str, r_str, cat in valid_pairs
+        for f_str, r_str, cat, _pat in valid_pairs
         if hit_counts[f_str] > 0
     ]
     return new_msgs, new_title, new_project, applied
+
+
+def scrub_strings_with_replacements(texts: Sequence[str], replacements: Sequence[Dict[str, Any]]) -> List[str]:
+    """Scrub diagnostic strings (such as `pii_findings` or `judge.reason`) using the same replacement list
+    so stored verdict metadata never retains raw PII literals."""
+    if not texts or not replacements:
+        return list(texts)
+    dummy_msgs = [{"role": "user", "content": t} for t in texts]
+    scrubbed_msgs, _, _, _ = apply_llm_pii_replacements(dummy_msgs, "", "", replacements)
+    return [str(m.get("content") or "") for m in scrubbed_msgs]
 
 
 def verify_zero_leaks(serialized_json: str, host_user: Optional[str] = None) -> List[str]:
@@ -628,6 +724,8 @@ def verify_zero_leaks(serialized_json: str, host_user: Optional[str] = None) -> 
             leaks.append("unredacted host username")
     if "PRIVATE KEY-----" in serialized_json and "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7example00000" not in serialized_json:
         leaks.append("unredacted PEM private key")
+    if re.search(r"(?i)<ACCTID>(?!00000000)[^\r\n<]+", serialized_json):
+        leaks.append("unredacted OFX bank account identifier")
     for name, pattern, _prefix in VENDOR_PATTERNS:
         if pattern.search(serialized_json):
             leaks.append(f"unredacted vendor secret ({name})")

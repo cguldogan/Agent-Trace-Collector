@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .curation import JUDGE_SYSTEM
 from .parsers import NormalizedSession
-from .privacy import apply_llm_pii_replacements
+from .privacy import apply_llm_pii_replacements, scrub_strings_with_replacements
 
 LOCAL_STUDENT_MODEL_PATTERNS: Tuple[str, ...] = (
     "%glm%",
@@ -399,10 +399,10 @@ class PostgresTraceStore:
                                 -- 1) Never overwrite a richer stored trajectory with fewer turns (<).
                                 -- 2) Preserve in-place LLM semantic PII scrubs on unchanged re-scans (= turns and <= +32 tokens).
                                 -- 3) Capture BOTH new turns (>) AND finished mid-stream responses (= turns, > +32 tokens), resetting stale mid-run LLM scores!
-                                messages = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.messages ELSE sessions.messages END,
+                                messages = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)))) THEN EXCLUDED.messages ELSE sessions.messages END,
                                 tool_definitions = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tool_definitions ELSE sessions.tool_definitions END,
                                 tools_used = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tools_used ELSE sessions.tools_used END,
-                                metadata = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.metadata ELSE sessions.metadata END,
+                                metadata = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)))) THEN EXCLUDED.metadata ELSE sessions.metadata END,
                                 message_count = GREATEST(sessions.message_count, EXCLUDED.message_count),
                                 user_turn_count = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.user_turn_count ELSE sessions.user_turn_count END,
                                 assistant_turn_count = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.assistant_turn_count ELSE sessions.assistant_turn_count END,
@@ -422,16 +422,18 @@ class PostgresTraceStore:
                                 llm_pii_clean = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL ELSE sessions.llm_pii_clean END,
                                 llm_pii_findings = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN '[]'::jsonb ELSE sessions.llm_pii_findings END,
                                 privacy_quarantine = CASE
+                                    WHEN COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE) THEN TRUE
                                     WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.privacy_quarantine
                                     ELSE sessions.privacy_quarantine
                                 END,
                                 privacy_risk = CASE
+                                    WHEN COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE) THEN 'quarantined'
                                     WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.privacy_risk
                                     ELSE sessions.privacy_risk
                                 END,
                                 judge = CASE
-                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.judge
-                                    ELSE sessions.judge
+                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine)) THEN EXCLUDED.judge
+                                    ELSE sessions.judge - 'pii_replacements'
                                 END,
                                 input_tokens = GREATEST(sessions.input_tokens, EXCLUDED.input_tokens),
                                 output_tokens = GREATEST(sessions.output_tokens, EXCLUDED.output_tokens),
@@ -867,7 +869,18 @@ class PostgresTraceStore:
             project = existing["project"] or ""
             meta = dict(existing["metadata"] or {})
             priv = dict(meta.get("privacy") or {})
-            applied_spans: List[Dict[str, str]] = []
+            applied_spans: List[Dict[str, Any]] = []
+            full_transcript_chars = len(json.dumps(msgs, ensure_ascii=False))
+
+            # Scrub diagnostic text (`pii_findings`, `reason`, `topic`) and NEVER store raw `pii_replacements.find` in Postgres!
+            if replacements:
+                pii_findings = scrub_strings_with_replacements([str(x) for x in pii_findings], replacements)
+                scrubbed_diag = scrub_strings_with_replacements(
+                    [str(verdict.get("reason") or ""), str(verdict.get("topic") or "")],
+                    replacements,
+                )
+                verdict = {**verdict, "reason": scrubbed_diag[0], "topic": scrubbed_diag[1], "pii_findings": pii_findings}
+            verdict = {k: v for k, v in verdict.items() if k != "pii_replacements"}
 
             if pii_clean is False and auto_scrub_pii and replacements:
                 msgs, title, project, applied_spans = apply_llm_pii_replacements(
@@ -878,17 +891,27 @@ class PostgresTraceStore:
                     priv["llm_scrubbed_spans"] = prev_spans + applied_spans
                     priv["llm_scrubbed_findings"] = pii_findings
                     meta["privacy"] = priv
-                    pii_clean = True
-                    pii_findings = []
-                    verdict = {**verdict, "pii_clean": True, "pii_auto_scrubbed": applied_spans}
+                    # Guard against head+tail sample blindness: if the transcript is >48k chars, the 24k Judge window
+                    # did not inspect all middle turns — keep `pii_clean = False` (Quarantined) for manual review!
+                    if full_transcript_chars <= 48000:
+                        pii_clean = True
+                        pii_findings = []
+                        verdict = {**verdict, "pii_clean": True, "pii_auto_scrubbed": applied_spans, "pii_findings": []}
+                    else:
+                        pii_findings = list(pii_findings) + [
+                            f"Long transcript ({full_transcript_chars:,} chars) had PII in sampled window; middle turns held in Quarantine for manual verification"
+                        ]
+                        verdict = {**verdict, "pii_clean": False, "pii_auto_scrubbed": applied_spans, "pii_findings": pii_findings}
 
-            # Determine whether regex-level rules truly require quarantine
+            # Determine whether regex-level or financial/personal-mail rules strictly require quarantine
             sens_written = bool(priv.get("sensitive_files_written"))
+            fin_or_mail = bool(priv.get("financial_records_detected") or priv.get("personal_mail_detected"))
             asst_turns = int(existing["assistant_turn_count"] or 1)
             asst_hits = int(priv.get("assistant_secret_hits") or 0)
             asst_sec_turns = int(priv.get("assistant_secret_turns") or (1 if asst_hits > 0 else 0))
             regex_must_quarantine = (
                 sens_written
+                or fin_or_mail
                 or (asst_turns <= 2 and asst_hits > 0)
                 or (asst_sec_turns >= 3 and (asst_sec_turns / max(1, asst_turns)) > 0.30)
             )
@@ -1138,6 +1161,11 @@ class PostgresTraceStore:
                         "category": rec.get("category") or "",
                         "project_id": rec.get("id") or "",
                     }
+                    candidate_ids = list({
+                        f"{rec.get('agent') or 'claude-code'}:{sid}",
+                        f"claude-code:{sid}",
+                        f"codex:{sid}",
+                    })
                     cur.execute(
                         """
                         UPDATE sessions
@@ -1145,9 +1173,9 @@ class PostgresTraceStore:
                             has_verification = CASE WHEN %s THEN TRUE ELSE has_verification END,
                             outcome = CASE WHEN %s THEN 'success' ELSE outcome END,
                             heuristic_score = CASE WHEN %s THEN GREATEST(heuristic_score, 5) ELSE heuristic_score END
-                        WHERE id = %s
+                        WHERE id = ANY(%s)
                         """,
-                        (Jsonb(payload), passed, passed, passed, f"claude-code:{sid}"),
+                        (Jsonb(payload), passed, passed, passed, candidate_ids),
                     )
                     updated += cur.rowcount
             conn.commit()
