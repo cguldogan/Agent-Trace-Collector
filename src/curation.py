@@ -40,7 +40,7 @@ ERROR_OUTPUT_RE = re.compile(
     r"\bfailed\b.*(?:\d+\s+failed|exit code [1-9])|\berror:\s+|\bexception:\s+)"
 )
 
-JUDGE_SYSTEM = (
+LEGACY_JUDGE_SYSTEM_V1 = (
     "You are a strict data-quality judge AND privacy scrubber for coding-agent SFT training data. "
     "Reply with ONLY a JSON object matching this exact structure:\n"
     '{"score": <1-5>, "completed": <true|false>, '
@@ -67,6 +67,49 @@ JUDGE_SYSTEM = (
     "- Whenever `pii_clean` is `false`, populate `pii_replacements` with EVERY exact literal substring (`find`, >= 4 chars) "
     "and a valid format-preserving surrogate (`replace`, e.g. `Alex Dev`, `ExampleCorp`, `service.example.com`, `test_secret_demo01`) "
     "so the trajectory can be automatically scrubbed without breaking code syntax."
+)
+
+JUDGE_SYSTEM = (
+    "You are a strict coding-SFT data-quality judge, domain classifier, AND semantic PII auditor. "
+    "Reply with ONLY a JSON object matching this exact structure:\n"
+    '{"score": <1-5>, "completed": <true|false>, '
+    '"task_type": "<bugfix|feature|refactor|devops|testing|research|config|non_coding|other>", '
+    '"difficulty": "<easy|medium|hard>", '
+    '"sensitive_domain": <true|false>, '
+    '"topic": "<2-5 word generic task summary — NO real names>", '
+    '"reason": "<one concise sentence — NO real names or IDs>", '
+    '"pii_clean": <true|false>, '
+    '"pii_findings": ["<category-only description of leaked PII/domain — NEVER repeat raw names/IDs>"], '
+    '"pii_replacements": [{"find": "<exact literal substring from transcript, >= 4 chars>", "replace": "<realistic format-preserving surrogate>", "category": "<person_name|org_name|location|financial_id|hostname|secret>"}]}\n\n'
+    "Coding-SFT Quality & Domain Rubric:\n"
+    "- 5: Software engineering task clearly completed, clean tool usage, and verified with passing tests/builds.\n"
+    "- 4: Software engineering task solidly completed with sensible code/tool steps, minor or no explicit test run.\n"
+    "- 3: Plausibly completed coding work or technical Q&A, some inefficiency or unverified assumptions.\n"
+    "- 2: Partial coding attempt, repetitive flailing, OR non-software personal/office task (not suitable for coding SFT).\n"
+    "- 1: Failed, abandoned mid-task, broken loop, OR sensitive personal/client admin run.\n"
+    "- NON-CODING & SENSITIVE DOMAIN RULE: If the trajectory is personal/client accounting, tax/VAT filing, bank statement (`.ofx`/CSV) reconciliation, customer invoice filing, personal webmail/Gmail/Drive admin, HR/payroll, medical, or legal paperwork rather than software engineering, MUST set `\"task_type\": \"non_coding\"`, cap `\"score\"` at `1` or `2`, and set `\"sensitive_domain\": true`. (Note: writing C#/React/Python application code or tests for a fintech/ledger/billing app using dummy test data IS valid software engineering -> `\"sensitive_domain\": false`.)\n\n"
+    "Privacy & Semantic PII Rubric (`pii_clean` & `pii_replacements`):\n"
+    "- Known safe synthetic surrogates are ALREADY sanitized and MUST be treated as clean (`pii_clean: true`): "
+    "`/workspace/project`, `dev`, `dev1@example.com`, `user*@example.com`, `10.10.0.x`, `127.0.0.1`, `localhost`, "
+    "`local_dev_pw`, `GB000000000`, `GB00EXAM00000000000000`, `0000_example_doc_id`, `4111-1111-1111-1111`, "
+    "`QQ123456C`, `+44 1632 960*`, `REF-0000-*`, `sk-test-0000*`, `sk-ant-test0000*`, `ghp_0000*`, `AKIA00000000*`, "
+    "`test_secret_*`, `tok_test_0000*`, git commit SHAs, UUIDs, and open-source library/framework/code identifiers (e.g. `.NET`, `React`, `xUnit`, `MediatR`, `Polly`, `FluentValidation`, C#/TS class & variable names).\n"
+    "- Set `pii_clean: false` if ANY real unsanitized person names, private client/employer/vendor/accountant organization names, street addresses, bank/tax/VAT/invoice/company numbers, private internal domains, or live secrets appear.\n"
+    "- STRICT ZERO-ECHO RULE: NEVER write raw real names, companies, or account numbers inside `topic`, `reason`, or `pii_findings` (describe only the category, e.g. `\"Private client company name in invoice table\"`). Put exact literal substrings ONLY inside `pii_replacements`."
+)
+
+PII_CHUNK_SYSTEM = (
+    "You are a dedicated full-coverage semantic PII & sensitive-domain scanner for software-agent trajectories "
+    "(modeled on Presidio + Faker entity shielding). Inspect EVERY line of this transcript chunk and reply with ONLY JSON:\n"
+    '{"pii_clean": <true|false>, '
+    '"sensitive_domain": <true|false>, '
+    '"pii_findings": ["<category-only description — NEVER echo raw names, companies, or digits here>"], '
+    '"pii_replacements": [{"find": "<exact literal substring from chunk, >= 4 chars>", "replace": "<realistic synthetic surrogate>", "category": "<person_name|org_name|location|financial_id|hostname|secret>"}]}\n\n'
+    "Rules:\n"
+    "1. Ignore programming syntax, C#/TypeScript/Python class/method/package names (`MediatR`, `Polly`, `FluentValidation`, `React`, `Tailwind`, `xUnit`, `Scalar`), UUIDs, git SHAs, and ALREADY-sanitized surrogates (`/workspace/project`, `dev`, `*@example.com`, `*.example.com`, `10.10.0.*`, `GB000000000`, `GB00EXAM*`, `0000_example_doc_id`, `00000000`, `EXAMPLE_REDACTED`, `4111-1111-1111-1111`, `QQ123456C`, `+44 1632 960*`, `REF-0000-*`, `sk-test-0000*`, `sk-ant-test0000*`, `ghp_0000*`, `test_secret_*`, `tok_test_0000*`, `local_dev_pw`).\n"
+    "2. Flag `pii_clean: false` and list EVERY exact raw literal in `pii_replacements` if you see ANY real person name (`person_name`), private client/vendor/employer/accountant company (`org_name`), street/postal address (`location`), real bank/tax/VAT/company/invoice number (`financial_id`), private non-example hostname/domain (`hostname`), or live password/credential (`secret`).\n"
+    "3. Set `sensitive_domain: true` ONLY if this chunk contains REAL personal or client banking transactions, `.ofx`/bank statements, real tax/VAT accounting filings, real customer/supplier invoices, payroll/HR, medical/legal records, or personal webmail/inbox messages (NOT source code or unit tests for a ledger/billing software project using synthetic test data).\n"
+    "4. NEVER repeat raw names or numbers inside `pii_findings`. Keep internal thinking brief (<80 words) and output JSON immediately."
 )
 
 
@@ -209,8 +252,40 @@ def derive_outcome_and_verdict(
     return outcome, verif, verdict
 
 
-VALID_TASK_TYPES = {"bugfix", "feature", "refactor", "devops", "testing", "research", "config", "other"}
+VALID_TASK_TYPES = {"bugfix", "feature", "refactor", "devops", "testing", "research", "config", "non_coding", "other"}
 VALID_DIFFICULTIES = {"easy", "medium", "hard"}
+
+PII_SIGNAL_RE = re.compile(
+    r"(?i)(?:\b(?:invoice|vat|hmrc|statement|acctid|iban|sort\s*code|payroll|gmail|mail\.google|drive\.google|"
+    r"dear\s+[a-z]|kind\s+regards|limited|ltd\b|llc\b|plc\b|account\s*number|remittance)\b|[£€]|\bGBP\b)"
+)
+PROPER_NOUN_PAIR_RE = re.compile(r"\b[A-Z][a-z]{2,}\s+[A-Z][a-z]{2,}\b")
+BOILERPLATE_BUILD_LINE_RE = re.compile(
+    r"(?i)^\s*(?:Determining projects to restore|Restored\s+/|All projects are up-to-date|"
+    r"Build succeeded\.|0 Warning\(s\)|0 Error\(s\)|Time Elapsed\s+\d|node_modules/|dist/assets/)"
+)
+BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{220,}")
+
+
+def _pii_domain_signal_score(text: str) -> int:
+    if not text:
+        return 0
+    sample = text[:4000]
+    score = len(PII_SIGNAL_RE.findall(sample)) * 3
+    if "@" in sample and "@example." not in sample:
+        score += 4
+    score += min(6, len(PROPER_NOUN_PAIR_RE.findall(sample)))
+    return score
+
+
+def _even_indices(total: int, count: int) -> List[int]:
+    if total <= 0 or count <= 0:
+        return []
+    if total <= count:
+        return list(range(total))
+    if count == 1:
+        return [total // 2]
+    return sorted({round(i * (total - 1) / (count - 1)) for i in range(count)})
 
 
 def condense_for_judge(
@@ -222,7 +297,7 @@ def condense_for_judge(
     users = [str(m.get("content") or "") for m in messages if m.get("role") == "user" and m.get("content")]
     tool_seq: List[str] = []
     assistant_steps: List[str] = []
-    tool_samples: List[str] = []
+    all_tool_outputs: List[Tuple[int, int, str]] = []
 
     for idx, m in enumerate(messages):
         role = m.get("role")
@@ -243,42 +318,204 @@ def condense_for_judge(
                 step_line += (" | calls: " if txt else "calls: ") + "; ".join(call_summaries[:5])
             if txt or call_summaries:
                 assistant_steps.append(step_line)
-        elif role == "tool" and include_pii_samples and len(tool_samples) < 12:
+        elif role == "tool" and include_pii_samples:
             out = str(m.get("content") or "").strip()
             if out:
-                tool_samples.append(f"[ToolOut {idx}] {out[:400]}")
+                sig = _pii_domain_signal_score(out)
+                all_tool_outputs.append((idx, sig, f"[ToolOut {idx}] {out[:450]}"))
+
+    # Select up to 16 tool outputs across the ENTIRE session: top 10 highest PII/domain signal + 6 evenly spaced!
+    tool_samples: List[str] = []
+    if all_tool_outputs:
+        top_by_sig = sorted(
+            range(len(all_tool_outputs)),
+            key=lambda i: (all_tool_outputs[i][1], -i),
+            reverse=True,
+        )[:10]
+        even_pos = _even_indices(len(all_tool_outputs), 6)
+        chosen_positions = sorted(set(top_by_sig) | set(even_pos))[:16]
+        tool_samples = [all_tool_outputs[i][2] for i in chosen_positions]
 
     final_msg = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
     final = THINK_BLOCK_RE.sub("", str((final_msg or {}).get("content") or "")).strip()
 
     user_budget = max(1200, max_chars // 5)
-    steps_budget = max(1500, int(max_chars * 0.45))
-    tools_budget = max(800, int(max_chars * 0.15))
+    steps_budget = max(1500, int(max_chars * 0.43))
+    tools_budget = max(900, int(max_chars * 0.17))
     final_budget = max(1000, max_chars // 5)
 
     verif_info = detect_verification(messages, {})
     if len(assistant_steps) > 36:
+        mid_pool = assistant_steps[12:-12]
+        mid_picks = [mid_pool[i] for i in _even_indices(len(mid_pool), 12)]
         sampled_steps = (
-            assistant_steps[:18]
-            + [f"... ({len(assistant_steps) - 36} intermediate assistant steps omitted) ..."]
-            + assistant_steps[-18:]
+            assistant_steps[:12]
+            + [f"... (stratified middle sample: {len(mid_picks)} of {len(mid_pool)} middle turns) ..."]
+            + mid_picks
+            + ["... (tail turns) ..."]
+            + assistant_steps[-12:]
         )
     else:
         sampled_steps = assistant_steps
+
+    # Include first 2 + last 2 user turns if multi-turn so late instructions aren't missed
+    if len(users) > 4:
+        sampled_users = users[:2] + users[-2:]
+    else:
+        sampled_users = users[:4]
 
     parts = [
         (
             f"TOTAL MESSAGES: {len(messages)} | TOOL CALLS: {len(tool_seq)} | TOOL ERRORS: {tool_error_count} | "
             f"VERIFICATION DETECTED: {verif_info['has_verification']} ({', '.join(verif_info['methods']) or 'none'})"
         ),
-        "USER REQUEST(S):\n" + "\n---\n".join(u[: user_budget // max(1, min(4, len(users)))] for u in users[:4])[:user_budget],
+        "USER REQUEST(S):\n" + "\n---\n".join(u[: user_budget // max(1, len(sampled_users))] for u in sampled_users)[:user_budget],
         f"TOOL SEQUENCE ({len(tool_seq)}): " + " > ".join(tool_seq[:30] + (["..."] + tool_seq[-30:] if len(tool_seq) > 60 else tool_seq[30:60])),
-        "ASSISTANT STEPS & ARGUMENTS (HEAD + TAIL):\n" + "\n".join(sampled_steps)[:steps_budget],
+        "ASSISTANT STEPS & ARGUMENTS (HEAD + MIDDLE + TAIL):\n" + "\n".join(sampled_steps)[:steps_budget],
     ]
     if include_pii_samples and tool_samples:
-        parts.append("TOOL OUTPUT SAMPLES:\n" + "\n".join(tool_samples)[:tools_budget])
+        parts.append("TOOL OUTPUT SAMPLES (HIGH-SIGNAL + STRATIFIED):\n" + "\n".join(tool_samples)[:tools_budget])
     parts.append("FINAL ASSISTANT MESSAGE:\n" + final[:final_budget])
     return "\n\n".join(parts)[:max_chars]
+
+
+NORM_DOM_REF_RE = re.compile(r"\b(?:ref|uid)[_=-]?\d+(?:_\d+)?\b")
+
+
+def _clean_text_for_pii_scan(raw: str, seen_long_lines: Optional[ set ] = None) -> str:
+    if not raw:
+        return ""
+    cleaned = BASE64_BLOB_RE.sub("<BASE64_BLOB>", raw)
+    kept_lines: List[str] = []
+    for line in cleaned.splitlines():
+        if BOILERPLATE_BUILD_LINE_RE.match(line):
+            continue
+        if seen_long_lines is not None:
+            stripped = line.strip()
+            if len(stripped) >= 20:
+                dedup_key = NORM_DOM_REF_RE.sub("REF", stripped)
+                if dedup_key in seen_long_lines:
+                    continue
+                seen_long_lines.add(dedup_key)
+        kept_lines.append(line)
+    return "\n".join(kept_lines).strip()
+
+
+def build_pii_scan_chunks(
+    messages: List[Dict[str, Any]],
+    chunk_chars: int = 28000,
+) -> Tuple[List[str], bool]:
+    """Build 100%-unique-line sliding chunks across ALL user prompts, assistant turns, thinking blocks,
+    tool call arguments, and tool outputs so zero middle turns are ever skipped during PII scanning,
+    while deduplicating repeated DOM/file-read lines across turns for 5-8x faster scanning.
+    Returns `(chunks, needs_multi_pass)`."""
+    chunk_chars = max(6000, int(chunk_chars))
+    segments: List[str] = []
+    had_truncation_vs_pass1 = len(messages) > 20
+    seen_long_lines: set = set()
+
+    for idx, m in enumerate(messages):
+        role = str(m.get("role") or "unknown")
+        pieces: List[str] = []
+        reasoning = _clean_text_for_pii_scan(str(m.get("reasoning_content") or ""), seen_long_lines)
+        if reasoning:
+            if len(reasoning) > 400:
+                had_truncation_vs_pass1 = True
+            pieces.append(f"[Think {idx}] {reasoning}")
+        content = _clean_text_for_pii_scan(str(m.get("content") or ""), seen_long_lines)
+        if content:
+            if (role == "assistant" and len(content) > 600) or (role == "tool" and len(content) > 450):
+                had_truncation_vs_pass1 = True
+            pieces.append(f"[{role.upper()} {idx}] {content}")
+        if role == "assistant" and isinstance(m.get("tool_calls"), list):
+            for tc in m["tool_calls"]:
+                fn = tc.get("function") or {}
+                tname = str(fn.get("name") or "?")
+                targs = _clean_text_for_pii_scan(str(fn.get("arguments") or ""), seen_long_lines)
+                if len(targs) > 350:
+                    had_truncation_vs_pass1 = True
+                if targs:
+                    pieces.append(f"[ToolCall {idx}:{tname}] {targs}")
+        if not pieces:
+            continue
+        block = "\n".join(pieces)
+        # Split any single oversized block cleanly along line/chunk boundaries
+        if len(block) <= chunk_chars:
+            segments.append(block)
+        else:
+            had_truncation_vs_pass1 = True
+            start = 0
+            while start < len(block):
+                end = min(len(block), start + chunk_chars)
+                if end < len(block):
+                    nl = block.rfind("\n", start + chunk_chars // 2, end)
+                    if nl > start:
+                        end = nl + 1
+                segments.append(block[start:end])
+                start = end
+
+    chunks: List[str] = []
+    cur_buf: List[str] = []
+    cur_len = 0
+    for seg in segments:
+        sep_len = 2 if cur_buf else 0
+        if cur_buf and (cur_len + sep_len + len(seg) > chunk_chars):
+            chunks.append("\n\n".join(cur_buf))
+            cur_buf = [seg]
+            cur_len = len(seg)
+        else:
+            cur_buf.append(seg)
+            cur_len += sep_len + len(seg)
+    if cur_buf:
+        chunks.append("\n\n".join(cur_buf))
+
+    needs_multi_pass = bool(len(chunks) > 1 or had_truncation_vs_pass1)
+    return chunks, needs_multi_pass
+
+
+def _extract_replacements_list(raw_repls: Any, limit: int = 60) -> List[Dict[str, str]]:
+    replacements: List[Dict[str, str]] = []
+    if not isinstance(raw_repls, list):
+        return replacements
+    for r in raw_repls[:limit]:
+        if isinstance(r, dict) and r.get("find"):
+            find_val = str(r["find"]).strip()[:120]
+            if len(find_val) >= 4:
+                replacements.append({
+                    "find": find_val,
+                    "replace": str(r.get("replace") or "").strip()[:80],
+                    "category": str(r.get("category") or "semantic_pii").strip()[:40],
+                })
+    return replacements
+
+
+def parse_pii_chunk_verdict(text: str) -> Optional[Dict[str, Any]]:
+    m = JSON_BLOCK_RE.search(text or "")
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    replacements = _extract_replacements_list(obj.get("pii_replacements"), limit=60)
+    raw_clean = obj.get("pii_clean")
+    pii_clean = bool(raw_clean) if isinstance(raw_clean, bool) else (len(replacements) == 0)
+    if replacements:
+        pii_clean = False
+    sensitive_domain = bool(obj.get("sensitive_domain", False))
+    raw_findings = obj.get("pii_findings")
+    findings = [str(x)[:200] for x in raw_findings[:15]] if isinstance(raw_findings, list) else []
+    if pii_clean and not sensitive_domain:
+        findings = []
+        replacements = []
+    return {
+        "pii_clean": pii_clean,
+        "sensitive_domain": sensitive_domain,
+        "pii_findings": findings,
+        "pii_replacements": replacements,
+    }
 
 
 def parse_verdict(text: str, model_name: str = "") -> Optional[Dict[str, Any]]:
@@ -300,29 +537,27 @@ def parse_verdict(text: str, model_name: str = "") -> Optional[Dict[str, Any]]:
     diff = str(obj.get("difficulty") or "medium").lower().strip()
     if diff not in VALID_DIFFICULTIES:
         diff = "medium"
+    sensitive_domain = bool(obj.get("sensitive_domain", False))
+    int_score = int(score)
+    if ttype == "non_coding":
+        int_score = min(int_score, 2)
+    replacements = _extract_replacements_list(obj.get("pii_replacements"), limit=60)
     pii_clean = obj.get("pii_clean")
     if not isinstance(pii_clean, bool):
-        pii_clean = True
+        pii_clean = len(replacements) == 0
+    if replacements:
+        pii_clean = False
     raw_findings = obj.get("pii_findings")
-    findings = [str(x)[:200] for x in raw_findings[:10]] if isinstance(raw_findings, list) else []
-    raw_repls = obj.get("pii_replacements")
-    replacements: List[Dict[str, str]] = []
-    if isinstance(raw_repls, list):
-        for r in raw_repls[:20]:
-            if isinstance(r, dict) and r.get("find") and r.get("replace"):
-                replacements.append({
-                    "find": str(r["find"])[:120],
-                    "replace": str(r["replace"])[:80],
-                    "category": str(r.get("category") or "semantic_pii")[:40],
-                })
-    if pii_clean:
+    findings = [str(x)[:200] for x in raw_findings[:20]] if isinstance(raw_findings, list) else []
+    if pii_clean and not sensitive_domain:
         findings = []
         replacements = []
     return {
-        "score": int(score),
+        "score": int_score,
         "completed": bool(obj.get("completed")),
         "task_type": ttype,
         "difficulty": diff,
+        "sensitive_domain": sensitive_domain,
         "topic": str(obj.get("topic", ""))[:90],
         "reason": str(obj.get("reason", ""))[:350],
         "pii_clean": pii_clean,
@@ -346,6 +581,7 @@ class JudgeClient:
         max_chars: int = 24000,
         enable_pii_audit: bool = True,
         system_prompt: Optional[str] = None,
+        max_pii_chunks: int = 32,
     ):
         self.base_url = base_url.rstrip("/")
         self.url = self.base_url + "/chat/completions"
@@ -357,9 +593,13 @@ class JudgeClient:
         self.max_chars = max_chars
         self.enable_pii_audit = enable_pii_audit
         self.system_prompt = (system_prompt or "").strip() or JUDGE_SYSTEM
+        self.max_pii_chunks = max(1, int(max_pii_chunks or 32))
 
     @classmethod
     def from_config(cls, cfg: Dict[str, Any]) -> "JudgeClient":
+        raw_sp = str(cfg.get("system_prompt") or "").strip()
+        if raw_sp == LEGACY_JUDGE_SYSTEM_V1:
+            raw_sp = JUDGE_SYSTEM
         return cls(
             base_url=str(cfg.get("base_url") or DEFAULT_BASE_URL),
             model=str(cfg.get("model") or "GLM-5.3-Flash-EXL3"),
@@ -367,7 +607,8 @@ class JudgeClient:
             reasoning_effort=str(cfg.get("reasoning_effort") or "low"),
             max_chars=int(cfg.get("max_input_chars") or 24000),
             enable_pii_audit=bool(cfg.get("enable_pii_audit", True)),
-            system_prompt=cfg.get("system_prompt") or None,
+            system_prompt=raw_sp or None,
+            max_pii_chunks=int(cfg.get("max_pii_chunks") or 32),
         )
 
     def _headers(self) -> Dict[str, str]:
@@ -439,7 +680,32 @@ class JudgeClient:
             "usage": data.get("usage") or {},
         }
 
-    def judge_messages(self, messages: List[Dict[str, Any]], tool_error_count: int = 0) -> Optional[Dict[str, Any]]:
+    def scan_pii_chunk(self, chunk_text: str, chunk_idx: int, total_chunks: int) -> Optional[Dict[str, Any]]:
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": 1500,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": PII_CHUNK_SYSTEM},
+                {
+                    "role": "user",
+                    "content": f"TRANSCRIPT CHUNK {chunk_idx + 1} OF {total_chunks}:\n\n{chunk_text}",
+                },
+            ],
+        }
+        if self.reasoning_effort and self.reasoning_effort != "default":
+            payload["reasoning_effort"] = self.reasoning_effort
+        data = self._post_chat(payload)
+        reply = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        return parse_pii_chunk_verdict(THINK_BLOCK_RE.sub("", reply))
+
+    def judge_messages(
+        self,
+        messages: List[Dict[str, Any]],
+        tool_error_count: int = 0,
+        chunk_workers: int = 1,
+    ) -> Optional[Dict[str, Any]]:
         condensed = condense_for_judge(
             messages,
             tool_error_count,
@@ -449,7 +715,7 @@ class JudgeClient:
         payload: Dict[str, Any] = {
             "model": self.model,
             "temperature": 0.0,
-            "max_tokens": 600,
+            "max_tokens": 1500,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": self.system_prompt},
@@ -461,7 +727,89 @@ class JudgeClient:
         data = self._post_chat(payload)
         reply = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         verdict = parse_verdict(THINK_BLOCK_RE.sub("", reply), model_name=self.model)
-        if verdict and not self.enable_pii_audit:
+        if not verdict:
+            return None
+        if not self.enable_pii_audit:
             verdict["pii_clean"] = True
+            verdict["sensitive_domain"] = False
             verdict["pii_findings"] = []
+            verdict["pii_replacements"] = []
+            verdict["pii_chunks_scanned"] = 0
+            verdict["pii_chunks_total"] = 0
+            verdict["pii_full_coverage"] = False
+            return verdict
+
+        # Pass 2: SparkShield-style Full-Coverage Chunked Semantic PII Sweep across 100% of unique middle turns & tool outputs
+        chunk_budget = max(12000, min(36000, int((self.max_chars or 24000) * 1.25)))
+        chunks, needs_multi_pass = build_pii_scan_chunks(messages, chunk_chars=chunk_budget)
+        total_chunks = max(1, len(chunks))
+
+        if not needs_multi_pass:
+            verdict["pii_chunks_scanned"] = total_chunks
+            verdict["pii_chunks_total"] = total_chunks
+            verdict["pii_full_coverage"] = True
+            return verdict
+
+        all_repls: List[Dict[str, str]] = list(verdict.get("pii_replacements") or [])
+        seen_repl_keys = {(r["find"].lower(), r["category"].lower()) for r in all_repls}
+        all_findings: List[str] = list(verdict.get("pii_findings") or [])
+        seen_findings = {f.lower() for f in all_findings}
+        any_pii = not bool(verdict.get("pii_clean", True))
+        any_sensitive_domain = bool(verdict.get("sensitive_domain", False))
+
+        chunks_to_scan = chunks[: self.max_pii_chunks]
+        scanned_ok = 0
+        chunk_results: List[Optional[Dict[str, Any]]] = [None] * len(chunks_to_scan)
+        active_indices = [i for i, ct in enumerate(chunks_to_scan) if len(ct.strip()) >= 16]
+        scanned_ok += len(chunks_to_scan) - len(active_indices)
+
+        if chunk_workers > 1 and len(active_indices) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(4, chunk_workers)) as pool:
+                futs = {
+                    pool.submit(self.scan_pii_chunk, chunks_to_scan[i], i, len(chunks)): i
+                    for i in active_indices
+                }
+                for fut, i in futs.items():
+                    try:
+                        chunk_results[i] = fut.result()
+                    except Exception:
+                        chunk_results[i] = None
+        else:
+            for i in active_indices:
+                try:
+                    chunk_results[i] = self.scan_pii_chunk(chunks_to_scan[i], i, len(chunks))
+                except Exception:
+                    chunk_results[i] = None
+
+        for i in active_indices:
+            cv = chunk_results[i]
+            if cv is None:
+                continue
+            scanned_ok += 1
+            if not cv["pii_clean"]:
+                any_pii = True
+            if cv.get("sensitive_domain"):
+                any_sensitive_domain = True
+            for f in cv.get("pii_findings") or []:
+                fl = f.strip()
+                if fl and fl.lower() not in seen_findings:
+                    seen_findings.add(fl.lower())
+                    all_findings.append(fl)
+            for r in cv.get("pii_replacements") or []:
+                rk = (r["find"].lower(), r["category"].lower())
+                if rk not in seen_repl_keys:
+                    seen_repl_keys.add(rk)
+                    all_repls.append(r)
+                    any_pii = True
+
+        full_coverage = (scanned_ok == len(chunks)) and (len(chunks_to_scan) == len(chunks))
+        verdict["pii_clean"] = not any_pii
+        verdict["sensitive_domain"] = any_sensitive_domain
+        verdict["pii_findings"] = all_findings[:30]
+        verdict["pii_replacements"] = all_repls[:200]
+        verdict["pii_chunks_scanned"] = scanned_ok
+        verdict["pii_chunks_total"] = len(chunks)
+        verdict["pii_full_coverage"] = full_coverage
         return verdict

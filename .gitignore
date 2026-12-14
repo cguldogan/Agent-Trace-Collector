@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 exports/
+certs/
 __pycache__/
 *.py[cod]
 .pytest_cache/

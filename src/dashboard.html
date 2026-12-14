@@ -293,6 +293,98 @@
   .tip.tip-left::after { left: auto; right: 0; transform: none; }
   .tip:hover::after, .tip:focus::after { opacity: 1; }
 
+  /* Worker Queue Hover & Tap Popover */
+  .worker-pill-wrap {
+    position: relative;
+    display: inline-flex;
+  }
+  .worker-pill-wrap > .pill {
+    cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }
+  .worker-pill-wrap:hover > .pill,
+  .worker-pill-wrap.open > .pill {
+    border-color: var(--accent);
+    background: rgba(88, 166, 255, 0.08);
+  }
+  .queue-popover {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    width: 400px;
+    max-width: calc(100vw - 28px);
+    max-height: 430px;
+    overflow-y: auto;
+    background: #0a0f17;
+    border: 1px solid #354768;
+    border-radius: 10px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
+    padding: 12px 13px;
+    z-index: 260;
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(-4px);
+    transition: opacity 0.15s ease, transform 0.15s ease, visibility 0.15s;
+    font-size: 12px;
+  }
+  .worker-pill-wrap:hover .queue-popover,
+  .worker-pill-wrap:focus-within .queue-popover,
+  .worker-pill-wrap.open .queue-popover {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0);
+  }
+  .qp-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 8px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .qp-sec {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin: 8px 0 5px;
+  }
+  .qp-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    margin-bottom: 5px;
+  }
+  .qp-item.clickable:hover {
+    border-color: var(--accent);
+    background: #141c28;
+  }
+  .qp-item.active-gpu {
+    border-color: rgba(188, 140, 255, 0.55);
+    background: rgba(188, 140, 255, 0.08);
+  }
+  .qp-title {
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .qp-sub {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   /* Collapsible Guide / Legend Box */
   details.guide-box {
     background: var(--panel);
@@ -481,6 +573,15 @@
 
     /* Bottom-sheet Toast Positioning for ? Tooltips on Mobile (never clips off-screen) */
     .tip { width: 18px; height: 18px; font-size: 11px; }
+    .queue-popover {
+      position: fixed;
+      left: 12px;
+      right: 12px;
+      top: auto;
+      bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+      width: auto;
+      max-height: 62dvh;
+    }
     .tip::after, .tip.tip-left::after, .tip.tip-right::after {
       position: fixed;
       left: 14px;
@@ -504,13 +605,19 @@
     <div class="brand">
       <span>Agent Trace Collector</span>
       <span class="badge b-opencode">PostgreSQL 16 JSONB</span>
+      <span id="sslHeaderBadge" style="display:inline-flex;align-items:center;gap:6px"></span>
     </div>
     <div class="brand-sub">Privacy-Safe Multi-Agent Trajectory Archive • SFT / DPO / ORPO / GRPO / RL Exporter (CUDA &amp; MLX-LM-LoRA)</div>
   </div>
   <div class="worker-bar">
-    <div class="pill" id="workerPill">
-      <span class="dot" id="workerDot"></span>
-      <span id="workerText">Connecting worker...</span>
+    <div class="worker-pill-wrap" id="workerPillWrap">
+      <div class="pill" id="workerPill" tabindex="0" onclick="document.getElementById('workerPillWrap').classList.toggle('open')" title="Hover or tap to inspect active &amp; queued trajectories">
+        <span class="dot" id="workerDot"></span>
+        <span id="workerText">Connecting worker...</span>
+      </div>
+      <div class="queue-popover" id="workerQueuePopover">
+        <div style="color:var(--muted)">Loading worker queue...</div>
+      </div>
     </div>
     <label class="pill">
       <span style="color:var(--muted)">Auto-scan:</span>
@@ -613,6 +720,8 @@
         <option value="testing">testing</option>
         <option value="research">research</option>
         <option value="config">config</option>
+        <option value="non_coding">non_coding (Excluded from SFT)</option>
+        <option value="other">other</option>
       </select>
       <label class="chk"><input type="checkbox" id="fFrontierOnly" onchange="loadSessions(0)" /> Frontier Only <span class="tip" tabindex="0" data-tip="Hide local/quantized student runs (GLM, EXL3, 4-bit, LiteLLM) so you inspect only frontier teacher trajectories.">?</span></label>
       <label class="chk"><input type="checkbox" id="fSub" onchange="loadSessions(0)" /> Include Subagents <span class="tip" tabindex="0" data-tip="Show child subagent transcripts alongside main user sessions.">?</span></label>
@@ -624,8 +733,14 @@
     </div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-        <div id="explorerSummary" style="color:var(--muted);font-size:12px"></div>
-        <div style="display:flex;gap:6px">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <div id="explorerSummary" style="color:var(--muted);font-size:12px"></div>
+          <span id="explorerLiveStamp" class="mono" style="font-size:11px;color:var(--muted)"></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <label class="chk" style="font-size:12px;color:var(--muted)" title="Automatically refresh the trajectory list every few seconds">
+            <input type="checkbox" id="explorerAutoRefresh" checked /> Auto-refresh
+          </label>
           <button onclick="pageSessions(-1)" id="prevPageBtn">Prev</button>
           <button onclick="pageSessions(1)" id="nextPageBtn">Next</button>
         </div>
@@ -871,6 +986,7 @@
         <button onclick="testLlmConnection()" id="testLlmBtn">Test Model Connection</button>
         <button onclick="runLlmBatchNow()" id="runLlmBtn" style="border-color:var(--purple);color:var(--purple)">Run Judge Batch Now in Background</button>
         <button onclick="triggerAutoScrub(this)" style="border-color:var(--accent);color:var(--accent)">Auto-Scrub Quarantined Sessions Now</button>
+        <button onclick="triggerFullPrivacyRescan(this)" style="border-color:var(--green);color:var(--green)">Re-Scan &amp; Re-Evaluate Privacy (Entire Corpus)</button>
       </div>
       <div id="llmStatusBox" class="hidden" style="margin-top:14px"></div>
     </div>
@@ -953,9 +1069,13 @@ async function loadStats() {
   const w = data.worker || {};
   const lcfg = data.llm_config || {};
 
-  // Worker status bar
+  // Worker status bar & hover queue popover
   const dot = document.getElementById('workerDot');
   const wtxt = document.getElementById('workerText');
+  const wq = data.worker_queue || {};
+  const qPending = Number(wq.pending_total || 0);
+  const qActive = wq.active_items || [];
+  const qNext = wq.next_up || [];
   if (w.mode === 'scanning') {
     dot.className = 'dot scanning';
     wtxt.textContent = `Worker: Scanning ${w.current_agent || ''}...`;
@@ -963,11 +1083,45 @@ async function loadStats() {
     dot.className = 'dot scanning';
     wtxt.textContent = `Worker: Judging ${w.current_agent || ''}...`;
   } else if (w.last_heartbeat_at) {
-    dot.className = 'dot';
-    wtxt.textContent = `Worker: Active • ${fmtNum(t.llm_judged_sessions||0)} LLM-judged • ${fmtNum(t.rescued_sessions)} rescued`;
+    dot.className = qPending > 0 ? 'dot warn' : 'dot';
+    wtxt.textContent = qPending > 0
+      ? `Worker: Active • ${fmtNum(qPending)} queued • ${fmtNum(t.llm_judged_sessions||0)} judged`
+      : `Worker: Active • ${fmtNum(t.llm_judged_sessions||0)} LLM-judged • ${fmtNum(t.rescued_sessions)} rescued`;
   } else {
     dot.className = 'dot warn';
     wtxt.textContent = 'Worker: Initializing first scan...';
+  }
+
+  const qPop = document.getElementById('workerQueuePopover');
+  if (qPop) {
+    const modeLabel = (w.mode || 'idle').toUpperCase();
+    const nextScanStr = w.next_scan_at ? new Date(w.next_scan_at).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : '—';
+    const renderQRow = (it, isActive) => {
+      const hasId = Boolean(it.id);
+      const clickAttr = hasId ? `onclick="event.stopPropagation(); document.getElementById('workerPillWrap').classList.remove('open'); openSession('${encodeURIComponent(it.id)}')"` : '';
+      return `<div class="qp-item ${hasId ? 'clickable' : ''} ${isActive ? 'active-gpu' : ''}" ${clickAttr}>
+        <div style="min-width:0;flex:1 1 auto">
+          <div class="qp-title">${esc(it.title || it.id || 'Task')}</div>
+          <div class="qp-sub">${it.agent ? agentBadge(it.agent) + ' ' : ''}<span class="mono">${esc(it.project || '')}</span>${it.message_count ? ` • ${fmtNum(it.message_count)}m` : ''}${it.estimated_sft_tokens ? ` • ${fmtTokens(it.estimated_sft_tokens)} tok` : ''}</div>
+        </div>
+        <span class="badge" style="${isActive ? 'background:rgba(188,140,255,0.2);color:var(--purple)' : 'color:var(--muted)'}">${isActive ? 'ACTIVE' : 'QUEUED'}</span>
+      </div>`;
+    };
+
+    qPop.innerHTML = `
+      <div class="qp-head">
+        <div>
+          <strong style="color:var(--text)">Worker &amp; Judge Queue</strong>
+          <div style="font-size:11px;color:var(--muted)">Mode: <span class="mono" style="color:var(--accent)">${esc(modeLabel)}</span> • Next scan: <span class="mono">${esc(nextScanStr)}</span></div>
+        </div>
+        <span class="badge" style="background:rgba(88,166,255,0.14);color:var(--accent)">${fmtNum(qPending)} queued</span>
+      </div>
+      ${qActive.length ? `<div class="qp-sec">In Flight Now (${qActive.length})</div>${qActive.map(it => renderQRow(it, true)).join('')}` : ''}
+      ${qNext.length ? `<div class="qp-sec">Next Up in Queue (${fmtNum(qPending)} total)</div>${qNext.map(it => renderQRow(it, false)).join('')}` : (
+        !qActive.length ? `<div style="color:var(--green);padding:6px 2px">✓ Queue empty — all eligible trajectories scanned &amp; judged.</div>` : ''
+      )}
+      ${qPending > qNext.length ? `<div style="font-size:11px;color:var(--muted);text-align:center;margin-top:4px">+ ${fmtNum(qPending - qNext.length)} more waiting in queue</div>` : ''}
+    `;
   }
 
   const progBadge = document.getElementById('llmProgressBadge');
@@ -1187,6 +1341,10 @@ async function loadSessions(offset) {
       <td class="sc-date" style="color:var(--muted);font-size:12px">${esc((s.started_at || '').slice(0, 16).replace('T', ' '))}</td>
     </tr>
   `).join('') || '<tr><td colspan="9" style="color:var(--muted)">No matching trajectories.</td></tr>';
+  const stamp = document.getElementById('explorerLiveStamp');
+  if (stamp) {
+    stamp.textContent = '• Updated ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+  }
 }
 
 function pageSessions(dir) { loadSessions(currentOffset + dir * PAGE_LIMIT); }
@@ -1236,6 +1394,26 @@ async function togglePrivacyApproval(approved) {
   loadStats();
 }
 
+async function rejudgeActiveSession(btn) {
+  if (!activeSessionId) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Scanning All Chunks...';
+  try {
+    await fetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/judge`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: '{}'
+    });
+    await reloadDrawer();
+    loadSessions(currentOffset);
+    loadStats();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
 async function reloadDrawer() {
   if (!activeSessionId) return;
   const mode = document.getElementById('dMode').value;
@@ -1260,14 +1438,19 @@ async function reloadDrawer() {
           total_surrogates=${fmtNum(pa.total_redactions||0)} | assistant_secret_hits=${fmtNum(pa.assistant_secret_hits||0)}
           ${(pa.sensitive_files_read||[]).length ? ' | blanked_reads=' + esc(pa.sensitive_files_read.join(',')) : ''}
           ${(pa.sensitive_files_written||[]).length ? ' | sensitive_writes=' + esc(pa.sensitive_files_written.join(',')) : ''}
+          ${pa.pii_chunks_total ? ` | pii_chunks=${fmtNum(pa.pii_chunks_scanned||0)}/${fmtNum(pa.pii_chunks_total)}` : ''}
+          ${pa.llm_sensitive_domain ? ' | sensitive_domain=TRUE' : ''}
           ${s.llm_pii_clean === true ? ' | llm_pii=CLEAN' : (s.llm_pii_clean === false ? ' | llm_pii=FLAGGED' : '')}
         </span>
       </div>
-      ${s.privacy_quarantine ? (
-        s.privacy_approved
-          ? `<button onclick="togglePrivacyApproval(false)">Move Back to Quarantine</button>`
-          : `<button class="primary" onclick="togglePrivacyApproval(true)">Approve for SFT Export</button>`
-      ) : ''}
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button onclick="rejudgeActiveSession(this)" style="border-color:var(--purple);color:var(--purple)">Re-Judge &amp; Scan All Chunks</button>
+        ${s.privacy_quarantine ? (
+          s.privacy_approved
+            ? `<button onclick="togglePrivacyApproval(false)">Move Back to Quarantine</button>`
+            : `<button class="primary" onclick="togglePrivacyApproval(true)">Approve for SFT Export</button>`
+        ) : ''}
+      </div>
     </div>
     ${llmSpans.length ? `<div style="margin-top:6px;color:var(--accent);font-size:12px">✓ Auto-scrubbed by Local LLM: ${llmSpans.map(x => `<span class="mono">${esc(x.category)}→"${esc(x.surrogate)}" (${x.occurrences}x)</span>`).join(', ')}</div>` : ''}
     ${piiFindings.length ? `<div style="margin-top:6px;color:var(--red);font-size:12px">LLM PII Findings: ${esc(piiFindings.join(' • '))}</div>` : ''}
@@ -1311,6 +1494,7 @@ function getBuilderFilters() {
     min_tool_calls: Number(document.getElementById('exMinTools').value || 0),
     exclude_quarantined: document.getElementById('exExcludeQuarantined').checked,
     exclude_local_models: document.getElementById('exFrontierOnly').checked,
+    exclude_non_coding: true,
     include_subagents: document.getElementById('exIncludeSub').checked,
     has_verification: document.getElementById('exVerifOnly').checked ? true : undefined,
   };
@@ -1327,6 +1511,7 @@ async function previewExportCount() {
     min_tool_calls: f.min_tool_calls,
     exclude_quarantined: f.exclude_quarantined ? '1' : '0',
     exclude_local_models: f.exclude_local_models ? '1' : '0',
+    exclude_non_coding: '1',
     include_subagents: f.include_subagents ? '1' : '0',
     has_verification: f.has_verification ? '1' : '0',
   });
@@ -1468,8 +1653,50 @@ curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=va
   }
 }
 
+// Close touch-opened queue popover when tapping outside
+document.addEventListener('click', e => {
+  const wrap = document.getElementById('workerPillWrap');
+  if (wrap && !wrap.contains(e.target)) wrap.classList.remove('open');
+});
+
 loadStats();
-setInterval(loadStats, 15000);
+(async function initSslBadge() {
+  try {
+    const r = await fetch('/api/ssl/status');
+    if (!r.ok) return;
+    const d = await r.json();
+    const box = document.getElementById('sslHeaderBadge');
+    if (!box || !d.https_available) return;
+    const caLink = d.has_local_ca
+      ? `<a href="/api/ssl/ca.crt" class="badge" style="text-decoration:none;color:var(--muted)" title="Download Root CA certificate to trust HTTPS on Mac, iPhone, or Tailscale devices without browser warnings">CA Cert</a>`
+      : '';
+    if (window.location.protocol === 'https:' || d.is_tls_request) {
+      box.innerHTML = `<span class="badge b-clean">HTTPS</span>${caLink}`;
+    } else {
+      const httpsUrl = 'https://' + window.location.host + window.location.pathname + window.location.search;
+      box.innerHTML = `<a href="${esc(httpsUrl)}" class="badge" style="text-decoration:none;background:rgba(88,166,255,0.15);color:var(--accent)" title="Switch to encrypted TLS/HTTPS on this port">Use HTTPS</a>${caLink}`;
+    }
+  } catch (_e) {}
+})();
+let _autoPollInFlight = false;
+setInterval(async () => {
+  if (_autoPollInFlight || document.visibilityState === 'hidden') return;
+  _autoPollInFlight = true;
+  try {
+    await loadStats();
+    const explorerVisible = !document.getElementById('tab-explorer').classList.contains('hidden');
+    const autoChk = document.getElementById('explorerAutoRefresh');
+    const activeEl = document.activeElement;
+    const isTypingQuery = activeEl && activeEl.id === 'fQuery';
+    if (explorerVisible && (!autoChk || autoChk.checked) && !isTypingQuery) {
+      await loadSessions(currentOffset);
+    }
+  } catch (_e) {
+    // ignore transient poll hiccup
+  } finally {
+    _autoPollInFlight = false;
+  }
+}, 8000);
 
 function setEndpointPreset(url) {
   document.getElementById('llmBaseUrl').value = url;
@@ -1654,6 +1881,32 @@ async function triggerAutoScrub(btn) {
     await waitForWorkerCycleAndRefresh(startCycles, txt => { btn.textContent = txt; });
   } catch (err) {
     alert('Auto-scrub error: ' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function triggerFullPrivacyRescan(btn) {
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Starting Background Rescan...';
+  try {
+    const r = await fetch('/api/privacy/rescan-all', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: '{}',
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Full privacy rescan failed');
+    showLlmBanner(
+      `<span style="color:var(--green)">✓ Full-corpus Presidio + Chunked LLM Privacy Rescan started in background! ` +
+      `Hover over the top-right <strong>Worker Pill</strong> to watch live progress and queued trajectories.</span>`,
+      false
+    );
+    setTimeout(loadStats, 1000);
+  } catch (err) {
+    showLlmBanner(`<span style="color:var(--red)">Full privacy rescan error: ${esc(err.message)}</span>`, true);
   } finally {
     btn.disabled = false;
     btn.textContent = orig;
