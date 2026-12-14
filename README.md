@@ -23,7 +23,6 @@ open http://127.0.0.1:8430
    - Stores normalized multi-turn trajectories in TOAST-compressed `JSONB` (handling 150+ MB agent sessions cleanly without BSON size caps) with `GIN` indexes on tools/metadata and full-text search.
 2. **`agent-trace-worker` (`src/worker.py`):**
    - Dedicated background collector (`SCAN_INTERVAL_SEC=3600` = 1h by default; adjustable live in the Web UI, plus `<1s` Postgres `LISTEN/NOTIFY` wakeups via `POST /api/wake` or `hooks/notify-collector.sh`).
-   - Kilo Code is read from `kilo.db` in `$XDG_DATA_HOME/kilo`, falling back to `~/.local/share/kilo` on macOS, Linux and Windows, the same rule Kilo itself uses.
    - **Never-Delete Retention & Mount-Drop Guard:** When any CLI deletes or rotates old transcripts on disk, Postgres marks `source_deleted = TRUE` (**Rescued**) and preserves 100% of the archived conversation (with a VirtioFS empty-mount safety check so transient macOS sleep/wake mount blips never trigger false tombstones).
    - **Monotonic & Mid-Stream Growth Protection:** Truncated files never overwrite richer stored trajectories, while mid-stream response completions (same turn count, more tokens) automatically update and re-queue for LLM judging.
    - **Automatic Rolling Disaster-Recovery Snapshots:** Writes atomic gzipped JSONL snapshots (`./exports/_archive_backup/sessions-latest.jsonl.gz` + 7 daily rolling snapshots) on the host filesystem so rescued trajectories and LLM judgments survive even if the Docker DB volume is ever wiped.
@@ -41,7 +40,7 @@ open http://127.0.0.1:8430
 
 Raw CLI logs across 7 different agents have incompatible event schemas, missing tool JSON Schemas, orphaned tool calls, and 100k+ char terminal dumps. The **SFT Dataset Builder** runs a 6-stage preparation pipeline whenever an export is triggered from the Web UI or `POST /api/export`:
 
-1. **Multi-Agent Normalization:** Unifies Claude Code (+ `subagents/`), Codex (+ `state_*.sqlite` metadata), OpenCode (`opencode.db` v1 & v2), Kilo Code (`kilo.db`, an OpenCode fork; its `credential` table is never read), OMP, Antigravity, and GitHub Copilot CLI into canonical OpenAI `messages` (`system` → `user` → `assistant` → `tool`).
+1. **Multi-Agent Normalization:** Unifies Claude Code (+ `subagents/`), Codex (+ `state_*.sqlite` metadata), OpenCode (`opencode.db` v1 & v2), Kilo Code (`kilo.db`), OMP, Antigravity, and GitHub Copilot CLI into canonical OpenAI `messages` (`system` → `user` → `assistant` → `tool`).
 2. **OpenAI Tool-Schema Synthesis (`synthesize_tool_schemas`):** Reconstructs valid `type: "function"` JSON Schemas for every tool invoked in the trajectory so HuggingFace / vLLM / SGLang / MLX `apply_chat_template(..., tools=record["tools"])` renders tool declarations accurately.
 3. **Strict Call/Result Pairing (`normalize_call_result_pairing`):** Guarantees every `assistant.tool_calls[i].id` is followed in exact order by a matching `role: "tool"` message with valid JSON object `arguments` (dropping trailing aborted calls or orphaned tool outputs that crash strict chat templates).
 4. **Smart Context Budgeting (`sanitize_and_cap_messages`):** Strips base64 `data:` URIs, `<svg>` blocks, and binary noise, then smart-truncates oversized tool outputs (**35% head + middle `error/traceback/fail` lines + 25% tail**) scaled proportionally to `student_context` (`16k` / `32k` / `64k` / `128k`).
