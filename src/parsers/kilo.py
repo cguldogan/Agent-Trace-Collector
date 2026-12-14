@@ -1,13 +1,7 @@
 """Kilo Code (`~/.local/share/kilo/kilo.db`) SQLite parser.
 
-Kilo Code is an OpenCode fork with the same session/message/part schema (column order differs, which is
-irrelevant because rows are read by name). The CLI and its v7+ VS Code / JetBrains extensions keep
-everything in `kilo.db` under `$XDG_DATA_HOME/kilo`, i.e. `~/.local/share/kilo` on macOS and Linux and
-`%USERPROFILE%\\.local\\share\\kilo` on Windows.
-
-Sessions get their own `kilo:<ses_id>` namespace so they never collide with `opencode:<ses_id>` rows.
-The OpenCode reader's SQLite authorizer keeps Kilo's `credential` (plaintext provider keys) and
-`kilo_board*` tables unreadable.
+Kilo Code is an OpenCode fork with the same schema, so this reuses the OpenCode reader and
+stores sessions under their own `kilo:<ses_id>` namespace.
 """
 
 from __future__ import annotations

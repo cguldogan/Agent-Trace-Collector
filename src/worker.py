@@ -48,8 +48,6 @@ def default_trace_roots() -> Dict[str, str]:
         "omp": os.environ.get("OMP_DIR", os.path.join(home, ".omp")),
         "antigravity": os.environ.get("ANTIGRAVITY_DIR", os.path.join(home, ".gemini", "antigravity-cli", "brain")),
         "copilot-cli": os.environ.get("COPILOT_DIR", os.path.join(home, ".copilot")),
-        # Kilo Code CLI (and its v7+ IDE extensions): $XDG_DATA_HOME/kilo, i.e. ~/.local/share/kilo on
-        # macOS, Linux and Windows (%USERPROFILE%\.local\share\kilo).
         "kilo": os.environ.get("KILO_DIR")
         or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"), "kilo"),
     }
@@ -63,7 +61,6 @@ FILE_AGENTS: List[Tuple[str, Callable[[str], List[str]], Callable[[str], List[No
     ("copilot-cli", discover_copilot_files, parse_copilot_file),
 ]
 
-# SQLite-backed agents: (agent, signature_fn(root) -> (db_path, mtime_ns, size) | None, parse_fn(root)).
 SQLITE_AGENTS: List[Tuple[str, Callable[[str], Optional[Tuple[str, int, int]]], Callable[[str], List[NormalizedSession]]]] = [
     ("opencode", get_opencode_signature, parse_opencode_db),
     ("kilo", get_kilo_signature, parse_kilo_db),
