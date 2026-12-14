@@ -54,7 +54,7 @@ services:
       - ${HOME}/.gemini/antigravity-cli/brain:/traces/antigravity:ro
       - ${HOME}/.copilot:/traces/copilot:ro
       # Kilo Code keeps kilo.db in $XDG_DATA_HOME/kilo (default ~/.local/share/kilo on macOS/Linux/Windows).
-      - ${KILO_HOST_DIR:-${HOME}/.local/share/kilo}:/traces/kilo:ro
+      - ${KILO_HOST_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/kilo}:/traces/kilo:ro
       - ${CORPUS_RESULTS_DIR:-./exports}:/traces/corpus_meta:ro
       - ./exports:/app/exports
     healthcheck:
