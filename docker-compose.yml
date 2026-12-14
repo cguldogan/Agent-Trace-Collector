@@ -43,7 +43,7 @@ services:
       OMP_DIR: /traces/omp
       ANTIGRAVITY_DIR: /traces/antigravity
       COPILOT_DIR: /traces/copilot
-      KILO_DIR: /traces/xdg-data/kilo
+      KILO_DIR: /traces/kilo
       CORPUS_RESULTS_FILE: /traces/corpus_meta/corpus-results.jsonl
       EXPORTS_DIR: /app/exports
     volumes:
@@ -53,9 +53,7 @@ services:
       - ${HOME}/.omp:/traces/omp:ro
       - ${HOME}/.gemini/antigravity-cli/brain:/traces/antigravity:ro
       - ${HOME}/.copilot:/traces/copilot:ro
-      # Kilo Code keeps kilo.db in $XDG_DATA_HOME/kilo (default ~/.local/share/kilo on macOS/Linux/Windows).
-      # The parent is mounted so Docker never creates a root-owned kilo/ folder that Kilo could not write to later.
-      - ${XDG_DATA_HOME:-${HOME}/.local/share}:/traces/xdg-data:ro
+      - ${XDG_DATA_HOME:-${HOME}/.local/share}/kilo:/traces/kilo:ro
       - ${CORPUS_RESULTS_DIR:-./exports}:/traces/corpus_meta:ro
       - ./exports:/app/exports
     healthcheck:
