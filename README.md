@@ -23,7 +23,7 @@ open http://127.0.0.1:8430
    - Stores normalized multi-turn trajectories in TOAST-compressed `JSONB` (handling 150+ MB agent sessions cleanly without BSON size caps) with `GIN` indexes on tools/metadata and full-text search.
 2. **`agent-trace-worker` (`src/worker.py`):**
    - Dedicated background collector (`SCAN_INTERVAL_SEC=3600` = 1h by default; adjustable live in the Web UI, plus `<1s` Postgres `LISTEN/NOTIFY` wakeups via `POST /api/wake` or `hooks/notify-collector.sh`).
-   - Kilo Code is read from `kilo.db` in `$XDG_DATA_HOME/kilo` (`~/.local/share/kilo` on macOS, Linux and Windows); set `KILO_HOST_DIR` in `.env` if yours lives elsewhere.
+   - Kilo Code is read from `kilo.db` in `$XDG_DATA_HOME/kilo`, falling back to `~/.local/share/kilo` on macOS, Linux and Windows, the same rule Kilo itself uses.
    - **Never-Delete Retention & Mount-Drop Guard:** When any CLI deletes or rotates old transcripts on disk, Postgres marks `source_deleted = TRUE` (**Rescued**) and preserves 100% of the archived conversation (with a VirtioFS empty-mount safety check so transient macOS sleep/wake mount blips never trigger false tombstones).
    - **Monotonic & Mid-Stream Growth Protection:** Truncated files never overwrite richer stored trajectories, while mid-stream response completions (same turn count, more tokens) automatically update and re-queue for LLM judging.
    - **Automatic Rolling Disaster-Recovery Snapshots:** Writes atomic gzipped JSONL snapshots (`./exports/_archive_backup/sessions-latest.jsonl.gz` + 7 daily rolling snapshots) on the host filesystem so rescued trajectories and LLM judgments survive even if the Docker DB volume is ever wiped.
