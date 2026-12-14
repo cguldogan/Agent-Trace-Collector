@@ -14,7 +14,6 @@ open http://127.0.0.1:8430
 
 - **Web UI & REST API:** `http://127.0.0.1:8430` (or across your Tailnet via `http://<tailscale-ip>:8430` when `BIND_HOST=0.0.0.0` in `.env`)
 - **PostgreSQL 16:** `postgresql://traces:<POSTGRES_PASSWORD>@127.0.0.1:5433/agent_traces` (always bound strictly to `127.0.0.1`)
-- **Kilo Code:** the CLI and its v7+ VS Code / JetBrains extensions keep every session in `kilo.db` under `$XDG_DATA_HOME/kilo`, which is `~/.local/share/kilo` on macOS, Linux and Windows (`%USERPROFILE%\.local\share\kilo`). Compose mounts that folder read-only; set `KILO_HOST_DIR` in `.env` if yours differs. Sessions are stored as `kilo:<ses_id>`, separate from OpenCode, and a SQLite authorizer only allows the conversation tables to be read, so Kilo's `credential` table (plaintext provider keys) is never queried.
 
 ---
 
@@ -24,6 +23,7 @@ open http://127.0.0.1:8430
    - Stores normalized multi-turn trajectories in TOAST-compressed `JSONB` (handling 150+ MB agent sessions cleanly without BSON size caps) with `GIN` indexes on tools/metadata and full-text search.
 2. **`agent-trace-worker` (`src/worker.py`):**
    - Dedicated background collector (`SCAN_INTERVAL_SEC=3600` = 1h by default; adjustable live in the Web UI, plus `<1s` Postgres `LISTEN/NOTIFY` wakeups via `POST /api/wake` or `hooks/notify-collector.sh`).
+   - Kilo Code is read from `kilo.db` in `$XDG_DATA_HOME/kilo` (`~/.local/share/kilo` on macOS, Linux and Windows); set `KILO_HOST_DIR` in `.env` if yours lives elsewhere.
    - **Never-Delete Retention & Mount-Drop Guard:** When any CLI deletes or rotates old transcripts on disk, Postgres marks `source_deleted = TRUE` (**Rescued**) and preserves 100% of the archived conversation (with a VirtioFS empty-mount safety check so transient macOS sleep/wake mount blips never trigger false tombstones).
    - **Monotonic & Mid-Stream Growth Protection:** Truncated files never overwrite richer stored trajectories, while mid-stream response completions (same turn count, more tokens) automatically update and re-queue for LLM judging.
    - **Automatic Rolling Disaster-Recovery Snapshots:** Writes atomic gzipped JSONL snapshots (`./exports/_archive_backup/sessions-latest.jsonl.gz` + 7 daily rolling snapshots) on the host filesystem so rescued trajectories and LLM judgments survive even if the Docker DB volume is ever wiped.
