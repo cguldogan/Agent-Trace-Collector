@@ -163,6 +163,17 @@ def run_scan_cycle(
             continue
 
         log.info("%s: %d changed/new file(s) to ingest (%d unchanged skipped)", agent_name, len(to_parse), total_files_skipped)
+        store.update_heartbeat(
+            scan_interval_sec=interval_sec,
+            mode="scanning",
+            current_agent=f"{agent_name} (0/{len(to_parse)})",
+            active_items=[{
+                "id": "",
+                "agent": agent_name,
+                "project": f"{len(to_parse)} changed file(s)",
+                "title": f"Ingesting {agent_name} logs...",
+            }],
+        )
 
         with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
             future_map = {
@@ -293,8 +304,9 @@ def run_scan_cycle(
     }
 
 
-def run_llm_judge_batch(store: Any, force_run: bool = False) -> Dict[str, int]:
-    """Run configured local LLM Quality Judge + Semantic PII Auditor in parallel streams."""
+def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool = False) -> Dict[str, int]:
+    """Run configured local LLM Quality Judge + Semantic PII Auditor in parallel streams.
+    When `drain_backlog=True`, continues draining batches until all queued sessions are evaluated."""
     if not hasattr(store, "get_llm_config"):
         return {"scored": 0, "failed": 0}
     cfg = store.get_llm_config(mask_secret=False)
@@ -304,71 +316,128 @@ def run_llm_judge_batch(store: Any, force_run: bool = False) -> Dict[str, int]:
         return {"scored": 0, "failed": 0}
 
     interval_sec = store.get_scan_interval(int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
-    pending = store.fetch_unjudged_sessions(
-        limit=int(cfg.get("batch_size") or 25),
-        target_model=str(cfg.get("model")),
-        rejudge_outdated=bool(cfg.get("rejudge_outdated_models", False)),
-        include_subagents=bool(cfg.get("include_subagents", False)),
-    )
-    if not pending:
-        return {"scored": 0, "failed": 0}
+    batch_limit = int(cfg.get("batch_size") or 25)
+    target_model = str(cfg.get("model"))
+    rejudge_outdated = bool(cfg.get("rejudge_outdated_models", False))
+    include_subagents = bool(cfg.get("include_subagents", False))
 
     client = JudgeClient.from_config(cfg)
     workers = max(1, min(8, int(cfg.get("concurrency") or 2)))
     quarantine_on_pii = bool(cfg.get("quarantine_on_llm_pii", True))
     auto_scrub_pii = bool(cfg.get("auto_scrub_pii", True))
-    model_label = str(cfg.get("model"))
+    model_label = target_model
 
-    log.info("LLM judge (%s): scoring %d trajectory(ies) with concurrency=%d", model_label, len(pending), workers)
-    store.update_heartbeat(
-        scan_interval_sec=interval_sec,
-        mode="judging",
-        current_agent=f"{model_label} (0/{len(pending)})",
-    )
+    total_scored = 0
+    total_failed = 0
+    attempted_ids: Set[str] = set()
+    max_rounds = 40 if drain_backlog else 1
 
-    scored = 0
-    failed = 0
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {
-            pool.submit(
-                client.judge_messages,
-                row["messages"],
-                int(row.get("tool_error_count") or 0),
-            ): row["id"]
-            for row in pending
-        }
-        done = 0
-        for fut in as_completed(futs):
-            sid = futs[fut]
-            done += 1
-            try:
-                verdict = fut.result()
-                if verdict:
-                    store.save_llm_verdict(
-                        sid,
-                        verdict,
-                        judge_model=model_label,
-                        quarantine_on_pii=quarantine_on_pii,
-                        auto_scrub_pii=auto_scrub_pii,
-                    )
-                    scored += 1
-                else:
-                    failed += 1
-            except Exception as exc:
-                log.warning("LLM judge error for %s: %s", sid, exc)
-                failed += 1
+    for _round in range(max_rounds):
+        pending = [
+            r for r in store.fetch_unjudged_sessions(
+                limit=batch_limit,
+                target_model=target_model,
+                rejudge_outdated=rejudge_outdated,
+                include_subagents=include_subagents,
+            )
+            if r["id"] not in attempted_ids
+        ]
+        if not pending:
+            break
 
+        total_remaining = (
+            store.count_pending_llm_sessions(
+                target_model=target_model,
+                rejudge_outdated=rejudge_outdated,
+                include_subagents=include_subagents,
+            )
+            if hasattr(store, "count_pending_llm_sessions")
+            else len(pending)
+        )
+        log.info(
+            "LLM judge (%s): scoring batch of %d (remaining=%d) with concurrency=%d",
+            model_label,
+            len(pending),
+            total_remaining,
+            workers,
+        )
+        store.update_heartbeat(
+            scan_interval_sec=interval_sec,
+            mode="judging",
+            current_agent=f"{model_label} (0/{total_remaining})",
+        )
+
+        import threading
+
+        active_lock = threading.Lock()
+        active_map: Dict[str, Dict[str, Any]] = {}
+        done_in_batch = 0
+
+        def _judge_row(r: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            sid_local = r["id"]
+            with active_lock:
+                active_map[sid_local] = {
+                    "id": sid_local,
+                    "agent": r.get("agent") or "",
+                    "project": r.get("project") or "",
+                    "title": (r.get("title") or sid_local)[:90],
+                    "primary_model": r.get("primary_model") or "",
+                    "message_count": len(r.get("messages") or []),
+                }
+                snap = list(active_map.values())
             store.update_heartbeat(
                 scan_interval_sec=interval_sec,
                 mode="judging",
-                current_agent=f"{model_label} ({done}/{len(pending)})",
+                current_agent=f"{model_label} ({done_in_batch}/{total_remaining})",
+                active_items=snap,
             )
+            try:
+                return client.judge_messages(
+                    r["messages"],
+                    int(r.get("tool_error_count") or 0),
+                )
+            finally:
+                with active_lock:
+                    active_map.pop(sid_local, None)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_judge_row, row): row["id"] for row in pending}
+            for fut in as_completed(futs):
+                sid = futs[fut]
+                attempted_ids.add(sid)
+                done_in_batch += 1
+                try:
+                    verdict = fut.result()
+                    if verdict:
+                        store.save_llm_verdict(
+                            sid,
+                            verdict,
+                            judge_model=model_label,
+                            quarantine_on_pii=quarantine_on_pii,
+                            auto_scrub_pii=auto_scrub_pii,
+                        )
+                        total_scored += 1
+                    else:
+                        total_failed += 1
+                except Exception as exc:
+                    log.warning("LLM judge error for %s: %s", sid, exc)
+                    total_failed += 1
+
+                with active_lock:
+                    snap_after = list(active_map.values())
+                store.update_heartbeat(
+                    scan_interval_sec=interval_sec,
+                    mode="judging",
+                    current_agent=f"{model_label} ({done_in_batch}/{total_remaining})",
+                    active_items=snap_after,
+                )
 
     store.update_heartbeat(scan_interval_sec=interval_sec, mode="idle", current_agent=None)
-    log.info("LLM judge batch complete: scored=%d failed=%d", scored, failed)
-    if scored > 0:
+    if total_scored > 0 or total_failed > 0:
+        log.info("LLM judge batch complete: scored=%d failed=%d", total_scored, total_failed)
+    if total_scored > 0:
         maybe_run_archive_backup(store, force=True)
-    return {"scored": scored, "failed": failed}
+    return {"scored": total_scored, "failed": total_failed}
 
 
 def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
@@ -394,7 +463,12 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
     for row in rows:
         priv = (row.get("metadata") or {}).get("privacy") or {}
         sens_written = bool(priv.get("sensitive_files_written"))
-        fin_or_mail = bool(priv.get("financial_records_detected") or priv.get("personal_mail_detected"))
+        fin_or_mail = bool(
+            priv.get("financial_records_detected")
+            or priv.get("personal_mail_detected")
+            or priv.get("llm_sensitive_domain")
+            or row.get("task_type") == "non_coding"
+        )
         asst_turns = int(row.get("assistant_turn_count") or 1)
         asst_hits = int(priv.get("assistant_secret_hits") or 0)
         asst_sec_turns = int(priv.get("assistant_secret_turns") or (1 if asst_hits > 0 else 0))
@@ -526,7 +600,7 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                         if payload == "force_scan":
                             force_next = True
                             wake_for_scan = True
-                        elif payload == "run_llm_judge":
+                        elif payload in ("run_llm_judge", "rescan_privacy_all"):
                             wake_for_judge_only = True
                         elif payload == "auto_scrub_quarantined":
                             wake_for_autoscrub = True
@@ -555,7 +629,7 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                         )
                     if wake_for_judge_only:
                         try:
-                            run_llm_judge_batch(store, force_run=True)
+                            run_llm_judge_batch(store, force_run=True, drain_backlog=True)
                         except Exception as jexc:
                             log.warning("on-demand judge batch failed: %s", jexc)
                         store.update_heartbeat(

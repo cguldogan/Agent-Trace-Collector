@@ -82,8 +82,10 @@ services:
       LLM_MODEL: ${LLM_MODEL:-GLM-5.3-Flash-EXL3}
       PORT: 8430
       EXPORTS_DIR: /app/exports
+      CERTS_DIR: /app/certs
     volumes:
       - ./exports:/app/exports
+      - ./certs:/app/certs
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8430/healthz')"]
       interval: 30s

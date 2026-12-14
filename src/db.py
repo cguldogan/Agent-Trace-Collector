@@ -8,9 +8,13 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from .curation import JUDGE_SYSTEM
+from .curation import JUDGE_SYSTEM, LEGACY_JUDGE_SYSTEM_V1
 from .parsers import NormalizedSession
-from .privacy import apply_llm_pii_replacements, scrub_strings_with_replacements
+from .privacy import (
+    SessionPrivacyFirewall,
+    apply_llm_pii_replacements,
+    scrub_strings_with_replacements,
+)
 
 LOCAL_STUDENT_MODEL_PATTERNS: Tuple[str, ...] = (
     "%glm%",
@@ -153,6 +157,7 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_type TEXT;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS difficulty TEXT;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS llm_pii_clean BOOLEAN;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS llm_pii_findings JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE worker_heartbeats ADD COLUMN IF NOT EXISTS active_items JSONB NOT NULL DEFAULT '[]'::jsonb;
 """
 
 
@@ -186,7 +191,10 @@ def mask_llm_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     else:
         out["api_key_preview"] = "(none)"
     out["api_key"] = ""
-    out["system_prompt"] = str(out.get("system_prompt") or "").strip() or JUDGE_SYSTEM
+    raw_sp = str(out.get("system_prompt") or "").strip()
+    if not raw_sp or raw_sp == LEGACY_JUDGE_SYSTEM_V1:
+        raw_sp = JUDGE_SYSTEM
+    out["system_prompt"] = raw_sp
     out["default_system_prompt"] = JUDGE_SYSTEM
     out["is_custom_prompt"] = out["system_prompt"] != JUDGE_SYSTEM
     return out
@@ -244,6 +252,8 @@ class PostgresTraceStore:
             ).fetchone()
             if row and isinstance(row["value"], dict):
                 cfg.update(row["value"])
+        if str(cfg.get("system_prompt") or "").strip() == LEGACY_JUDGE_SYSTEM_V1:
+            cfg["system_prompt"] = JUDGE_SYSTEM
         return mask_llm_config(cfg) if mask_secret else cfg
 
     def set_llm_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
@@ -559,6 +569,7 @@ class PostgresTraceStore:
         next_scan_at: Optional[datetime] = None,
         mode: str = "idle",
         current_agent: Optional[str] = None,
+        active_items: Optional[Sequence[Dict[str, Any]]] = None,
         cycles_delta: int = 0,
         files_ingested_delta: int = 0,
         sessions_upserted_delta: int = 0,
@@ -566,16 +577,24 @@ class PostgresTraceStore:
         last_cycle_ms: Optional[int] = None,
         last_error: Optional[str] = None,
     ) -> None:
+        effective_items: List[Dict[str, Any]]
+        if active_items is not None:
+            effective_items = list(active_items)
+        elif mode == "idle":
+            effective_items = []
+        else:
+            effective_items = None  # type: ignore[assignment]
+
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO worker_heartbeats (
                     worker_id, started_at, last_heartbeat_at, scan_interval_sec, next_scan_at,
-                    mode, current_agent, cycles_completed, files_ingested, sessions_upserted,
+                    mode, current_agent, active_items, cycles_completed, files_ingested, sessions_upserted,
                     files_rescued, last_cycle_ms, last_error
                 ) VALUES (
                     %s, NOW(), NOW(), %s, %s,
-                    %s, %s, %s, %s, %s,
+                    %s, %s, COALESCE(%s, '[]'::jsonb), %s, %s, %s,
                     %s, COALESCE(%s, 0), %s
                 )
                 ON CONFLICT (worker_id) DO UPDATE SET
@@ -584,6 +603,7 @@ class PostgresTraceStore:
                     next_scan_at = COALESCE(EXCLUDED.next_scan_at, worker_heartbeats.next_scan_at),
                     mode = EXCLUDED.mode,
                     current_agent = EXCLUDED.current_agent,
+                    active_items = COALESCE(%s, worker_heartbeats.active_items),
                     cycles_completed = worker_heartbeats.cycles_completed + %s,
                     files_ingested = worker_heartbeats.files_ingested + %s,
                     sessions_upserted = worker_heartbeats.sessions_upserted + %s,
@@ -597,12 +617,14 @@ class PostgresTraceStore:
                     next_scan_at,
                     mode,
                     current_agent,
+                    self._Jsonb(effective_items) if effective_items is not None else None,
                     cycles_delta,
                     files_ingested_delta,
                     sessions_upserted_delta,
                     files_rescued_delta,
                     last_cycle_ms,
                     last_error,
+                    self._Jsonb(effective_items) if effective_items is not None else None,
                     cycles_delta,
                     files_ingested_delta,
                     sessions_upserted_delta,
@@ -672,6 +694,8 @@ class PostgresTraceStore:
         if task_type and task_type != "all":
             clauses.append("task_type = %s")
             params.append(str(task_type))
+        elif filters.get("exclude_non_coding", False):
+            clauses.append("COALESCE(task_type, '') <> 'non_coding'")
 
         if not filters.get("include_subagents", False):
             clauses.append("is_subagent = FALSE")
@@ -748,7 +772,11 @@ class PostgresTraceStore:
         }
 
     def fetch_sessions_for_export(self, filters: Dict[str, Any], limit: int = 50000) -> List[Dict[str, Any]]:
-        export_filters = {**filters, "exclude_quarantined": filters.get("exclude_quarantined", True)}
+        export_filters = {
+            **filters,
+            "exclude_quarantined": filters.get("exclude_quarantined", True),
+            "exclude_non_coding": filters.get("exclude_non_coding", True),
+        }
         where_sql, params = self._build_session_where(export_filters)
         with self.connect() as conn:
             return conn.execute(
@@ -792,10 +820,10 @@ class PostgresTraceStore:
         if not include_subagents:
             clauses.append("is_subagent = FALSE")
         if rejudge_outdated and target_model:
-            clauses.append("(llm_score IS NULL OR judged_by_model IS DISTINCT FROM %s)")
+            clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan' OR judged_by_model IS DISTINCT FROM %s)")
             params.append(target_model)
         else:
-            clauses.append("llm_score IS NULL")
+            clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan')")
         params.append(int(limit))
         where_sql = " AND ".join(clauses)
         with self.connect() as conn:
@@ -804,18 +832,172 @@ class PostgresTraceStore:
                 SELECT id, agent, primary_model, project, title, tool_error_count, messages, metadata
                 FROM sessions
                 WHERE {where_sql}
-                ORDER BY COALESCE(started_at, ingested_at) DESC
+                ORDER BY (COALESCE(judged_by_model, '') = 'pending_privacy_rescan') DESC,
+                         COALESCE(estimated_sft_tokens, 0) ASC,
+                         COALESCE(started_at, ingested_at) DESC
                 LIMIT %s
                 """,
                 params,
             ).fetchall()
+
+    def count_pending_llm_sessions(self, *, target_model: str = "", rejudge_outdated: bool = False, include_subagents: bool = False) -> int:
+        clauses = ["1=1"]
+        params: List[Any] = []
+        if not include_subagents:
+            clauses.append("is_subagent = FALSE")
+        if rejudge_outdated and target_model:
+            clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan' OR judged_by_model IS DISTINCT FROM %s)")
+            params.append(target_model)
+        else:
+            clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan')")
+        with self.connect() as conn:
+            r = conn.execute(f"SELECT COUNT(*) AS c FROM sessions WHERE {' AND '.join(clauses)}", params).fetchone()
+            return int((r or {}).get("c") or 0)
+
+    def rescrub_all_stored_sessions(
+        self,
+        *,
+        queue_llm_rejudge: bool = True,
+        force_rejudge_all: bool = False,
+        include_subagents: bool = False,
+    ) -> Dict[str, int]:
+        """Re-run the deterministic Presidio/surrogate firewall across ALL stored PostgreSQL sessions
+        (including `source_deleted = TRUE` rescued archives) and queue eligible sessions for the
+        2-pass Chunked LLM PII & Sensitive-Domain Scanner."""
+        scanned = 0
+        modified = 0
+        new_redactions = 0
+        newly_quarantined = 0
+        queued_llm = 0
+
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, cwd, title, project, is_subagent, judged_by_model,
+                       privacy_quarantine, privacy_risk, messages, metadata
+                FROM sessions
+                ORDER BY id
+                """
+            ).fetchall()
+
+            with conn.cursor() as cur:
+                for row in rows:
+                    scanned += 1
+                    sid = row["id"]
+                    fw = SessionPrivacyFirewall(session_id=sid, cwd=row.get("cwd") or None)
+                    orig_msgs = row["messages"] or []
+                    orig_title = row["title"] or ""
+                    orig_proj = row["project"] or ""
+
+                    new_msgs = fw.scrub_messages(orig_msgs)
+                    new_title = fw.scrub_text(orig_title)
+                    new_proj = fw.scrub_text(orig_proj)
+                    delta_red = sum(fw.audit.counts.values())
+
+                    meta = dict(row["metadata"] or {})
+                    priv = dict(meta.get("privacy") or {})
+                    prev_counts = dict(priv.get("redaction_counts") or {})
+                    if delta_red > 0:
+                        for k, v in fw.audit.counts.items():
+                            prev_counts[k] = int(prev_counts.get(k) or 0) + int(v)
+                        priv["redaction_counts"] = dict(sorted(prev_counts.items()))
+                        priv["total_redactions"] = int(priv.get("total_redactions") or 0) + delta_red
+
+                    if fw.audit.financial_records_detected:
+                        priv["financial_records_detected"] = True
+                    if fw.audit.personal_mail_detected:
+                        priv["personal_mail_detected"] = True
+                    if fw.audit.sensitive_files_read:
+                        priv["sensitive_files_read"] = sorted(
+                            set(priv.get("sensitive_files_read") or []) | set(fw.audit.sensitive_files_read)
+                        )
+                    if fw.audit.sensitive_files_written:
+                        priv["sensitive_files_written"] = sorted(
+                            set(priv.get("sensitive_files_written") or []) | set(fw.audit.sensitive_files_written)
+                        )
+
+                    was_quarantined = bool(row["privacy_quarantine"])
+                    must_q = bool(
+                        was_quarantined
+                        or fw.audit.privacy_quarantine
+                        or priv.get("financial_records_detected")
+                        or priv.get("personal_mail_detected")
+                        or priv.get("llm_sensitive_domain")
+                    )
+                    if must_q and not was_quarantined:
+                        newly_quarantined += 1
+
+                    if must_q:
+                        new_risk = "quarantined"
+                    elif row["privacy_risk"] == "scrubbed" or int(priv.get("total_redactions") or 0) > 0 or priv.get("llm_scrubbed_spans"):
+                        new_risk = "scrubbed"
+                    else:
+                        new_risk = "clean"
+
+                    priv["privacy_quarantine"] = must_q
+                    priv["privacy_risk"] = new_risk
+                    meta["privacy"] = priv
+
+                    should_queue_llm = bool(
+                        queue_llm_rejudge
+                        and (include_subagents or not row["is_subagent"])
+                        and (force_rejudge_all or "pii_chunks_total" not in priv)
+                    )
+                    new_judged_by = "pending_privacy_rescan" if should_queue_llm else row["judged_by_model"]
+                    if should_queue_llm:
+                        queued_llm += 1
+
+                    row_changed = (
+                        delta_red > 0
+                        or must_q != was_quarantined
+                        or new_risk != row["privacy_risk"]
+                        or new_title != orig_title
+                        or new_proj != orig_proj
+                        or new_judged_by != row["judged_by_model"]
+                    )
+                    if row_changed:
+                        if delta_red > 0 or must_q != was_quarantined:
+                            modified += 1
+                        new_redactions += delta_red
+                        cur.execute(
+                            """
+                            UPDATE sessions
+                            SET title = %s,
+                                project = %s,
+                                messages = %s,
+                                metadata = %s,
+                                privacy_quarantine = %s,
+                                privacy_risk = %s,
+                                judged_by_model = %s
+                            WHERE id = %s
+                            """,
+                            (
+                                new_title,
+                                new_proj,
+                                self._Jsonb(new_msgs),
+                                self._Jsonb(meta),
+                                must_q,
+                                new_risk,
+                                new_judged_by,
+                                sid,
+                            ),
+                        )
+            conn.commit()
+
+        return {
+            "sessions_scanned": scanned,
+            "sessions_modified": modified,
+            "new_redactions": new_redactions,
+            "newly_quarantined": newly_quarantined,
+            "queued_for_llm": queued_llm,
+        }
 
     def fetch_quarantined_sessions(self, limit: int = 500) -> List[Dict[str, Any]]:
         with self.connect() as conn:
             return conn.execute(
                 """
                 SELECT id, agent, primary_model, project, title, assistant_turn_count,
-                       tool_error_count, llm_score, llm_pii_clean, llm_pii_findings,
+                       tool_error_count, llm_score, task_type, llm_pii_clean, llm_pii_findings,
                        messages, metadata
                 FROM sessions
                 WHERE privacy_quarantine = TRUE AND privacy_approved = FALSE
@@ -855,6 +1037,7 @@ class PostgresTraceStore:
             pii_clean = bool(pii_clean)
         pii_findings = verdict.get("pii_findings") if isinstance(verdict.get("pii_findings"), list) else []
         replacements = verdict.get("pii_replacements") if isinstance(verdict.get("pii_replacements"), list) else []
+        sensitive_domain = bool(verdict.get("sensitive_domain", False))
 
         with self.connect() as conn:
             existing = conn.execute(
@@ -871,41 +1054,63 @@ class PostgresTraceStore:
             priv = dict(meta.get("privacy") or {})
             applied_spans: List[Dict[str, Any]] = []
             full_transcript_chars = len(json.dumps(msgs, ensure_ascii=False))
+            pii_full_coverage = bool(verdict.get("pii_full_coverage", full_transcript_chars <= 48000))
 
-            # Scrub diagnostic text (`pii_findings`, `reason`, `topic`) and NEVER store raw `pii_replacements.find` in Postgres!
+            priv["llm_sensitive_domain"] = sensitive_domain
+            if "pii_chunks_scanned" in verdict:
+                priv["pii_chunks_scanned"] = int(verdict.get("pii_chunks_scanned") or 0)
+                priv["pii_chunks_total"] = int(verdict.get("pii_chunks_total") or 0)
+                priv["pii_full_coverage"] = pii_full_coverage
+
+            # Scrub diagnostic text (`pii_findings`, `reason`, `topic`) using HMAC-seeded Faker vault
+            # and NEVER store raw `pii_replacements.find` in Postgres!
             if replacements:
-                pii_findings = scrub_strings_with_replacements([str(x) for x in pii_findings], replacements)
+                pii_findings = scrub_strings_with_replacements(
+                    [str(x) for x in pii_findings], replacements, session_id=session_id
+                )
                 scrubbed_diag = scrub_strings_with_replacements(
                     [str(verdict.get("reason") or ""), str(verdict.get("topic") or "")],
                     replacements,
+                    session_id=session_id,
                 )
                 verdict = {**verdict, "reason": scrubbed_diag[0], "topic": scrubbed_diag[1], "pii_findings": pii_findings}
             verdict = {k: v for k, v in verdict.items() if k != "pii_replacements"}
 
             if pii_clean is False and auto_scrub_pii and replacements:
                 msgs, title, project, applied_spans = apply_llm_pii_replacements(
-                    msgs, title, project, replacements
+                    msgs, title, project, replacements, session_id=session_id
                 )
                 if applied_spans:
                     prev_spans = list(priv.get("llm_scrubbed_spans") or [])
                     priv["llm_scrubbed_spans"] = prev_spans + applied_spans
                     priv["llm_scrubbed_findings"] = pii_findings
                     meta["privacy"] = priv
-                    # Guard against head+tail sample blindness: if the transcript is >48k chars, the 24k Judge window
-                    # did not inspect all middle turns — keep `pii_clean = False` (Quarantined) for manual review!
-                    if full_transcript_chars <= 48000:
+                    if pii_full_coverage and not sensitive_domain:
                         pii_clean = True
                         pii_findings = []
                         verdict = {**verdict, "pii_clean": True, "pii_auto_scrubbed": applied_spans, "pii_findings": []}
+                    elif sensitive_domain:
+                        note = "Sensitive non-coding domain flagged by LLM Judge (held in Quarantine)"
+                        if not any("sensitive non-coding domain" in str(f).lower() for f in pii_findings):
+                            pii_findings = list(pii_findings) + [note]
+                        verdict = {**verdict, "pii_clean": False, "pii_auto_scrubbed": applied_spans, "pii_findings": pii_findings}
                     else:
                         pii_findings = list(pii_findings) + [
-                            f"Long transcript ({full_transcript_chars:,} chars) had PII in sampled window; middle turns held in Quarantine for manual verification"
+                            f"Partial chunk coverage ({priv.get('pii_chunks_scanned', 1)}/{priv.get('pii_chunks_total', '?')} chunks, {full_transcript_chars:,} chars); held in Quarantine for manual verification"
                         ]
                         verdict = {**verdict, "pii_clean": False, "pii_auto_scrubbed": applied_spans, "pii_findings": pii_findings}
 
-            # Determine whether regex-level or financial/personal-mail rules strictly require quarantine
+            if sensitive_domain and not any("sensitive" in str(f).lower() for f in pii_findings):
+                pii_findings = list(pii_findings) + ["Sensitive non-coding domain flagged by LLM Judge (held in Quarantine)"]
+                verdict = {**verdict, "pii_findings": pii_findings}
+
+            # Determine whether regex-level or LLM sensitive-domain/financial/personal-mail rules strictly require quarantine
             sens_written = bool(priv.get("sensitive_files_written"))
-            fin_or_mail = bool(priv.get("financial_records_detected") or priv.get("personal_mail_detected"))
+            fin_or_mail = bool(
+                priv.get("financial_records_detected")
+                or priv.get("personal_mail_detected")
+                or sensitive_domain
+            )
             asst_turns = int(existing["assistant_turn_count"] or 1)
             asst_hits = int(priv.get("assistant_secret_hits") or 0)
             asst_sec_turns = int(priv.get("assistant_secret_turns") or (1 if asst_hits > 0 else 0))
@@ -916,7 +1121,7 @@ class PostgresTraceStore:
                 or (asst_sec_turns >= 3 and (asst_sec_turns / max(1, asst_turns)) > 0.30)
             )
 
-            flag_llm_quarantine = bool(quarantine_on_pii and pii_clean is False)
+            flag_llm_quarantine = bool(quarantine_on_pii and (pii_clean is False or sensitive_domain))
             if allow_regex_promotion or applied_spans:
                 new_quarantine = bool(regex_must_quarantine or flag_llm_quarantine)
             else:
@@ -1109,6 +1314,44 @@ class PostgresTraceStore:
                 """
             ).fetchall()
 
+            # Build live Worker & LLM Judge Queue Preview for hover popover
+            active_items = list((worker or {}).get("active_items") or []) if isinstance((worker or {}).get("active_items"), list) else []
+            active_ids = {str(it.get("id")) for it in active_items if isinstance(it, dict) and it.get("id")}
+            q_clauses = ["1=1"]
+            q_params: List[Any] = []
+            if not llm_cfg.get("include_subagents", False):
+                q_clauses.append("is_subagent = FALSE")
+            target_m = str(llm_cfg.get("model") or "")
+            if llm_cfg.get("rejudge_outdated_models", False) and target_m:
+                q_clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan' OR judged_by_model IS DISTINCT FROM %s)")
+                q_params.append(target_m)
+            elif llm_cfg.get("enabled", True):
+                q_clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan')")
+            else:
+                q_clauses.append("judged_by_model = 'pending_privacy_rescan'")
+
+            q_where = " AND ".join(q_clauses)
+            q_tot_row = conn.execute(f"SELECT COUNT(*) AS c FROM sessions WHERE {q_where}", q_params).fetchone()
+            pending_total = int((q_tot_row or {}).get("c") or 0)
+            raw_next = conn.execute(
+                f"""
+                SELECT id, agent, project, title, primary_model, message_count, estimated_sft_tokens
+                FROM sessions
+                WHERE {q_where}
+                ORDER BY (COALESCE(judged_by_model, '') = 'pending_privacy_rescan') DESC,
+                         COALESCE(estimated_sft_tokens, 0) ASC,
+                         COALESCE(started_at, ingested_at) DESC
+                LIMIT 14
+                """,
+                q_params,
+            ).fetchall()
+            next_up = [r for r in raw_next if r["id"] not in active_ids][:10]
+            worker_queue = {
+                "pending_total": pending_total,
+                "active_items": active_items,
+                "next_up": next_up,
+            }
+
         return {
             "totals": totals,
             "by_agent": by_agent,
@@ -1117,6 +1360,7 @@ class PostgresTraceStore:
             "by_task_type": by_task,
             "top_tools": top_tools,
             "worker": worker,
+            "worker_queue": worker_queue,
             "scan_interval_sec": scan_interval,
             "llm_config": llm_cfg,
             "recent_exports": exports,

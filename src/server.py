@@ -6,10 +6,14 @@ import json
 import logging
 import os
 import re
+import shutil
+import socket
+import ssl
+import subprocess
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .curation import DEFAULT_BASE_URL, JudgeClient
@@ -22,8 +26,117 @@ log = logging.getLogger("trace_web")
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PORT", "8430"))
 EXPORTS_DIR = Path(os.environ.get("EXPORTS_DIR", "/app/exports"))
+CERTS_DIR = Path(os.environ.get("CERTS_DIR", "/app/certs"))
 INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def ensure_ssl_context(certs_dir: Path) -> Optional[ssl.SSLContext]:
+    """Load `tls.crt` + `tls.key` from `certs_dir` (auto-generating a fallback Local Root CA + SAN cert
+    via `openssl` if absent) and return a TLS 1.2+ server `SSLContext`."""
+    cert_path = certs_dir / "tls.crt"
+    key_path = certs_dir / "tls.key"
+    ca_path = certs_dir / "ca.crt"
+    ca_key_path = certs_dir / "ca.key"
+
+    if not (cert_path.is_file() and key_path.is_file()):
+        openssl_bin = shutil.which("openssl")
+        if openssl_bin:
+            try:
+                certs_dir.mkdir(parents=True, exist_ok=True)
+                if not (ca_path.is_file() and ca_key_path.is_file()):
+                    subprocess.run(
+                        [openssl_bin, "genrsa", "-out", str(ca_key_path), "2048"],
+                        check=True, capture_output=True, timeout=10,
+                    )
+                    subprocess.run(
+                        [
+                            openssl_bin, "req", "-x509", "-new", "-nodes",
+                            "-key", str(ca_key_path), "-sha256", "-days", "3650",
+                            "-subj", "/CN=Agent Trace Collector Local CA/O=Agent Trace Collector",
+                            "-addext", "basicConstraints=critical,CA:TRUE",
+                            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                            "-addext", "subjectKeyIdentifier=hash",
+                            "-addext", "authorityKeyIdentifier=keyid:always,issuer",
+                            "-out", str(ca_path),
+                        ],
+                        check=True, capture_output=True, timeout=10,
+                    )
+                csr_path = certs_dir / "tls.csr"
+                ext_path = certs_dir / "tls.ext"
+                ext_path.write_text(
+                    "basicConstraints=CA:FALSE\n"
+                    "subjectKeyIdentifier=hash\n"
+                    "authorityKeyIdentifier=keyid,issuer\n"
+                    "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1\n"
+                    "extendedKeyUsage=serverAuth\n"
+                    "keyUsage=digitalSignature,keyEncipherment\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [openssl_bin, "genrsa", "-out", str(key_path), "2048"],
+                    check=True, capture_output=True, timeout=10,
+                )
+                subprocess.run(
+                    [
+                        openssl_bin, "req", "-new", "-key", str(key_path),
+                        "-subj", "/CN=Agent Trace Collector/O=Agent Trace Collector",
+                        "-out", str(csr_path),
+                    ],
+                    check=True, capture_output=True, timeout=10,
+                )
+                subprocess.run(
+                    [
+                        openssl_bin, "x509", "-req", "-in", str(csr_path),
+                        "-CA", str(ca_path), "-CAkey", str(ca_key_path), "-CAcreateserial",
+                        "-out", str(cert_path), "-days", "825", "-sha256", "-extfile", str(ext_path),
+                    ],
+                    check=True, capture_output=True, timeout=10,
+                )
+                for tmp_f in (csr_path, ext_path, certs_dir / "ca.srl"):
+                    if tmp_f.exists():
+                        tmp_f.unlink()
+            except Exception as exc:
+                log.warning("Auto-generation of fallback SSL cert failed: %s", exc)
+
+    if not (cert_path.is_file() and key_path.is_file()):
+        return None
+
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+        return ctx
+    except Exception as exc:
+        log.warning("Failed to load SSL context from %s: %s", certs_dir, exc)
+        return None
+
+
+class DualProtocolHTTPServer(ThreadingHTTPServer):
+    """Serves BOTH native TLS/HTTPS and plain HTTP on the same port by peeking the first byte
+    of each accepted TCP connection (0x16 = TLS ClientHello handshake)."""
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: Any,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ) -> None:
+        super().__init__(server_address, RequestHandlerClass)
+        self.ssl_context = ssl_context
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        if self.ssl_context is not None:
+            try:
+                request.settimeout(5.0)
+                first_byte = request.recv(1, socket.MSG_PEEK)
+                request.settimeout(None)
+                if first_byte == b"\x16":
+                    request = self.ssl_context.wrap_socket(request, server_side=True)
+            except (ssl.SSLError, OSError):
+                self.shutdown_request(request)
+                return
+        super().process_request_thread(request, client_address)
 
 
 def _json_default(obj: Any) -> Any:
@@ -73,6 +186,7 @@ def _query_to_filters(qs: Dict[str, Any]) -> Dict[str, Any]:
     filters["only_quarantined"] = _parse_bool(first("only_quarantined"), False)
     filters["exclude_quarantined"] = _parse_bool(first("exclude_quarantined"), False)
     filters["exclude_local_models"] = _parse_bool(first("exclude_local_models"), False)
+    filters["exclude_non_coding"] = _parse_bool(first("exclude_non_coding"), False)
     if first("has_thinking") in ("1", "true"):
         filters["has_thinking"] = True
     if first("has_verification") in ("1", "true"):
@@ -113,6 +227,29 @@ def create_handler(store: PostgresTraceStore):
                     with store.connect() as conn:
                         conn.execute("SELECT 1").fetchone()
                     self._send(200, b"ok", "text/plain")
+                    return
+
+                if path == "/api/ssl/status":
+                    has_tls = getattr(self.server, "ssl_context", None) is not None
+                    ca_file = CERTS_DIR / "ca.crt"
+                    self._send_json(200, {
+                        "https_available": has_tls,
+                        "is_tls_request": isinstance(self.connection, ssl.SSLSocket),
+                        "has_local_ca": ca_file.is_file(),
+                    })
+                    return
+
+                if path == "/api/ssl/ca.crt":
+                    ca_file = CERTS_DIR / "ca.crt"
+                    if not ca_file.is_file():
+                        self._send_json(404, {"error": "Local Root CA not present (using external/Tailscale cert)"})
+                        return
+                    self._send(
+                        200,
+                        ca_file.read_bytes(),
+                        "application/x-x509-ca-cert",
+                        {"Content-Disposition": 'attachment; filename="Agent-Trace-Collector-Root-CA.crt"'},
+                    )
                     return
 
                 if path == "/api/stats":
@@ -257,9 +394,58 @@ def create_handler(store: PostgresTraceStore):
                     self._send_json(200, {"ok": True, "notified": "run_llm_judge"})
                     return
 
+                if path == "/api/privacy/rescan-all":
+                    cfg = store.get_llm_config(mask_secret=False)
+                    stats = store.rescrub_all_stored_sessions(
+                        queue_llm_rejudge=bool(body.get("queue_llm_rejudge", True)),
+                        force_rejudge_all=bool(body.get("force_rejudge_all", False)),
+                        include_subagents=bool(body.get("include_subagents", cfg.get("include_subagents", False))),
+                    )
+                    if stats.get("queued_for_llm", 0) > 0:
+                        store.notify_wake(reason="rescan_privacy_all")
+                    self._send_json(200, {"ok": True, **stats})
+                    return
+
                 if path == "/api/privacy/auto-scrub":
                     store.notify_wake(reason="auto_scrub_quarantined")
                     self._send_json(200, {"ok": True, "notified": "auto_scrub_quarantined"})
+                    return
+
+                if path.startswith("/api/sessions/") and path.endswith("/judge"):
+                    sid = unquote(path[len("/api/sessions/") : -len("/judge")])
+                    row = store.get_session(sid)
+                    if not row:
+                        self._send_json(404, {"error": "session not found"})
+                        return
+                    cfg = store.get_llm_config(mask_secret=False)
+                    client = JudgeClient.from_config({**cfg, "enable_pii_audit": True})
+                    verdict = client.judge_messages(
+                        row["messages"] or [],
+                        tool_error_count=int(row.get("tool_error_count") or 0),
+                        chunk_workers=max(1, min(4, int(cfg.get("concurrency") or 2))),
+                    )
+                    if not verdict:
+                        self._send_json(502, {"error": "LLM Judge returned empty or invalid JSON verdict"})
+                        return
+                    now_clean = store.save_llm_verdict(
+                        sid,
+                        verdict,
+                        judge_model=str(cfg.get("model") or "llm"),
+                        quarantine_on_pii=bool(cfg.get("quarantine_on_llm_pii", True)),
+                        auto_scrub_pii=bool(cfg.get("auto_scrub_pii", True)),
+                        allow_regex_promotion=True,
+                    )
+                    updated = store.get_session(sid) or {}
+                    self._send_json(200, {
+                        "ok": True,
+                        "id": sid,
+                        "now_clean": now_clean,
+                        "judge": updated.get("judge"),
+                        "privacy_risk": updated.get("privacy_risk"),
+                        "privacy_quarantine": updated.get("privacy_quarantine"),
+                        "task_type": updated.get("task_type"),
+                        "llm_score": updated.get("llm_score"),
+                    })
                     return
 
                 if path.startswith("/api/sessions/") and path.endswith("/privacy"):
@@ -440,8 +626,10 @@ def main() -> int:
     store = PostgresTraceStore()
     store.init_schema(default_interval_sec=int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), create_handler(store))
-    log.info("agent-trace-web listening on http://0.0.0.0:%d", PORT)
+    ssl_ctx = ensure_ssl_context(CERTS_DIR)
+    server = DualProtocolHTTPServer(("0.0.0.0", PORT), create_handler(store), ssl_context=ssl_ctx)
+    proto_desc = "http+https (TLS enabled)" if ssl_ctx else "http"
+    log.info("agent-trace-web listening on 0.0.0.0:%d [%s]", PORT, proto_desc)
     server.serve_forever()
     return 0
 

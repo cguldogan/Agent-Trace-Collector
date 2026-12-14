@@ -1428,6 +1428,358 @@ class CollectorTestSuite(unittest.TestCase):
         )
         self.assertNotIn("zephyrwidgets", cleaned_findings[0].lower())
 
+    def test_sparkshield_faker_vault_checksum_recognizers_and_chunked_judge(self) -> None:
+        """Verify Presidio-style checksum recognizers (Luhn card, Mod-97 spaced IBAN, UK NI, Sort Code, Phone),
+        HMAC-seeded `SyntheticEntityVault` collision-free surrogates, `non_coding` score capping, and
+        Pass-2 full-coverage chunked LLM PII scanning across middle turns."""
+        from unittest.mock import patch
+        from src.curation import (
+            JUDGE_SYSTEM,
+            LEGACY_JUDGE_SYSTEM_V1,
+            JudgeClient,
+            build_pii_scan_chunks,
+        )
+        from src.db import mask_llm_config
+        from src.privacy import apply_llm_pii_replacements
+
+        # 1. Legacy V1 prompt auto-upgrades cleanly while preserving `is_custom_prompt == False`
+        upgraded_cfg = mask_llm_config({"api_key": "", "system_prompt": LEGACY_JUDGE_SYSTEM_V1})
+        self.assertEqual(upgraded_cfg["system_prompt"], JUDGE_SYSTEM)
+        self.assertFalse(upgraded_cfg["is_custom_prompt"])
+
+        # 2. Presidio-style checksum recognizers scrub valid Luhn cards, spaced Mod-97 IBANs, UK NI, Sort Code, SSN, and Phones
+        #    without false-positiving on 13-digit Unix ms timestamps or git commit SHAs!
+        fw = SessionPrivacyFirewall(session_id="claude-code:spark-1")
+        unix_ms = "1734139200000"
+        git_sha = "ab123456cd7890ef1234567890abcdef12345678"
+        valid_visa = "4532" + "-0151" + "-1283" + "-0366"  # valid Luhn Visa test pattern
+        valid_iban = "GB82 WEST 1234 5698 7654 32"          # valid ISO-13616 Mod-97 UK IBAN
+        uk_ni = "QQ 99 88 77 A".replace("QQ", "JX")         # valid HMRC NI pattern
+        raw_text = (
+            f"Timestamp {unix_ms}, commit {git_sha}; card {valid_visa}, IBAN {valid_iban}, "
+            f"NI {uk_ni}, Sort Code: 20-45-67, SSN: 123-45-6789, call +44 7911 123456 or 07812 654321."
+        )
+        scrubbed_txt = fw.scrub_text(raw_text)
+        self.assertIn(unix_ms, scrubbed_txt)
+        self.assertIn(git_sha, scrubbed_txt)
+        self.assertNotIn("4532-0151", scrubbed_txt)
+        self.assertIn("4111-1111-1111-1111", scrubbed_txt)
+        self.assertNotIn("GB82 WEST", scrubbed_txt)
+        self.assertIn("GB00EXAM00000000000000", scrubbed_txt)
+        self.assertNotIn(uk_ni, scrubbed_txt)
+        self.assertIn("QQ123456C", scrubbed_txt)
+        self.assertNotIn("20-45-67", scrubbed_txt)
+        self.assertIn("00-00-00", scrubbed_txt)
+        self.assertNotIn("123-45-6789", scrubbed_txt)
+        self.assertIn("000-00-0000", scrubbed_txt)
+        self.assertNotIn("7911 123456", scrubbed_txt)
+        self.assertNotIn("07812 654321", scrubbed_txt)
+        self.assertIn("+44 1632 960", scrubbed_txt)
+        self.assertTrue(fw.audit.financial_records_detected)
+
+        # 3. HMAC-seeded `SyntheticEntityVault` produces distinct, session-consistent surrogates even when
+        #    two different chunks send the same generic `"ExampleCorp"` placeholder, and protects `.NET + React` libraries!
+        multi_chunk_repls = [
+            {"find": "Silverstone Accounting Ltd", "replace": "ExampleCorp", "category": "org_name"},
+            {"find": "Bramblewood Catering Ltd", "replace": "ExampleCorp", "category": "org_name"},
+            {"find": "Merve", "replace": "", "category": "person_name"},
+            {"find": "MediatR", "replace": "FakeLib", "category": "org_name"},
+            {"find": "FluentValidation", "replace": "FakeLib2", "category": "org_name"},
+        ]
+        turn_msgs = [
+            {"role": "user", "content": "Send invoice from Silverstone Accounting Ltd to Bramblewood Catering Ltd for Merve."},
+            {"role": "assistant", "content": " wired MediatR + FluentValidation; confirmed SILVERSTONE ACCOUNTING LTD & Merve."},
+        ]
+        s_msgs, _, _, applied = apply_llm_pii_replacements(
+            turn_msgs, "Task", "proj", multi_chunk_repls, session_id="claude-code:spark-1"
+        )
+        joined = json.dumps(s_msgs)
+        self.assertNotIn("silverstone", joined.lower())
+        self.assertNotIn("bramblewood", joined.lower())
+        self.assertNotIn("merve", joined.lower())
+        self.assertIn("MediatR", joined)
+        self.assertIn("FluentValidation", joined)
+        org_surrogates = [a["surrogate"] for a in applied if a["category"] == "org_name" and " " in a["surrogate"]]
+        self.assertEqual(len(set(org_surrogates)), 2)  # Zero entity collision!
+
+        # 4. Full-Coverage Chunked Judge catches PII hidden deep in middle turns (Turn 25 of 50) & caps `non_coding` score <= 2
+        deep_msgs = [{"role": "user", "content": "Reconcile quarterly VAT folders"}]
+        for idx in range(50):
+            secret_mid = (
+                " Middle-turn invoice from Hawthorne Advisory Ltd for client ClaraRealname."
+                if idx == 25
+                else ""
+            )
+            deep_msgs.append({"role": "assistant", "content": f"Step {idx}: " + ("accounting log entry " * 45) + secret_mid})
+            deep_msgs.append({"role": "tool", "tool_call_id": f"t_{idx}", "content": ("ledger row output " * 50) + secret_mid})
+
+        chunks, needs_multi = build_pii_scan_chunks(deep_msgs, chunk_chars=12000)
+        self.assertTrue(needs_multi)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertTrue(any("Hawthorne Advisory Ltd" in c for c in chunks))
+
+        def _fake_post_chat(payload: Dict[str, Any]) -> Dict[str, Any]:
+            sys_txt = payload["messages"][0]["content"]
+            usr_txt = payload["messages"][1]["content"]
+            if "coding-SFT data-quality judge" in sys_txt:
+                # Pass 1 holistic response (even if LLM originally tried score=4 on non_coding, parser caps to <=2!)
+                reply_obj = {
+                    "score": 4,
+                    "completed": True,
+                    "task_type": "non_coding",
+                    "difficulty": "medium",
+                    "sensitive_domain": True,
+                    "topic": "Quarterly VAT reconciliation",
+                    "reason": "Completed VAT accounting folder organization.",
+                    "pii_clean": True,
+                    "pii_findings": [],
+                    "pii_replacements": [],
+                }
+            else:
+                # Pass 2 chunk scanner: only the middle chunk containing Hawthorne Advisory Ltd triggers!
+                if "Hawthorne Advisory Ltd" in usr_txt:
+                    reply_obj = {
+                        "pii_clean": False,
+                        "sensitive_domain": True,
+                        "pii_findings": ["Private advisory company and client name in middle accounting turn"],
+                        "pii_replacements": [
+                            {"find": "Hawthorne Advisory Ltd", "category": "org_name"},
+                            {"find": "ClaraRealname", "category": "person_name"},
+                        ],
+                    }
+                else:
+                    reply_obj = {
+                        "pii_clean": True,
+                        "sensitive_domain": False,
+                        "pii_findings": [],
+                        "pii_replacements": [],
+                    }
+            return {"choices": [{"message": {"content": json.dumps(reply_obj)}}]}
+
+        client = JudgeClient(max_chars=12000, enable_pii_audit=True)
+        with patch.object(client, "_post_chat", side_effect=_fake_post_chat):
+            verdict = client.judge_messages(deep_msgs, tool_error_count=0)
+
+        self.assertIsNotNone(verdict)
+        assert verdict is not None
+        self.assertEqual(verdict["task_type"], "non_coding")
+        self.assertLessEqual(verdict["score"], 2)  # Capped <= 2 so it never enters >=4* coding SFT!
+        self.assertTrue(verdict["sensitive_domain"])
+        self.assertFalse(verdict["pii_clean"])
+        self.assertTrue(verdict["pii_full_coverage"])
+        self.assertEqual(verdict["pii_chunks_scanned"], verdict["pii_chunks_total"])
+        self.assertGreaterEqual(verdict["pii_chunks_scanned"], 3)
+        found_targets = {r["find"] for r in verdict["pii_replacements"]}
+        self.assertIn("Hawthorne Advisory Ltd", found_targets)
+        self.assertIn("ClaraRealname", found_targets)
+
+    def test_presidio_recognizers_dotnet_react_code_preservation_and_idempotent_rescan(self) -> None:
+        """Ensure Presidio recognizers (IPv6, MAC, UK NHS Mod-11, Azure AccountKey/SAS, ADO.NET ConnectionStrings)
+        scrub real PII/secrets while NEVER corrupting C#/React code identifiers, timestamps, `::` syntax,
+        or JSON structure — and remain 100% idempotent when re-scanning an already-scrubbed session."""
+        import base64
+        from src.privacy import DUMMY_B64_ACCOUNT_KEY, apply_llm_pii_replacements
+
+        fw = SessionPrivacyFirewall(session_id="claude-code:dotnet-preserve-1")
+
+        csharp_and_react_code = (
+            "using global::System.Text.Json;\n"
+            "public sealed class RefreshTokenGrantHandler {\n"
+            "    public const string Flow = GrantTypes.AuthorizationCode;\n"
+            "    public int GracePeriodSeconds { get; init; } = 300;\n"
+            "    public double ComputeTaylorSeries(double x) => x - (x * x * x) / 6.0;\n"
+            "    public string LoopbackV6 => \"::1\";\n"
+            "    public string LinkLocalV6 => \"fe80::1\";\n"
+            "    public string LogTime => \"12:34:56\";\n"
+            "    public string SdkVer => \"v10.0.100.2\";\n"
+            "    public long EpochMs => 1734139200000;\n"
+            "}\n"
+            "// React 19 component: const [state, action] = useActionState(submitForm, { ok: true });\n"
+        )
+        appsettings_obj = {
+            "ConnectionStrings": {
+                "Postgres": "Host=100.88.77.66;Port=5432;Database=hisar_auth;Username=admin;Password=ProdPgSecret!2026;SSL Mode=Require",
+                "AzureBlob": "DefaultEndpointsProtocol=https;AccountName=prodstore;AccountKey=RealAzureStorageKey9876543210abcdefghijklmn==;EndpointSuffix=core.windows.net",
+            },
+            "BlobSasUrl": "https://prodstore.blob.core.windows.net/exports/data.zip?sv=2024-11-04&ss=b&srt=sco&sig=RealSasHmacSignature9876543210%2Bxyz%3D",
+        }
+
+        messages = [
+            {
+                "role": "user",
+                "content": (
+                    "Check Tailscale IPv6 fd7a:115c:a1e0::42 and ISP IPv6 2a00:23c7:4d89:1201:abcd:ef01:2345:6789 "
+                    "on NIC a4:83:e7:2b:91:c4 (ignore null MAC 00:00:00:00:00:00). "
+                    "Valid patient record NHS: 943 476 5919 (invalid checksum NHS: 943 476 5918 stays untouched). "
+                    "Reported by Taylor and Grant."
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": "Writing C# handler and appsettings.json safely.",
+                "tool_calls": [
+                    {
+                        "id": "w_code",
+                        "type": "function",
+                        "function": {
+                            "name": "Write",
+                            "arguments": json.dumps({"file_path": "src/Auth/RefreshTokenGrantHandler.cs", "content": csharp_and_react_code}),
+                        },
+                    },
+                    {
+                        "id": "w_cfg",
+                        "type": "function",
+                        "function": {
+                            "name": "Write",
+                            "arguments": json.dumps({"file_path": "src/Api/appsettings.Development.json", "content": json.dumps(appsettings_obj)}),
+                        },
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "w_code", "content": "Wrote RefreshTokenGrantHandler.cs"},
+            {"role": "tool", "tool_call_id": "w_cfg", "content": "Wrote appsettings.Development.json"},
+            {"role": "assistant", "content": "Updated handler for Taylor; dotnet test passed 260/260."},
+        ]
+
+        # Pass 1: Deterministic firewall scrub
+        scrubbed_once = fw.scrub_messages(messages)
+        dumped_once = json.dumps(scrubbed_once)
+
+        # Verify ALL real PII/secrets were scrubbed:
+        self.assertNotIn("fd7a:115c:a1e0", dumped_once)
+        self.assertNotIn("2a00:23c7:4d89", dumped_once)
+        self.assertIn("2001:db8::a", dumped_once)
+        self.assertIn("2001:db8::b", dumped_once)
+        self.assertNotIn("a4:83:e7:2b:91:c4", dumped_once)
+        self.assertIn("00:53:00:00:00:10", dumped_once)
+        self.assertNotIn("943 476 5919", dumped_once)
+        self.assertIn("NHS: 999 999 9999", dumped_once)
+        # Invalid Mod-11 checksum was NOT falsely corrupted!
+        self.assertIn("NHS: 943 476 5918", dumped_once)
+        # .NET ADO.NET password, Azure AccountKey (valid base64!), and Azure SAS sig scrubbed:
+        self.assertNotIn("ProdPgSecret!2026", dumped_once)
+        self.assertNotIn("RealAzureStorageKey", dumped_once)
+        self.assertNotIn("RealSasHmacSignature", dumped_once)
+        self.assertIn(DUMMY_B64_ACCOUNT_KEY, dumped_once)
+        self.assertGreaterEqual(len(base64.b64decode(DUMMY_B64_ACCOUNT_KEY)), 16)
+        self.assertIn("sig=0000_example_sas_sig", dumped_once)
+
+        # Pass 2: Simulate aggressive LLM semantic PII list containing short names that overlap C# substrings
+        risky_llm_repls = [
+            {"find": "Taylor", "category": "person_name"},
+            {"find": "Grant", "category": "person_name"},
+            {"find": "Grace", "category": "person_name"},
+            {"find": "MediatR", "category": "org_name"},
+        ]
+        after_llm, _, _, _ = apply_llm_pii_replacements(
+            scrubbed_once, "Fix handler for Taylor", "hisar-auth", risky_llm_repls, session_id="claude-code:dotnet-preserve-1"
+        )
+
+        # Verify C# + React source file inside Write tool call is 100.0% BYTE-FOR-BYTE IDENTICAL!
+        code_tool_args = json.loads(after_llm[1]["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(code_tool_args["content"], csharp_and_react_code)
+        # Verify appsettings.json inside Write tool call is still 100% valid parseable JSON!
+        cfg_tool_args = json.loads(after_llm[1]["tool_calls"][1]["function"]["arguments"])
+        parsed_appsettings = json.loads(cfg_tool_args["content"])
+        self.assertIn("SSL Mode=Require", parsed_appsettings["ConnectionStrings"]["Postgres"])
+        self.assertIn("EndpointSuffix=core.windows.net", parsed_appsettings["ConnectionStrings"]["AzureBlob"])
+
+        # Meanwhile, standalone prose name "Taylor" WAS cleanly replaced with a synthetic first name!
+        self.assertNotIn("for Taylor", after_llm[4]["content"])
+        self.assertIn("ComputeTaylorSeries", code_tool_args["content"])
+        self.assertIn("RefreshTokenGrantHandler", code_tool_args["content"])
+        self.assertIn("GrantTypes.AuthorizationCode", code_tool_args["content"])
+        self.assertIn("GracePeriodSeconds", code_tool_args["content"])
+
+        # Pass 3: Idempotency on full-corpus re-scan — re-running SessionPrivacyFirewall changes 0 bytes and records 0 new redactions!
+        fw_rescan = SessionPrivacyFirewall(session_id="claude-code:dotnet-preserve-1")
+        rescanned = fw_rescan.scrub_messages(after_llm)
+        self.assertEqual(json.dumps(rescanned, sort_keys=True), json.dumps(after_llm, sort_keys=True))
+        self.assertEqual(sum(fw_rescan.audit.counts.values()), 0)
+
+        # Pass 4: Repeated Chrome DOM `[ref_123]` dumps deduplicate across turns while preserving 100% of unique lines
+        from src.curation import build_pii_scan_chunks
+
+        dom_msgs = [{"role": "user", "content": "Inspect browser"}]
+        for click_i in range(25):
+            dom_tree = "\n".join(
+                f"[ref_{click_i * 100 + row_i}] generic 'Google Drive Navigation Sidebar Shared Folder Item'"
+                for row_i in range(60)
+            )
+            unique_line = "\nUnique invoice row for OakhamClient Ltd" if click_i == 17 else ""
+            dom_msgs.append({"role": "tool", "tool_call_id": f"dom_{click_i}", "content": dom_tree + unique_line})
+        dom_chunks, _ = build_pii_scan_chunks(dom_msgs, chunk_chars=24000)
+        self.assertEqual(len(dom_chunks), 1)  # 25 repeated 60-line DOM trees collapse into 1 chunk!
+        self.assertIn("OakhamClient Ltd", dom_chunks[0])
+
+    def test_dual_protocol_http_and_https_on_same_port(self) -> None:
+        """Verify `DualProtocolHTTPServer` auto-detects TLS ClientHello (`0x16`) and serves BOTH
+        `https://` (TLS 1.2/1.3) and `http://` cleanly via real `MSG_PEEK` + OpenSSL socket handshakes."""
+        import socket
+        import ssl
+        import threading
+        from http.server import BaseHTTPRequestHandler
+        from src.server import DualProtocolHTTPServer, ensure_ssl_context
+
+        class _PingHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                is_tls = isinstance(self.connection, ssl.SSLSocket)
+                body = json.dumps({"ok": True, "tls": is_tls}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            cdir = Path(tmpd) / "certs"
+            server_ctx = ensure_ssl_context(cdir)
+            self.assertIsNotNone(server_ctx)
+            self.assertTrue((cdir / "ca.crt").is_file())
+            self.assertTrue((cdir / "tls.crt").is_file())
+
+            class _NoBindDualServer(DualProtocolHTTPServer):
+                def server_bind(self) -> None:
+                    self.server_name = "localhost"
+                    self.server_port = 8430
+
+                def server_activate(self) -> None:
+                    pass
+
+            srv = _NoBindDualServer(("127.0.0.1", 8430), _PingHandler, ssl_context=server_ctx)
+
+            # 1. Plain HTTP over socketpair (first byte 'G' != 0x16 -> stays plain HTTP!)
+            c_http, s_http = socket.socketpair()
+            t1 = threading.Thread(target=srv.process_request_thread, args=(s_http, ("127.0.0.1", 50001)))
+            t1.start()
+            c_http.sendall(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            raw_http = b""
+            while chunk := c_http.recv(4096):
+                raw_http += chunk
+            c_http.close()
+            t1.join(timeout=5)
+            data_http = json.loads(raw_http.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+            self.assertEqual(data_http, {"ok": True, "tls": False})
+
+            # 2. Full TLS 1.3 HTTPS verified against generated Local Root CA (`ca.crt`) on the SAME server!
+            c_raw, s_tls = socket.socketpair()
+            t2 = threading.Thread(target=srv.process_request_thread, args=(s_tls, ("127.0.0.1", 50002)))
+            t2.start()
+            client_ctx = ssl.create_default_context(cafile=str(cdir / "ca.crt"))
+            with client_ctx.wrap_socket(c_raw, server_hostname="localhost") as tls_client:
+                tls_client.sendall(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                raw_tls = b""
+                while chunk := tls_client.recv(4096):
+                    raw_tls += chunk
+            t2.join(timeout=5)
+            srv.server_close()
+            data_tls = json.loads(raw_tls.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+            self.assertEqual(data_tls, {"ok": True, "tls": True})
+
 
 if __name__ == "__main__":
     unittest.main()
