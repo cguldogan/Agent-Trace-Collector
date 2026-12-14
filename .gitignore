@@ -11,5 +11,3 @@ venv/
 *.egg-info/
 *.log
 .DS_Store
-
-mirror/
