@@ -860,10 +860,11 @@ class PostgresTraceStore:
         queue_llm_rejudge: bool = True,
         force_rejudge_all: bool = False,
         include_subagents: bool = False,
+        progress_cb: Any = None,
     ) -> Dict[str, int]:
         """Re-run the deterministic Presidio/surrogate firewall across ALL stored PostgreSQL sessions
-        (including `source_deleted = TRUE` rescued archives) and queue eligible sessions for the
-        2-pass Chunked LLM PII & Sensitive-Domain Scanner."""
+        (including `source_deleted = TRUE` rescued archives) in low-memory 20-session batches, and queue
+        eligible sessions for the 2-pass Chunked LLM PII & Sensitive-Domain Scanner."""
         scanned = 0
         modified = 0
         new_redactions = 0
@@ -871,118 +872,134 @@ class PostgresTraceStore:
         queued_llm = 0
 
         with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, cwd, title, project, is_subagent, judged_by_model,
-                       privacy_quarantine, privacy_risk, messages, metadata
-                FROM sessions
-                ORDER BY id
-                """
-            ).fetchall()
+            all_ids = [
+                r["id"]
+                for r in conn.execute("SELECT id FROM sessions ORDER BY id").fetchall()
+            ]
 
-            with conn.cursor() as cur:
-                for row in rows:
-                    scanned += 1
-                    sid = row["id"]
-                    fw = SessionPrivacyFirewall(session_id=sid, cwd=row.get("cwd") or None)
-                    orig_msgs = row["messages"] or []
-                    orig_title = row["title"] or ""
-                    orig_proj = row["project"] or ""
+        total_count = len(all_ids)
+        batch_size = 20
+        for start_idx in range(0, total_count, batch_size):
+            batch_ids = all_ids[start_idx : start_idx + batch_size]
+            last_title = ""
+            with self.connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, cwd, title, project, is_subagent, judged_by_model,
+                           privacy_quarantine, privacy_risk, messages, metadata
+                    FROM sessions
+                    WHERE id = ANY(%s)
+                    ORDER BY id
+                    """,
+                    (batch_ids,),
+                ).fetchall()
 
-                    new_msgs = fw.scrub_messages(orig_msgs)
-                    new_title = fw.scrub_text(orig_title)
-                    new_proj = fw.scrub_text(orig_proj)
-                    delta_red = sum(fw.audit.counts.values())
+                with conn.cursor() as cur:
+                    for row in rows:
+                        scanned += 1
+                        sid = row["id"]
+                        last_title = (row.get("title") or sid)[:80]
+                        fw = SessionPrivacyFirewall(session_id=sid, cwd=row.get("cwd") or None)
+                        orig_msgs = row["messages"] or []
+                        orig_title = row["title"] or ""
+                        orig_proj = row["project"] or ""
 
-                    meta = dict(row["metadata"] or {})
-                    priv = dict(meta.get("privacy") or {})
-                    prev_counts = dict(priv.get("redaction_counts") or {})
-                    if delta_red > 0:
-                        for k, v in fw.audit.counts.items():
-                            prev_counts[k] = int(prev_counts.get(k) or 0) + int(v)
-                        priv["redaction_counts"] = dict(sorted(prev_counts.items()))
-                        priv["total_redactions"] = int(priv.get("total_redactions") or 0) + delta_red
+                        new_msgs = fw.scrub_messages(orig_msgs)
+                        new_title = fw.scrub_text(orig_title)
+                        new_proj = fw.scrub_text(orig_proj)
+                        delta_red = sum(fw.audit.counts.values())
 
-                    if fw.audit.financial_records_detected:
-                        priv["financial_records_detected"] = True
-                    if fw.audit.personal_mail_detected:
-                        priv["personal_mail_detected"] = True
-                    if fw.audit.sensitive_files_read:
-                        priv["sensitive_files_read"] = sorted(
-                            set(priv.get("sensitive_files_read") or []) | set(fw.audit.sensitive_files_read)
+                        meta = dict(row["metadata"] or {})
+                        priv = dict(meta.get("privacy") or {})
+                        prev_counts = dict(priv.get("redaction_counts") or {})
+                        if delta_red > 0:
+                            for k, v in fw.audit.counts.items():
+                                prev_counts[k] = int(prev_counts.get(k) or 0) + int(v)
+                            priv["redaction_counts"] = dict(sorted(prev_counts.items()))
+                            priv["total_redactions"] = int(priv.get("total_redactions") or 0) + delta_red
+
+                        if fw.audit.financial_records_detected:
+                            priv["financial_records_detected"] = True
+                        if fw.audit.personal_mail_detected:
+                            priv["personal_mail_detected"] = True
+                        if fw.audit.sensitive_files_read:
+                            priv["sensitive_files_read"] = sorted(
+                                set(priv.get("sensitive_files_read") or []) | set(fw.audit.sensitive_files_read)
+                            )
+                        if fw.audit.sensitive_files_written:
+                            priv["sensitive_files_written"] = sorted(
+                                set(priv.get("sensitive_files_written") or []) | set(fw.audit.sensitive_files_written)
+                            )
+
+                        was_quarantined = bool(row["privacy_quarantine"])
+                        must_q = bool(
+                            was_quarantined
+                            or fw.audit.privacy_quarantine
+                            or priv.get("financial_records_detected")
+                            or priv.get("personal_mail_detected")
+                            or priv.get("llm_sensitive_domain")
                         )
-                    if fw.audit.sensitive_files_written:
-                        priv["sensitive_files_written"] = sorted(
-                            set(priv.get("sensitive_files_written") or []) | set(fw.audit.sensitive_files_written)
+                        if must_q and not was_quarantined:
+                            newly_quarantined += 1
+
+                        if must_q:
+                            new_risk = "quarantined"
+                        elif row["privacy_risk"] == "scrubbed" or int(priv.get("total_redactions") or 0) > 0 or priv.get("llm_scrubbed_spans"):
+                            new_risk = "scrubbed"
+                        else:
+                            new_risk = "clean"
+
+                        priv["privacy_quarantine"] = must_q
+                        priv["privacy_risk"] = new_risk
+                        meta["privacy"] = priv
+
+                        should_queue_llm = bool(
+                            queue_llm_rejudge
+                            and (include_subagents or not row["is_subagent"])
+                            and (force_rejudge_all or "pii_chunks_total" not in priv)
                         )
+                        new_judged_by = "pending_privacy_rescan" if should_queue_llm else row["judged_by_model"]
+                        if should_queue_llm:
+                            queued_llm += 1
 
-                    was_quarantined = bool(row["privacy_quarantine"])
-                    must_q = bool(
-                        was_quarantined
-                        or fw.audit.privacy_quarantine
-                        or priv.get("financial_records_detected")
-                        or priv.get("personal_mail_detected")
-                        or priv.get("llm_sensitive_domain")
-                    )
-                    if must_q and not was_quarantined:
-                        newly_quarantined += 1
-
-                    if must_q:
-                        new_risk = "quarantined"
-                    elif row["privacy_risk"] == "scrubbed" or int(priv.get("total_redactions") or 0) > 0 or priv.get("llm_scrubbed_spans"):
-                        new_risk = "scrubbed"
-                    else:
-                        new_risk = "clean"
-
-                    priv["privacy_quarantine"] = must_q
-                    priv["privacy_risk"] = new_risk
-                    meta["privacy"] = priv
-
-                    should_queue_llm = bool(
-                        queue_llm_rejudge
-                        and (include_subagents or not row["is_subagent"])
-                        and (force_rejudge_all or "pii_chunks_total" not in priv)
-                    )
-                    new_judged_by = "pending_privacy_rescan" if should_queue_llm else row["judged_by_model"]
-                    if should_queue_llm:
-                        queued_llm += 1
-
-                    row_changed = (
-                        delta_red > 0
-                        or must_q != was_quarantined
-                        or new_risk != row["privacy_risk"]
-                        or new_title != orig_title
-                        or new_proj != orig_proj
-                        or new_judged_by != row["judged_by_model"]
-                    )
-                    if row_changed:
-                        if delta_red > 0 or must_q != was_quarantined:
-                            modified += 1
-                        new_redactions += delta_red
-                        cur.execute(
-                            """
-                            UPDATE sessions
-                            SET title = %s,
-                                project = %s,
-                                messages = %s,
-                                metadata = %s,
-                                privacy_quarantine = %s,
-                                privacy_risk = %s,
-                                judged_by_model = %s
-                            WHERE id = %s
-                            """,
-                            (
-                                new_title,
-                                new_proj,
-                                self._Jsonb(new_msgs),
-                                self._Jsonb(meta),
-                                must_q,
-                                new_risk,
-                                new_judged_by,
-                                sid,
-                            ),
+                        row_changed = (
+                            delta_red > 0
+                            or must_q != was_quarantined
+                            or new_risk != row["privacy_risk"]
+                            or new_title != orig_title
+                            or new_proj != orig_proj
+                            or new_judged_by != row["judged_by_model"]
                         )
-            conn.commit()
+                        if row_changed:
+                            if delta_red > 0 or must_q != was_quarantined:
+                                modified += 1
+                            new_redactions += delta_red
+                            cur.execute(
+                                """
+                                UPDATE sessions
+                                SET title = %s,
+                                    project = %s,
+                                    messages = %s,
+                                    metadata = %s,
+                                    privacy_quarantine = %s,
+                                    privacy_risk = %s,
+                                    judged_by_model = %s
+                                WHERE id = %s
+                                """,
+                                (
+                                    new_title,
+                                    new_proj,
+                                    self._Jsonb(new_msgs),
+                                    self._Jsonb(meta),
+                                    must_q,
+                                    new_risk,
+                                    new_judged_by,
+                                    sid,
+                                ),
+                            )
+                conn.commit()
+            if callable(progress_cb):
+                progress_cb(scanned, total_count, last_title)
 
         return {
             "sessions_scanned": scanned,

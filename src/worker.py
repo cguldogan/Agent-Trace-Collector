@@ -594,13 +594,16 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                     wake_for_scan = False
                     wake_for_judge_only = False
                     wake_for_autoscrub = False
+                    wake_for_privacy_rescan = False
                     for notify in listen_conn.notifies(timeout=0.05):
                         payload = (notify.payload or "").strip()
                         log.info("received wake notification: %s", payload)
                         if payload == "force_scan":
                             force_next = True
                             wake_for_scan = True
-                        elif payload in ("run_llm_judge", "rescan_privacy_all"):
+                        elif payload == "rescan_privacy_all":
+                            wake_for_privacy_rescan = True
+                        elif payload == "run_llm_judge":
                             wake_for_judge_only = True
                         elif payload == "auto_scrub_quarantined":
                             wake_for_autoscrub = True
@@ -617,6 +620,41 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                             wake_for_scan = True
                     if wake_for_scan:
                         break
+                    if wake_for_privacy_rescan:
+                        try:
+                            cfg_now = store.get_llm_config(mask_secret=False)
+                            stats_res = store.rescrub_all_stored_sessions(
+                                queue_llm_rejudge=True,
+                                force_rejudge_all=False,
+                                include_subagents=bool(cfg_now.get("include_subagents", False)),
+                                progress_cb=lambda done_n, tot_n, cur_title: store.update_heartbeat(
+                                    scan_interval_sec=interval_sec,
+                                    mode="scanning",
+                                    current_agent=f"Presidio Rescan ({done_n}/{tot_n})",
+                                    active_items=[{
+                                        "id": "",
+                                        "agent": "presidio",
+                                        "project": f"{done_n} / {tot_n} archived sessions",
+                                        "title": f"Deterministic Firewall: {cur_title}",
+                                    }],
+                                ),
+                            )
+                            log.info(
+                                "Full-corpus Presidio rescan complete: scanned=%d modified=%d new_redactions=%d newly_quarantined=%d queued_llm=%d",
+                                stats_res["sessions_scanned"],
+                                stats_res["sessions_modified"],
+                                stats_res["new_redactions"],
+                                stats_res["newly_quarantined"],
+                                stats_res["queued_for_llm"],
+                            )
+                            run_llm_judge_batch(store, force_run=True, drain_backlog=True)
+                        except Exception as rexc:
+                            log.warning("full-corpus privacy rescan failed: %s", rexc)
+                        store.update_heartbeat(
+                            scan_interval_sec=interval_sec,
+                            next_scan_at=next_scan_dt,
+                            mode="idle",
+                        )
                     if wake_for_autoscrub:
                         try:
                             run_auto_scrub_quarantined(store)

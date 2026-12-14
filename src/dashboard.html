@@ -1889,22 +1889,21 @@ async function triggerAutoScrub(btn) {
 async function triggerFullPrivacyRescan(btn) {
   const orig = btn.textContent;
   btn.disabled = true;
-  btn.textContent = 'Running Deterministic Presidio Pass...';
+  btn.textContent = 'Starting Background Rescan...';
   try {
     const r = await fetch('/api/privacy/rescan-all', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ queue_llm_rejudge: true, force_rejudge_all: false }),
+      body: '{}',
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Full privacy rescan failed');
     showLlmBanner(
-      `<span style="color:var(--green)">✓ Deterministic Presidio firewall re-scanned <strong>${fmtNum(d.sessions_scanned)}</strong> archived sessions ` +
-      `(<strong>+${fmtNum(d.new_redactions)}</strong> new structured redactions, <strong>+${fmtNum(d.newly_quarantined)}</strong> newly quarantined) ` +
-      `and queued <strong>${fmtNum(d.queued_for_llm)}</strong> session(s) for full-coverage chunked LLM PII auditing in the background!</span>`,
+      `<span style="color:var(--green)">✓ Full-corpus Presidio + Chunked LLM Privacy Rescan started in background! ` +
+      `Hover over the top-right <strong>Worker Pill</strong> to watch live progress and queued trajectories.</span>`,
       false
     );
-    loadStats();
+    setTimeout(loadStats, 1000);
   } catch (err) {
     showLlmBanner(`<span style="color:var(--red)">Full privacy rescan error: ${esc(err.message)}</span>`, true);
   } finally {

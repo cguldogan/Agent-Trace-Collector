@@ -395,15 +395,8 @@ def create_handler(store: PostgresTraceStore):
                     return
 
                 if path == "/api/privacy/rescan-all":
-                    cfg = store.get_llm_config(mask_secret=False)
-                    stats = store.rescrub_all_stored_sessions(
-                        queue_llm_rejudge=bool(body.get("queue_llm_rejudge", True)),
-                        force_rejudge_all=bool(body.get("force_rejudge_all", False)),
-                        include_subagents=bool(body.get("include_subagents", cfg.get("include_subagents", False))),
-                    )
-                    if stats.get("queued_for_llm", 0) > 0:
-                        store.notify_wake(reason="rescan_privacy_all")
-                    self._send_json(200, {"ok": True, **stats})
+                    store.notify_wake(reason="rescan_privacy_all")
+                    self._send_json(200, {"ok": True, "notified": "rescan_privacy_all"})
                     return
 
                 if path == "/api/privacy/auto-scrub":
