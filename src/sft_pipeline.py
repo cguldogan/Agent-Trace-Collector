@@ -378,7 +378,7 @@ def _remap_unified_args(canonical_name: str, raw_args: Dict[str, Any]) -> Dict[s
             if k in args and args[k] is not None:
                 out["new_string"] = str(args.pop(k))
                 break
-        for k in ("patch", "diff", "input", "raw"):
+        for k in ("patch", "patchText", "diff", "input", "raw"):
             if k in args and args[k] is not None and "old_string" not in out:
                 out["patch"] = str(args.pop(k))
                 break

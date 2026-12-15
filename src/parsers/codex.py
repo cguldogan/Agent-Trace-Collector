@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -13,6 +14,8 @@ from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import NormalizedSession, finalize_session
+
+ROLLOUT_UUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
 
 FAST_SKIP_MARKERS = (
     '"type":"world_state"',
@@ -74,7 +77,19 @@ def _load_codex_state_threads(codex_root: Optional[str]) -> Dict[str, Dict[str, 
         con.row_factory = sqlite3.Row
         cols = {r["name"] for r in con.execute("PRAGMA table_info(threads)").fetchall()}
         if "id" in cols:
-            sel_cols = [c for c in ("id", "model", "model_provider", "cwd", "title", "attached_thread_parent_id") if c in cols]
+            wanted = (
+                "id",
+                "model",
+                "model_provider",
+                "cwd",
+                "title",
+                "attached_thread_parent_id",
+                "source",
+                "thread_source",
+                "agent_nickname",
+                "agent_path",
+            )
+            sel_cols = [c for c in wanted if c in cols]
             for row in con.execute(f"SELECT {', '.join(sel_cols)} FROM threads"):
                 rd = dict(row)
                 tid = str(rd.get("id") or "")
@@ -140,13 +155,63 @@ def _normalize_codex_tool_def(tool_obj: Dict[str, Any]) -> Optional[Dict[str, An
     }
 
 
+def _extract_subagent_lineage(
+    *,
+    session_id: str,
+    parent_thread_id: Any = None,
+    thread_source: Any = None,
+    source_val: Any = None,
+    attached_parent_id: Any = None,
+) -> Tuple[bool, Optional[str], str]:
+    """Detect Codex subagent threads (`thread_spawn`, `guardian_review`, or `attached_thread_parent_id`)
+    and return `(is_subagent, parent_raw_id, subagent_kind)`."""
+    is_sub = False
+    parent_raw: Optional[str] = None
+    sub_kind = ""
+
+    tsrc = str(thread_source or "").strip()
+    if tsrc in ("subagent", "guardian_review"):
+        is_sub = True
+        sub_kind = tsrc
+
+    src_obj = source_val
+    if isinstance(src_obj, str) and src_obj.lstrip().startswith("{"):
+        try:
+            src_obj = json.loads(src_obj)
+        except Exception:
+            src_obj = None
+    if isinstance(src_obj, dict) and isinstance(src_obj.get("subagent"), dict):
+        is_sub = True
+        sub_d = src_obj["subagent"]
+        if isinstance(sub_d.get("thread_spawn"), dict):
+            sub_kind = sub_kind or "thread_spawn"
+            pt = sub_d["thread_spawn"].get("parent_thread_id")
+            if isinstance(pt, str) and pt and pt != session_id:
+                parent_raw = pt
+        elif sub_d.get("other"):
+            sub_kind = sub_kind or str(sub_d["other"])
+
+    for cand in (parent_thread_id, attached_parent_id):
+        if isinstance(cand, str) and cand.strip() and cand.strip() != session_id:
+            is_sub = True
+            if not parent_raw:
+                parent_raw = cand.strip()
+
+    return is_sub, parent_raw, sub_kind
+
+
 def parse_codex_file(path: str) -> List[NormalizedSession]:
     base_name = os.path.splitext(os.path.basename(path))[0]
-    session_id = base_name
+    m_uuid = ROLLOUT_UUID_RE.search(base_name)
+    session_id = m_uuid.group(1) if m_uuid else base_name
     cwd = ""
     raw_title = ""
     parent_session_id: Optional[str] = None
     is_subagent = False
+    subagent_kind = ""
+    agent_nickname = ""
+    agent_path = ""
+    root_cli_session_id = ""
     model_provider = ""
     models: Counter = Counter()
     current_model = ""
@@ -207,9 +272,30 @@ def parse_codex_file(path: str) -> List[NormalizedSession]:
                     continue
 
                 if rtype == "session_meta":
-                    sid = payload.get("session_id") or payload.get("id")
+                    # `id` is this thread's unique UUID (critical for spawned subagents!), whereas
+                    # `session_id` is the root CLI session UUID shared with the parent thread.
+                    sid = payload.get("id") or payload.get("session_id")
                     if isinstance(sid, str) and sid:
                         session_id = sid
+                    if isinstance(payload.get("session_id"), str) and payload["session_id"]:
+                        root_cli_session_id = payload["session_id"]
+                    if isinstance(payload.get("agent_nickname"), str) and payload["agent_nickname"]:
+                        agent_nickname = payload["agent_nickname"]
+                    if isinstance(payload.get("agent_path"), str) and payload["agent_path"]:
+                        agent_path = payload["agent_path"]
+                    sub_flag, p_raw, s_kind = _extract_subagent_lineage(
+                        session_id=session_id,
+                        parent_thread_id=payload.get("parent_thread_id") or (
+                            root_cli_session_id if root_cli_session_id and root_cli_session_id != session_id else None
+                        ),
+                        thread_source=payload.get("thread_source"),
+                        source_val=payload.get("source"),
+                    )
+                    if sub_flag:
+                        is_subagent = True
+                        subagent_kind = s_kind or subagent_kind
+                        if p_raw:
+                            parent_session_id = f"codex:{p_raw}"
                     if isinstance(payload.get("cwd"), str) and not cwd:
                         cwd = payload["cwd"]
                     if isinstance(payload.get("model"), str) and payload["model"]:
@@ -261,8 +347,13 @@ def parse_codex_file(path: str) -> List[NormalizedSession]:
                         if not text:
                             continue
                         if role == "user":
-                            # Skip injected AGENTS.md / environment_context blocks if wrapped
-                            if text.startswith(("<environment_context>", "<permissions instructions>", "# AGENTS.md instructions")):
+                            # Skip injected AGENTS.md / environment_context / plugin catalog blocks
+                            if text.startswith((
+                                "<environment_context>",
+                                "<permissions instructions>",
+                                "# AGENTS.md instructions",
+                                "<recommended_plugins>",
+                            )):
                                 continue
                             flush_assistant_step()
                             raw_messages.append({"role": "user", "content": text})
@@ -274,6 +365,20 @@ def parse_codex_file(path: str) -> List[NormalizedSession]:
                                 flush_assistant_step()
                             pending_text.append(text)
                             flush_assistant_step()
+
+                    elif ptype == "agent_message":
+                        # Multi-agent subagent task handoffs (`Message Type: NEW_TASK` from `/root`)
+                        text = _extract_codex_content_text(payload.get("content")).strip()
+                        author = str(payload.get("author") or "")
+                        recipient = str(payload.get("recipient") or "")
+                        has_user_msg = any(m.get("role") == "user" for m in raw_messages)
+                        is_incoming = (not agent_path and author == "/root") or (agent_path and recipient == agent_path) or not has_user_msg
+                        if text and is_incoming:
+                            flush_assistant_step()
+                            if raw_messages and raw_messages[-1].get("role") == "user":
+                                raw_messages[-1]["content"] = f"{raw_messages[-1]['content']}\n\n{text}".strip()
+                            else:
+                                raw_messages.append({"role": "user", "content": text})
 
                     elif ptype in ("function_call", "custom_tool_call"):
                         if current_model:
@@ -324,9 +429,32 @@ def parse_codex_file(path: str) -> List[NormalizedSession]:
         cwd = tmeta["cwd"]
     if isinstance(tmeta.get("title"), str) and tmeta["title"].strip():
         raw_title = tmeta["title"].strip().splitlines()[0][:140]
-    if isinstance(tmeta.get("attached_thread_parent_id"), str) and tmeta["attached_thread_parent_id"]:
+    if not agent_nickname and isinstance(tmeta.get("agent_nickname"), str) and tmeta["agent_nickname"]:
+        agent_nickname = tmeta["agent_nickname"]
+    if not agent_path and isinstance(tmeta.get("agent_path"), str) and tmeta["agent_path"]:
+        agent_path = tmeta["agent_path"]
+    db_sub, db_parent, db_kind = _extract_subagent_lineage(
+        session_id=session_id,
+        thread_source=tmeta.get("thread_source"),
+        source_val=tmeta.get("source"),
+        attached_parent_id=tmeta.get("attached_thread_parent_id"),
+    )
+    if db_sub:
         is_subagent = True
-        parent_session_id = f"codex:{tmeta['attached_thread_parent_id']}"
+        subagent_kind = subagent_kind or db_kind
+        if db_parent and not parent_session_id:
+            parent_session_id = f"codex:{db_parent}"
+    if is_subagent and not raw_title and (agent_nickname or agent_path):
+        label_parts = [f"[{agent_nickname}]" if agent_nickname else "", agent_path]
+        raw_title = " ".join(p for p in label_parts if p).strip()[:140]
+
+    extra_meta: Dict[str, Any] = {}
+    if subagent_kind:
+        extra_meta["subagent_kind"] = subagent_kind
+    if agent_nickname:
+        extra_meta["agent_nickname"] = agent_nickname
+    if agent_path:
+        extra_meta["agent_path"] = agent_path
 
     norm = finalize_session(
         agent="codex",
@@ -344,5 +472,6 @@ def parse_codex_file(path: str) -> List[NormalizedSession]:
         output_tokens=out_tok,
         cache_read_tokens=cr_tok,
         captured_tools=list(captured_tools.values()),
+        extra_metadata=extra_meta or None,
     )
     return [norm] if norm else []

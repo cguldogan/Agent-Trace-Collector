@@ -11,6 +11,37 @@ from typing import Any, Dict, List, Optional
 from . import NormalizedSession, finalize_session
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>")
+SYS_MSG_ENV_RE = re.compile(
+    r"(?:^|\n)\[Message\]\s+timestamp=\S+\s+sender=([^\s]+)\s+priority=\S+\s+content=([\s\S]*)$"
+)
+
+
+def _extract_system_message(raw_c: str) -> tuple[Optional[str], str]:
+    """Extract `(sender_id, message_body)` from Antigravity `SYSTEM_MESSAGE` payloads
+    (subagent `invoke_subagent`/`send_message` prompts, subagent replies, and async task wakeups).
+    Note: Antigravity's preamble itself mentions `<SYSTEM_MESSAGE>` literally before the real block."""
+    txt = raw_c or ""
+    end_idx = txt.rfind("</SYSTEM_MESSAGE>")
+    if end_idx != -1:
+        start_idx = txt.rfind("<SYSTEM_MESSAGE>", 0, end_idx)
+        if start_idx != -1:
+            txt = txt[start_idx + len("<SYSTEM_MESSAGE>") : end_idx]
+    inner = txt.strip()
+    if not inner:
+        return None, ""
+    m_env = SYS_MSG_ENV_RE.search(inner)
+    if m_env:
+        return m_env.group(1).strip(), m_env.group(2).strip()
+    return None, inner
+
+
+def _append_user_turn(raw_messages: List[Dict[str, Any]], text: str) -> None:
+    if not text:
+        return
+    if raw_messages and raw_messages[-1].get("role") == "user":
+        raw_messages[-1]["content"] = f"{raw_messages[-1].get('content', '')}\n\n{text}".strip()
+    else:
+        raw_messages.append({"role": "user", "content": text})
 
 
 def discover_antigravity_files(root_dir: str) -> List[str]:
@@ -55,6 +86,9 @@ def parse_antigravity_file(path: str) -> List[NormalizedSession]:
 
     raw_messages: List[Dict[str, Any]] = []
     pending_call_ids: List[str] = []
+    saw_user_input = False
+    is_subagent = False
+    parent_session_id: Optional[str] = None
 
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -80,12 +114,25 @@ def parse_antigravity_file(path: str) -> List[NormalizedSession]:
                 step_idx = obj.get("step_index", len(raw_messages))
 
                 if etype == "USER_INPUT":
+                    saw_user_input = True
+                    is_subagent = False
+                    parent_session_id = None
                     pending_call_ids.clear()
                     raw_c = str(obj.get("content") or "")
                     m = USER_REQ_RE.search(raw_c)
                     user_text = (m.group(1) if m else raw_c).strip()
-                    if user_text:
-                        raw_messages.append({"role": "user", "content": user_text})
+                    _append_user_turn(raw_messages, user_text)
+
+                elif etype == "SYSTEM_MESSAGE":
+                    pending_call_ids.clear()
+                    sender_raw, msg_body = _extract_system_message(str(obj.get("content") or ""))
+                    if not saw_user_input and not raw_messages:
+                        is_subagent = True
+                        if sender_raw:
+                            base_sender = sender_raw.split("/", 1)[0].strip()
+                            if base_sender and base_sender != conv_id and len(base_sender) >= 8:
+                                parent_session_id = f"antigravity:{base_sender}"
+                    _append_user_turn(raw_messages, msg_body)
 
                 elif etype == "PLANNER_RESPONSE":
                     pending_call_ids.clear()
@@ -142,6 +189,8 @@ def parse_antigravity_file(path: str) -> List[NormalizedSession]:
         raw_session_id=conv_id,
         source_key=path,
         raw_messages=raw_messages,
+        parent_session_id=parent_session_id,
+        is_subagent=is_subagent,
         models_counter=dict(models),
         started_at=min_ts,
         updated_at=max_ts,

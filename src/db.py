@@ -176,7 +176,7 @@ def default_llm_config() -> Dict[str, Any]:
         "auto_scrub_pii": True,
         "quarantine_on_llm_pii": True,
         "rejudge_outdated_models": False,
-        "include_subagents": False,
+        "include_subagents": True,
         "system_prompt": JUDGE_SYSTEM,
     }
 
@@ -535,7 +535,7 @@ class PostgresTraceStore:
         """Never-delete tombstone rule: when host files disappear, mark them rescued in Postgres."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT source_key FROM ingest_sources WHERE agent = %s AND status = 'active'",
+                "SELECT source_key FROM ingest_sources WHERE agent = %s AND status = 'active' AND source_key NOT LIKE 'remote:%%'",
                 (agent,),
             ).fetchall()
             missing = [r["source_key"] for r in rows if r["source_key"] not in seen_keys]
@@ -669,13 +669,16 @@ class PostgresTraceStore:
         raw_prefixes = str(filters.get("model_prefix") or "").strip()
         if raw_prefixes:
             prefs = [p.strip() for p in raw_prefixes.split(",") if p.strip()]
-            if len(prefs) == 1:
-                clauses.append("primary_model ILIKE %s")
-                params.append(prefs[0] + "%")
-            elif prefs:
-                or_sql = " OR ".join("primary_model ILIKE %s" for _ in prefs)
-                clauses.append(f"({or_sql})")
-                params.extend(p + "%" for p in prefs)
+            if prefs:
+                # Match both bare prefixes (`claude-opus%`) and vendor-prefixed IDs (`anthropic/claude-opus%`)
+                or_parts: List[str] = []
+                for p in prefs:
+                    or_parts.append("primary_model ILIKE %s")
+                    params.append(p + "%")
+                    if "/" not in p:
+                        or_parts.append("primary_model ILIKE %s")
+                        params.append("%/" + p + "%")
+                clauses.append(f"({' OR '.join(or_parts)})")
 
         if filters.get("exclude_local_models"):
             clauses.append("primary_model <> 'unknown'")

@@ -961,7 +961,7 @@
         <label class="chk"><input type="checkbox" id="exSplitWindows" checked /> Split Oversized Sessions at Turn Checkpoints (≤ Context Window) <span class="tip" tabindex="0" data-tip="Splits multi-turn 60k–130k trajectories at user-turn boundaries (with prior workspace file &amp; goal handoff headers) so Turns 2–4 (tests &amp; verification) are never clipped by max_seq_length.">?</span></label>
         <label class="chk"><input type="checkbox" id="exExcludeQuarantined" checked onchange="previewExportCount()" /> Exclude Privacy-Quarantined Sessions (Recommended)</label>
         <label class="chk"><input type="checkbox" id="exDedupPrefixes" checked /> Deduplicate Forked / Resumed Prefixes <span class="tip" tabindex="0" data-tip="Drops shorter forked/resumed sessions whose turn history is an exact prefix of a longer completed trajectory so early turns aren't overweighted.">?</span></label>
-        <label class="chk"><input type="checkbox" id="exIncludeSub" onchange="previewExportCount()" /> Include Subagent Runs</label>
+        <label class="chk"><input type="checkbox" id="exIncludeSub" checked onchange="previewExportCount()" /> Include Subagent Runs</label>
         <label class="chk"><input type="checkbox" id="exVerifOnly" onchange="previewExportCount()" /> Verified Trajectories Only</label>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">

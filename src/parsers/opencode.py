@@ -107,6 +107,13 @@ def _open_readonly_sqlite(db_path: str) -> Tuple[sqlite3.Connection, Optional[st
     return con, None
 
 
+def _is_router_alias(model_id: Optional[str]) -> bool:
+    if not model_id:
+        return True
+    low = model_id.strip().lower()
+    return low == "auto" or low.endswith("/auto")
+
+
 def _convert_v1_session(
     srow: Dict[str, Any],
     messages_rows: List[Tuple[str, int, str]],
@@ -117,11 +124,13 @@ def _convert_v1_session(
     sid = str(srow["id"])
     parent_id = f"{agent}:{srow['parent_id']}" if srow.get("parent_id") else None
     is_sub = bool(srow.get("parent_id"))
-    models: Counter = Counter()
+    assistant_models: Counter = Counter()
+    fallback_models: Counter = Counter()
     session_model = _model_name(srow.get("model"))
     if session_model:
-        models[session_model] += 1
+        fallback_models[session_model] += 1
 
+    msg_tok_in = msg_tok_out = msg_tok_cr = msg_tok_cw = 0
     raw_messages: List[Dict[str, Any]] = []
     for mid, _tcreated, mdata_raw in messages_rows:
         try:
@@ -129,15 +138,22 @@ def _convert_v1_session(
         except Exception:
             continue
         role = minfo.get("role")
-        m_model = minfo.get("modelID") or minfo.get("model")
-        if isinstance(m_model, dict):
-            m_model = m_model.get("modelID") or m_model.get("id")
-        if isinstance(m_model, str) and m_model:
-            models[m_model] += 1
+        m_model = _model_name(minfo.get("modelID")) or _model_name(minfo.get("model"))
+        if m_model:
+            if role == "assistant" and not _is_router_alias(m_model):
+                assistant_models[m_model] += 1
+            else:
+                fallback_models[m_model] += 1
 
         parts = parts_by_msg.get(mid, [])
         if role == "user":
             texts = [str(p.get("text") or "") for p in parts if p.get("type") == "text" and p.get("text")]
+            if not texts:
+                texts = [
+                    str(p.get("prompt") or p.get("description") or "")
+                    for p in parts
+                    if p.get("type") == "subtask" and (p.get("prompt") or p.get("description"))
+                ]
             joined = "\n\n".join(texts).strip()
             if joined:
                 raw_messages.append({"role": "user", "content": joined})
@@ -145,6 +161,15 @@ def _convert_v1_session(
 
         if role != "assistant":
             continue
+
+        mtoks = minfo.get("tokens")
+        if isinstance(mtoks, dict):
+            msg_tok_in += int(mtoks.get("input") or 0)
+            msg_tok_out += int(mtoks.get("output") or 0) + int(mtoks.get("reasoning") or 0)
+            mcache = mtoks.get("cache")
+            if isinstance(mcache, dict):
+                msg_tok_cr += int(mcache.get("read") or 0)
+                msg_tok_cw += int(mcache.get("write") or 0)
 
         text_buf: List[str] = []
         think_buf: List[str] = []
@@ -203,6 +228,12 @@ def _convert_v1_session(
                     })
         flush_step()
 
+    chosen_models = assistant_models if assistant_models else fallback_models
+    in_tok = int(srow.get("tokens_input") or 0) or msg_tok_in
+    out_tok = (int(srow.get("tokens_output") or 0) + int(srow.get("tokens_reasoning") or 0)) or msg_tok_out
+    cr_tok = int(srow.get("tokens_cache_read") or 0) or msg_tok_cr
+    cw_tok = int(srow.get("tokens_cache_write") or 0) or msg_tok_cw
+
     return finalize_session(
         agent=agent,
         raw_session_id=sid,
@@ -212,13 +243,13 @@ def _convert_v1_session(
         is_subagent=is_sub,
         raw_cwd=str(srow.get("directory") or ""),
         raw_title=str(srow.get("title") or ""),
-        models_counter=dict(models),
+        models_counter=dict(chosen_models),
         started_at=srow.get("time_created"),
         updated_at=srow.get("time_updated"),
-        input_tokens=int(srow.get("tokens_input") or 0),
-        output_tokens=int(srow.get("tokens_output") or 0) + int(srow.get("tokens_reasoning") or 0),
-        cache_read_tokens=int(srow.get("tokens_cache_read") or 0),
-        cache_write_tokens=int(srow.get("tokens_cache_write") or 0),
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cache_read_tokens=cr_tok,
+        cache_write_tokens=cw_tok,
     )
 
 
@@ -231,11 +262,13 @@ def _convert_v2_session(
     sid = str(srow["id"])
     parent_id = f"{agent}:{srow['parent_id']}" if srow.get("parent_id") else None
     is_sub = bool(srow.get("parent_id"))
-    models: Counter = Counter()
+    assistant_models: Counter = Counter()
+    fallback_models: Counter = Counter()
     session_model = _model_name(srow.get("model"))
     if session_model:
-        models[session_model] += 1
+        fallback_models[session_model] += 1
 
+    msg_tok_in = msg_tok_out = msg_tok_cr = msg_tok_cw = 0
     raw_messages: List[Dict[str, Any]] = []
     for _mid, mtype, data_raw in msg_rows:
         try:
@@ -243,15 +276,20 @@ def _convert_v2_session(
         except Exception:
             continue
         if mtype == "user":
-            txt = str(d.get("text") or d.get("content") or "").strip()
+            txt = str(d.get("text") or d.get("content") or d.get("prompt") or "").strip()
             if txt:
                 raw_messages.append({"role": "user", "content": txt})
         elif mtype == "assistant":
-            m_model = d.get("model")
-            if isinstance(m_model, dict):
-                m_model = m_model.get("modelID") or m_model.get("id")
-            if isinstance(m_model, str) and m_model:
-                models[m_model] += 1
+            m_model = _model_name(d.get("modelID")) or _model_name(d.get("model"))
+            if m_model:
+                if not _is_router_alias(m_model):
+                    assistant_models[m_model] += 1
+                else:
+                    fallback_models[m_model] += 1
+            mtoks = d.get("tokens")
+            if isinstance(mtoks, dict):
+                msg_tok_in += int(mtoks.get("input") or 0)
+                msg_tok_out += int(mtoks.get("output") or 0) + int(mtoks.get("reasoning") or 0)
             content = d.get("content")
             if isinstance(content, str) and content.strip():
                 raw_messages.append({"role": "assistant", "content": content.strip()})
@@ -313,6 +351,12 @@ def _convert_v2_session(
                     "is_error": bool(d.get("isError") or d.get("status") == "error"),
                 })
 
+    chosen_models = assistant_models if assistant_models else fallback_models
+    in_tok = int(srow.get("tokens_input") or 0) or msg_tok_in
+    out_tok = (int(srow.get("tokens_output") or 0) + int(srow.get("tokens_reasoning") or 0)) or msg_tok_out
+    cr_tok = int(srow.get("tokens_cache_read") or 0) or msg_tok_cr
+    cw_tok = int(srow.get("tokens_cache_write") or 0) or msg_tok_cw
+
     return finalize_session(
         agent=agent,
         raw_session_id=sid,
@@ -322,13 +366,13 @@ def _convert_v2_session(
         is_subagent=is_sub,
         raw_cwd=str(srow.get("directory") or ""),
         raw_title=str(srow.get("title") or ""),
-        models_counter=dict(models),
+        models_counter=dict(chosen_models),
         started_at=srow.get("time_created"),
         updated_at=srow.get("time_updated"),
-        input_tokens=int(srow.get("tokens_input") or 0),
-        output_tokens=int(srow.get("tokens_output") or 0) + int(srow.get("tokens_reasoning") or 0),
-        cache_read_tokens=int(srow.get("tokens_cache_read") or 0),
-        cache_write_tokens=int(srow.get("tokens_cache_write") or 0),
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cache_read_tokens=cr_tok,
+        cache_write_tokens=cw_tok,
     )
 
 

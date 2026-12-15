@@ -1974,5 +1974,181 @@ class CollectorTestSuite(unittest.TestCase):
         os.environ["KILO_DIR"] = "/traces/kilo"
         self.assertEqual(default_trace_roots()["kilo"], "/traces/kilo")
 
+    def test_antigravity_codex_and_kilo_subagent_capture(self) -> None:
+        import sqlite3
+        from src.parsers.antigravity import parse_antigravity_file
+        from src.parsers.codex import parse_codex_file
+        from src.parsers.kilo import parse_kilo_db
+        from src.sft_pipeline import prepare_portable_record
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Antigravity subagent (SYSTEM_MESSAGE prompt + sender=<parent_uuid> + coalesced task wakeups)
+            agy_dir = os.path.join(td, "brain", "sub-uuid-9999", ".system_generated", "logs")
+            os.makedirs(agy_dir, exist_ok=True)
+            agy_log = os.path.join(agy_dir, "transcript_full.jsonl")
+            agy_events = [
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-15T10:00:00Z",
+                    "content": (
+                        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                        "<SYSTEM_MESSAGE>\n"
+                        "[Message] timestamp=2026-12-15T10:00:00Z sender=parent-uuid-1111 priority=MESSAGE_PRIORITY_HIGH "
+                        "content=Run xUnit tests on OrderService and report results.\n"
+                        "</SYSTEM_MESSAGE>"
+                    ),
+                },
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-3.1-pro",
+                    "created_at": "2026-12-15T10:00:05Z",
+                    "thinking": "Running dotnet test.",
+                    "content": "",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "dotnet test"}}],
+                },
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "created_at": "2026-12-15T10:00:08Z",
+                    "content": "Command exited with code 0.\nPassed! - Failed: 0, Passed: 18",
+                },
+                {
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-3.1-pro",
+                    "created_at": "2026-12-15T10:00:10Z",
+                    "content": "All 18 OrderService xUnit tests passed cleanly.",
+                },
+            ]
+            with open(agy_log, "w", encoding="utf-8") as fh:
+                for ev in agy_events:
+                    fh.write(json.dumps(ev) + "\n")
+            agy_parsed = parse_antigravity_file(agy_log)
+            self.assertEqual(len(agy_parsed), 1)
+            self.assertEqual(agy_parsed[0].id, "antigravity:sub-uuid-9999")
+            self.assertTrue(agy_parsed[0].is_subagent)
+            self.assertEqual(agy_parsed[0].parent_session_id, "antigravity:parent-uuid-1111")
+            self.assertIn("OrderService", agy_parsed[0].title)
+
+            # 2. Codex multi-agent `thread_spawn` subagent (unique `payload.id` vs shared `payload.session_id` + `agent_message` NEW_TASK)
+            cx_dir = os.path.join(td, "codex", "sessions", "2026", "12", "15")
+            os.makedirs(cx_dir, exist_ok=True)
+            cx_log = os.path.join(cx_dir, "rollout-2026-12-15T10-00-00-019f9c12-c5ab-7620-8179-35b8910911da.jsonl")
+            cx_events = [
+                {
+                    "timestamp": "2026-12-15T10:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "019f9c12-c5ab-7620-8179-35b8910911da",
+                        "session_id": "019f9c11-97a9-7103-8f5d-857a24bd0dcd",
+                        "parent_thread_id": "019f9c11-97a9-7103-8f5d-857a24bd0dcd",
+                        "cwd": "/workspace/project",
+                        "model": "gpt-5.4",
+                        "thread_source": "subagent",
+                        "agent_nickname": "Einstein",
+                        "agent_path": "/root/core_data_sync_audit",
+                        "source": {
+                            "subagent": {
+                                "thread_spawn": {
+                                    "parent_thread_id": "019f9c11-97a9-7103-8f5d-857a24bd0dcd",
+                                    "depth": 1,
+                                    "agent_nickname": "Einstein",
+                                    "agent_path": "/root/core_data_sync_audit",
+                                }
+                            }
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T10:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "<recommended_plugins>\nBoilerplate plugin catalog"}],
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T10:00:02Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "agent_message",
+                        "author": "/root",
+                        "recipient": "/root/core_data_sync_audit",
+                        "content": [{"type": "input_text", "text": "Message Type: NEW_TASK\nAudit repository concurrency locks."}],
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T10:00:05Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Audited repository concurrency locks and verified thread safety."}],
+                    },
+                },
+            ]
+            with open(cx_log, "w", encoding="utf-8") as fh:
+                for ev in cx_events:
+                    fh.write(json.dumps(ev) + "\n")
+            cx_parsed = parse_codex_file(cx_log)
+            self.assertEqual(len(cx_parsed), 1)
+            self.assertEqual(cx_parsed[0].id, "codex:019f9c12-c5ab-7620-8179-35b8910911da")
+            self.assertTrue(cx_parsed[0].is_subagent)
+            self.assertEqual(cx_parsed[0].parent_session_id, "codex:019f9c11-97a9-7103-8f5d-857a24bd0dcd")
+            self.assertEqual(cx_parsed[0].metadata.get("agent_nickname"), "Einstein")
+
+            # 3. Kilo `kilo/auto` router resolves to assistant teacher model, `subtask` prompt fallback, and `patchText` unified arg
+            k_root = os.path.join(td, "kilo_router")
+            os.makedirs(k_root, exist_ok=True)
+            k_db = os.path.join(k_root, "kilo.db")
+            con = sqlite3.connect(k_db)
+            con.executescript(
+                """
+                CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, model TEXT, time_created INT, time_updated INT);
+                CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INT, data TEXT);
+                CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INT, data TEXT);
+                """
+            )
+            con.execute(
+                "INSERT INTO session VALUES ('ses_sub1', 'ses_parent1', '/workspace/app', 'Subtask fix', ?, 1000, 2000)",
+                (json.dumps({"id": "kilo/auto", "providerID": "kilo"}),),
+            )
+            con.execute("INSERT INTO message VALUES ('m1', 'ses_sub1', 1, ?)", (json.dumps({"role": "user", "modelID": "kilo/auto"}),))
+            con.execute("INSERT INTO part VALUES ('p1', 'm1', 'ses_sub1', 1, ?)", (json.dumps({"type": "subtask", "prompt": "Patch Program.cs CORS middleware"}),))
+            con.execute(
+                "INSERT INTO message VALUES ('m2', 'ses_sub1', 2, ?)",
+                (json.dumps({"role": "assistant", "modelID": "anthropic/claude-opus-4.6", "tokens": {"input": 420, "output": 180}}),),
+            )
+            con.execute(
+                "INSERT INTO part VALUES ('p2', 'm2', 'ses_sub1', 2, ?)",
+                (json.dumps({
+                    "type": "tool",
+                    "callID": "call_patch_1",
+                    "tool": "apply_patch",
+                    "state": {"status": "completed", "input": {"filePath": "Program.cs", "patchText": "@@ -1 +1 @@\n+app.UseCors();"}, "output": "Patched"},
+                }),),
+            )
+            con.execute("INSERT INTO part VALUES ('p3', 'm2', 'ses_sub1', 3, ?)", (json.dumps({"type": "text", "text": "Applied CORS middleware patch cleanly."}),))
+            con.commit()
+            con.close()
+
+            ks = parse_kilo_db(k_root)
+            self.assertEqual(len(ks), 1)
+            self.assertEqual(ks[0].primary_model, "anthropic/claude-opus-4.6")
+            self.assertTrue(ks[0].is_subagent)
+            self.assertEqual(ks[0].parent_session_id, "kilo:ses_parent1")
+            self.assertEqual(ks[0].input_tokens, 420)
+            self.assertEqual(ks[0].output_tokens, 180)
+            rec, errs = prepare_portable_record(asdict(ks[0]), tool_mode="unified")
+            self.assertEqual(errs, [])
+            assert rec is not None
+            asst_tc = next(m["tool_calls"][0] for m in rec["messages"] if m.get("tool_calls"))
+            self.assertEqual(asst_tc["function"]["name"], "edit_file")
+            self.assertIn("patch", json.loads(asst_tc["function"]["arguments"]))
+
+
 if __name__ == "__main__":
     unittest.main()

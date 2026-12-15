@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ PORT = int(os.environ.get("PORT", "8430"))
 EXPORTS_DIR = Path(os.environ.get("EXPORTS_DIR", "/app/exports"))
 CERTS_DIR = Path(os.environ.get("CERTS_DIR", "/app/certs"))
 INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
+MAX_POST_BODY_BYTES = int(os.environ.get("MAX_POST_BODY_BYTES", str(64 * 1024 * 1024)))
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -367,6 +369,9 @@ def create_handler(store: PostgresTraceStore):
                 length = int(self.headers.get("Content-Length", "0") or 0)
             except ValueError:
                 length = 0
+            if length > MAX_POST_BODY_BYTES:
+                self._send_json(413, {"error": f"request payload exceeds {MAX_POST_BODY_BYTES} bytes"})
+                return
             raw_body = self.rfile.read(length) if length > 0 else b""
 
             try:
@@ -641,12 +646,14 @@ def create_handler(store: PostgresTraceStore):
                         self._send_json(403, {"error": "ingest disabled: set INGEST_TOKEN"})
                         return
                     auth = self.headers.get("Authorization", "")
-                    if auth != f"Bearer {INGEST_TOKEN}":
+                    expected_auth = f"Bearer {INGEST_TOKEN}"
+                    if not hmac.compare_digest(auth.encode("utf-8"), expected_auth.encode("utf-8")):
                         self._send_json(401, {"error": "unauthorized"})
                         return
                     incoming = body.get("sessions") or []
                     if not isinstance(incoming, list):
                         raise ValueError("sessions must be an array")
+                    batch_device_id = SAFE_NAME_RE.sub("-", str(body.get("device_id") or "")).strip("-")
                     accepted = 0
                     for item in incoming:
                         if not isinstance(item, dict):
@@ -656,12 +663,26 @@ def create_handler(store: PostgresTraceStore):
                         msgs = item.get("messages") or []
                         if not raw_sid or not isinstance(msgs, list):
                             continue
+                        dev_id = SAFE_NAME_RE.sub("-", str(item.get("device_id") or batch_device_id or "")).strip("-")
+                        src_key = f"remote:{dev_id}:{agent}:{raw_sid}" if dev_id else f"remote:{agent}:{raw_sid}"
+                        scoped_raw_sid = f"{dev_id}:{raw_sid}" if (dev_id and not raw_sid.startswith(f"{dev_id}:")) else raw_sid
+                        raw_parent = item.get("parent_session_id")
+                        parent_sid: Optional[str] = None
+                        if isinstance(raw_parent, str) and raw_parent.strip():
+                            p_val = raw_parent.strip()
+                            if ":" in p_val:
+                                p_ag, p_rest = p_val.split(":", 1)
+                                parent_sid = f"{p_ag}:{dev_id}:{p_rest}" if (dev_id and not p_rest.startswith(f"{dev_id}:")) else p_val
+                            else:
+                                parent_sid = f"{agent}:{dev_id}:{p_val}" if dev_id else f"{agent}:{p_val}"
+                        extra_meta = {"device_id": dev_id} if dev_id else None
                         norm = finalize_session(
                             agent=agent,
-                            raw_session_id=raw_sid,
-                            source_key=f"remote:{agent}:{raw_sid}",
+                            raw_session_id=scoped_raw_sid,
+                            source_key=src_key,
                             raw_messages=msgs,
-                            is_subagent=bool(item.get("is_subagent", False)),
+                            parent_session_id=parent_sid,
+                            is_subagent=bool(item.get("is_subagent", False) or parent_sid),
                             raw_cwd=str(item.get("cwd") or ""),
                             raw_title=str(item.get("title") or ""),
                             models_counter={str(item.get("model") or "unknown"): 1},
@@ -669,6 +690,7 @@ def create_handler(store: PostgresTraceStore):
                             updated_at=item.get("updated_at"),
                             input_tokens=int(item.get("input_tokens") or 0),
                             output_tokens=int(item.get("output_tokens") or 0),
+                            extra_metadata=extra_meta,
                         )
                         if norm:
                             store.upsert_source_and_sessions(
