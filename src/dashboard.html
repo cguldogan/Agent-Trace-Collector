@@ -121,6 +121,8 @@
   .b-processing {
     display: inline-flex;
     align-items: center;
+    white-space: nowrap;
+    flex-shrink: 0;
     background: rgba(188, 140, 255, 0.20);
     border: 1px solid rgba(188, 140, 255, 0.45);
     color: #e2c5ff;
@@ -128,6 +130,8 @@
   .b-queued {
     display: inline-flex;
     align-items: center;
+    white-space: nowrap;
+    flex-shrink: 0;
     background: rgba(88, 166, 255, 0.14);
     border: 1px solid rgba(88, 166, 255, 0.34);
     color: var(--accent);
@@ -151,6 +155,8 @@
   .btn-processing {
     display: inline-flex;
     align-items: center;
+    white-space: nowrap;
+    flex-shrink: 0;
     padding: 2px 8px;
     font-size: 11px;
     border-color: rgba(188, 140, 255, 0.55);
@@ -232,7 +238,10 @@
   th { color: var(--muted); font-weight: 600; font-size: 12px; }
   tr.clickable:hover { background: var(--panel-2); cursor: pointer; }
   .badge {
-    display: inline-block;
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+    flex-shrink: 0;
     padding: 2px 7px;
     border-radius: 5px;
     font-size: 11px;
@@ -1209,10 +1218,10 @@ function privacyBadge(row, activeItem) {
   const act = activeItem !== undefined ? activeItem : getActiveItemForSession(row && row.id);
   if (act) {
     const st = formatProcessingStage(act);
-    return `<div style="display:inline-flex;flex-direction:column;align-items:flex-start">` +
-      `<span class="badge b-processing" title="${esc(st.tip)}"><span class="spin-ring"></span>${esc(st.label)}</span>` +
-      (st.pct != null ? `<div class="row-prog"><div class="row-prog-fill" style="width:${st.pct}%"></div></div>` : '') +
-      `</div>`;
+    const fillStyle = st.pct != null
+      ? ` style="background:linear-gradient(90deg, rgba(188,140,255,0.36) ${st.pct}%, rgba(188,140,255,0.11) ${st.pct}%)"`
+      : '';
+    return `<span class="badge b-processing"${fillStyle} title="${esc(st.tip)}"><span class="spin-ring"></span>${esc(st.label)}</span>`;
   }
   if (row.judged_by_model === 'pending_single_rejudge') {
     return `<span class="badge b-queued" title="Queued at Priority #1 for uncapped Local LLM Re-Judge &amp; PII Chunk Scan"><span class="pulse-dot"></span>Queued (Next)</span>`;
@@ -1293,14 +1302,16 @@ async function loadStats() {
       const clickAttr = hasId ? `onclick="event.stopPropagation(); document.getElementById('workerPillWrap').classList.remove('open'); openSession('${encodeURIComponent(it.id)}')"` : '';
       const st = isActive ? formatProcessingStage(it) : null;
       const dispTitle = (isActive && it.base_title) ? it.base_title : (it.title || it.id || 'Task');
+      const fillStyle = (isActive && st && st.pct != null)
+        ? ` style="background:linear-gradient(90deg, rgba(188,140,255,0.36) ${st.pct}%, rgba(188,140,255,0.11) ${st.pct}%)"`
+        : '';
       return `<div class="qp-item ${hasId ? 'clickable' : ''} ${isActive ? 'active-gpu' : ''}" ${clickAttr}>
-        <div style="min-width:0;flex:1 1 auto">
+        <div style="min-width:0;flex:1 1 0">
           <div class="qp-title">${esc(dispTitle)}</div>
           <div class="qp-sub">${it.agent ? agentBadge(it.agent) + ' ' : ''}<span class="mono">${esc(it.project || '')}</span>${it.message_count ? ` • ${fmtNum(it.message_count)}m` : ''}${it.estimated_sft_tokens ? ` • ${fmtTokens(it.estimated_sft_tokens)} tok` : ''}</div>
-          ${isActive && st && st.pct != null ? `<div class="row-prog" style="max-width:none;margin-top:5px"><div class="row-prog-fill" style="width:${st.pct}%"></div></div>` : ''}
         </div>
         ${isActive
-          ? `<span class="badge b-processing"><span class="spin-ring"></span>${esc(st ? st.label : 'ACTIVE')}</span>`
+          ? `<span class="badge b-processing"${fillStyle}><span class="spin-ring"></span>${esc(st ? st.label : 'ACTIVE')}</span>`
           : `<span class="badge b-queued"><span class="pulse-dot"></span>QUEUED</span>`}
       </div>`;
     };
@@ -1540,9 +1551,9 @@ async function loadSessions(offset) {
     if (act) {
       actBtnHtml = `<button disabled class="btn-processing" title="${esc(st.tip)}"><span class="spin-ring"></span>${st.pct != null ? st.pct + '%' : 'Live'}</button>`;
     } else if (s.judged_by_model === 'pending_single_rejudge') {
-      actBtnHtml = `<button disabled style="padding:2px 8px;font-size:11px;border-color:rgba(88,166,255,0.45);color:var(--accent);opacity:0.85;cursor:default" title="Queued next on background worker"><span class="pulse-dot"></span>Wait</button>`;
+      actBtnHtml = `<button disabled style="display:inline-flex;align-items:center;white-space:nowrap;padding:2px 8px;font-size:11px;border-color:rgba(88,166,255,0.45);color:var(--accent);opacity:0.85;cursor:default" title="Queued next on background worker"><span class="pulse-dot"></span>Wait</button>`;
     } else {
-      actBtnHtml = `<button onclick="queueSingleRejudge(event, '${encodeURIComponent(s.id)}', this)" style="padding:2px 8px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session for uncapped 2-pass Local LLM Re-Judge &amp; PII scan">↻ LLM</button>`;
+      actBtnHtml = `<button onclick="queueSingleRejudge(event, '${encodeURIComponent(s.id)}', this)" style="white-space:nowrap;padding:2px 8px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session for uncapped 2-pass Local LLM Re-Judge &amp; PII scan">↻ LLM</button>`;
     }
     return `
     <tr class="${rowCls}" onclick="openSession('${encodeURIComponent(s.id)}')">
