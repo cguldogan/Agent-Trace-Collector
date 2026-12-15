@@ -768,9 +768,19 @@ class PostgresTraceStore:
                 """,
                 [*params, int(limit), int(offset)],
             ).fetchall()
+            hb = conn.execute(
+                "SELECT mode, current_agent, active_items FROM worker_heartbeats WHERE worker_id = 'primary'"
+            ).fetchone()
+        active_items = (
+            list((hb or {}).get("active_items") or [])
+            if isinstance((hb or {}).get("active_items"), list)
+            else []
+        )
         return {
             "total": int(tot["cnt"] or 0),
             "total_estimated_sft_tokens": int(tot["sft_tokens"] or 0),
+            "worker_mode": (hb or {}).get("mode") or "idle",
+            "active_items": active_items,
             "sessions": rows,
         }
 
@@ -890,6 +900,7 @@ class PostgresTraceStore:
         for start_idx in range(0, total_count, batch_size):
             batch_ids = all_ids[start_idx : start_idx + batch_size]
             last_title = ""
+            last_sid = ""
             with self.connect() as conn:
                 rows = conn.execute(
                     """
@@ -906,6 +917,7 @@ class PostgresTraceStore:
                     for row in rows:
                         scanned += 1
                         sid = row["id"]
+                        last_sid = sid
                         last_title = (row.get("title") or sid)[:80]
                         fw = SessionPrivacyFirewall(session_id=sid, cwd=row.get("cwd") or None)
                         orig_msgs = row["messages"] or []
@@ -1007,7 +1019,10 @@ class PostgresTraceStore:
                             )
                 conn.commit()
             if callable(progress_cb):
-                progress_cb(scanned, total_count, last_title)
+                try:
+                    progress_cb(scanned, total_count, last_title, last_sid)
+                except TypeError:
+                    progress_cb(scanned, total_count, last_title)
 
         return {
             "sessions_scanned": scanned,

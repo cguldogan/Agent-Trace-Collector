@@ -10,6 +10,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -195,6 +196,25 @@ def _query_to_filters(qs: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def create_handler(store: PostgresTraceStore):
+    sync_lock = threading.Lock()
+    sync_active_map: Dict[str, Dict[str, Any]] = {}
+
+    def _merge_active_items(db_items: Any) -> list[Dict[str, Any]]:
+        merged_by_id: Dict[str, Dict[str, Any]] = {}
+        anon_items: list[Dict[str, Any]] = []
+        for it in (db_items if isinstance(db_items, list) else []):
+            if not isinstance(it, dict):
+                continue
+            sid_k = str(it.get("id") or "")
+            if sid_k:
+                merged_by_id[sid_k] = dict(it)
+            else:
+                anon_items.append(dict(it))
+        with sync_lock:
+            for sid_k, sit in sync_active_map.items():
+                merged_by_id[sid_k] = dict(sit)
+        return list(merged_by_id.values()) + anon_items
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -253,7 +273,15 @@ def create_handler(store: PostgresTraceStore):
                     return
 
                 if path == "/api/stats":
-                    self._send_json(200, store.get_dashboard_stats())
+                    stats = store.get_dashboard_stats()
+                    wq = dict(stats.get("worker_queue") or {})
+                    wq["active_items"] = _merge_active_items(wq.get("active_items"))
+                    stats["worker_queue"] = wq
+                    with sync_lock:
+                        has_sync = bool(sync_active_map)
+                    if has_sync and isinstance(stats.get("worker"), dict) and stats["worker"].get("mode") == "idle":
+                        stats["worker"] = {**stats["worker"], "mode": "judging", "current_agent": "Sync Re-Judge"}
+                    self._send_json(200, stats)
                     return
 
                 if path == "/api/llm/config":
@@ -270,7 +298,9 @@ def create_handler(store: PostgresTraceStore):
                     filters = _query_to_filters(qs)
                     limit = min(500, max(1, int((qs.get("limit") or ["100"])[0])))
                     offset = max(0, int((qs.get("offset") or ["0"])[0]))
-                    self._send_json(200, store.list_sessions(filters, limit=limit, offset=offset))
+                    payload = store.list_sessions(filters, limit=limit, offset=offset)
+                    payload["active_items"] = _merge_active_items(payload.get("active_items"))
+                    self._send_json(200, payload)
                     return
 
                 if path.startswith("/api/sessions/"):
@@ -431,11 +461,41 @@ def create_handler(store: PostgresTraceStore):
                         return
                     cfg = store.get_llm_config(mask_secret=False)
                     client = JudgeClient.from_config({**cfg, "enable_pii_audit": True, "max_pii_chunks": 0})
-                    verdict = client.judge_messages(
-                        row["messages"] or [],
-                        tool_error_count=int(row.get("tool_error_count") or 0),
-                        chunk_workers=max(1, min(4, int(cfg.get("concurrency") or 2))),
-                    )
+                    base_title = (row.get("title") or sid)[:78]
+                    with sync_lock:
+                        sync_active_map[sid] = {
+                            "id": sid,
+                            "agent": row.get("agent") or "",
+                            "project": row.get("project") or "",
+                            "title": base_title,
+                            "base_title": base_title,
+                            "primary_model": row.get("primary_model") or "",
+                            "message_count": len(row.get("messages") or []),
+                            "phase": "judging",
+                            "chunk_done": 0,
+                            "chunk_total": 0,
+                        }
+
+                    def _on_sync_chunk(done_c: int, tot_c: int) -> None:
+                        if tot_c <= 1:
+                            return
+                        with sync_lock:
+                            if sid in sync_active_map:
+                                sync_active_map[sid]["phase"] = "pii_chunks"
+                                sync_active_map[sid]["chunk_done"] = int(done_c)
+                                sync_active_map[sid]["chunk_total"] = int(tot_c)
+                                sync_active_map[sid]["title"] = f"[Chunk {done_c}/{tot_c}] {base_title}"
+
+                    try:
+                        verdict = client.judge_messages(
+                            row["messages"] or [],
+                            tool_error_count=int(row.get("tool_error_count") or 0),
+                            chunk_workers=max(1, min(4, int(cfg.get("concurrency") or 2))),
+                            progress_cb=_on_sync_chunk,
+                        )
+                    finally:
+                        with sync_lock:
+                            sync_active_map.pop(sid, None)
                     if not verdict:
                         self._send_json(502, {"error": "LLM Judge returned empty or invalid JSON verdict"})
                         return

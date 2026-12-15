@@ -384,8 +384,12 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                     "agent": r.get("agent") or "",
                     "project": r.get("project") or "",
                     "title": base_title,
+                    "base_title": base_title,
                     "primary_model": r.get("primary_model") or "",
                     "message_count": len(r.get("messages") or []),
+                    "phase": "judging",
+                    "chunk_done": 0,
+                    "chunk_total": 0,
                 }
                 snap = list(active_map.values())
             store.update_heartbeat(
@@ -396,10 +400,15 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
             )
 
             def _on_chunk(done_c: int, tot_c: int) -> None:
-                if tot_c <= 2 or (done_c != 1 and done_c != tot_c and done_c % 4 != 0):
+                if tot_c <= 1:
+                    return
+                if tot_c > 24 and done_c not in (0, 1, tot_c) and done_c % 2 != 0:
                     return
                 with active_lock:
                     if sid_local in active_map:
+                        active_map[sid_local]["phase"] = "pii_chunks"
+                        active_map[sid_local]["chunk_done"] = int(done_c)
+                        active_map[sid_local]["chunk_total"] = int(tot_c)
                         active_map[sid_local]["title"] = f"[Chunk {done_c}/{tot_c}] {base_title}"
                     csnap = list(active_map.values())
                 store.update_heartbeat(
@@ -513,24 +522,76 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
             needs_llm.append(row)
 
     if needs_llm and cfg.get("base_url") and cfg.get("model"):
+        import threading
+
         client = JudgeClient.from_config({**cfg, "enable_pii_audit": True})
         workers = max(1, min(8, int(cfg.get("concurrency") or 2)))
         model_label = str(cfg.get("model"))
+        scrub_lock = threading.Lock()
+        scrub_active: Dict[str, Dict[str, Any]] = {}
+        done = 0
+
         store.update_heartbeat(
             scan_interval_sec=interval_sec,
             mode="judging",
             current_agent=f"Auto-Scrub {model_label} (0/{len(needs_llm)})",
+            active_items=[],
         )
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {
-                pool.submit(
-                    client.judge_messages,
+
+        def _scrub_row(r: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            sid_local = r["id"]
+            base_title = (r.get("title") or sid_local)[:78]
+            with scrub_lock:
+                scrub_active[sid_local] = {
+                    "id": sid_local,
+                    "agent": r.get("agent") or "",
+                    "project": r.get("project") or "",
+                    "title": base_title,
+                    "base_title": base_title,
+                    "primary_model": r.get("primary_model") or "",
+                    "message_count": len(r.get("messages") or []),
+                    "phase": "auto_scrub",
+                    "chunk_done": 0,
+                    "chunk_total": 0,
+                }
+                ssnap = list(scrub_active.values())
+            store.update_heartbeat(
+                scan_interval_sec=interval_sec,
+                mode="judging",
+                current_agent=f"Auto-Scrub {model_label} ({done}/{len(needs_llm)})",
+                active_items=ssnap,
+            )
+
+            def _on_scrub_chunk(done_c: int, tot_c: int) -> None:
+                if tot_c <= 1:
+                    return
+                if tot_c > 24 and done_c not in (0, 1, tot_c) and done_c % 2 != 0:
+                    return
+                with scrub_lock:
+                    if sid_local in scrub_active:
+                        scrub_active[sid_local]["chunk_done"] = int(done_c)
+                        scrub_active[sid_local]["chunk_total"] = int(tot_c)
+                        scrub_active[sid_local]["title"] = f"[Chunk {done_c}/{tot_c}] {base_title}"
+                    csnap = list(scrub_active.values())
+                store.update_heartbeat(
+                    scan_interval_sec=interval_sec,
+                    mode="judging",
+                    current_agent=f"Auto-Scrub {model_label} ({done}/{len(needs_llm)} • chunk {done_c}/{tot_c})",
+                    active_items=csnap,
+                )
+
+            try:
+                return client.judge_messages(
                     r["messages"],
                     int(r.get("tool_error_count") or 0),
-                ): r["id"]
-                for r in needs_llm
-            }
-            done = 0
+                    progress_cb=_on_scrub_chunk,
+                )
+            finally:
+                with scrub_lock:
+                    scrub_active.pop(sid_local, None)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_scrub_row, r): r["id"] for r in needs_llm}
             for fut in as_completed(futs):
                 sid = futs[fut]
                 done += 1
@@ -554,10 +615,13 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
                 except Exception as exc:
                     log.warning("auto-scrub LLM error for %s: %s", sid, exc)
                     kept += 1
+                with scrub_lock:
+                    ssnap_after = list(scrub_active.values())
                 store.update_heartbeat(
                     scan_interval_sec=interval_sec,
                     mode="judging",
                     current_agent=f"Auto-Scrub {model_label} ({done}/{len(needs_llm)})",
+                    active_items=ssnap_after,
                 )
 
     store.update_heartbeat(scan_interval_sec=interval_sec, mode="idle", current_agent=None)
@@ -650,15 +714,16 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                                 queue_llm_rejudge=True,
                                 force_rejudge_all=False,
                                 include_subagents=bool(cfg_now.get("include_subagents", False)),
-                                progress_cb=lambda done_n, tot_n, cur_title: store.update_heartbeat(
+                                progress_cb=lambda done_n, tot_n, cur_title, cur_sid="": store.update_heartbeat(
                                     scan_interval_sec=interval_sec,
                                     mode="scanning",
                                     current_agent=f"Presidio Rescan ({done_n}/{tot_n})",
                                     active_items=[{
-                                        "id": "",
+                                        "id": cur_sid,
                                         "agent": "presidio",
                                         "project": f"{done_n} / {tot_n} archived sessions",
                                         "title": f"Deterministic Firewall: {cur_title}",
+                                        "phase": "presidio",
                                     }],
                                 ),
                             )

@@ -806,6 +806,8 @@ class JudgeClient:
         chunk_results: List[Optional[Dict[str, Any]]] = [None] * len(chunks_to_scan)
         active_indices = [i for i, ct in enumerate(chunks_to_scan) if len(ct.strip()) >= 16]
         scanned_ok += len(chunks_to_scan) - len(active_indices)
+        if active_indices and callable(progress_cb):
+            progress_cb(0, len(active_indices))
 
         if chunk_workers > 1 and len(active_indices) > 1:
             from concurrent.futures import ThreadPoolExecutor, as_completed

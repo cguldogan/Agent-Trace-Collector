@@ -72,8 +72,95 @@
     border: 1px solid var(--border);
   }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
-  .dot.scanning { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .dot.scanning { background: var(--accent); box-shadow: 0 0 8px var(--accent); animation: pulseDot 1.3s ease-in-out infinite; }
   .dot.warn { background: var(--yellow); }
+  @keyframes spinRing { to { transform: rotate(360deg); } }
+  @keyframes pulseDot {
+    0%, 100% { opacity: 0.38; transform: scale(0.88); }
+    50% { opacity: 1; transform: scale(1.14); }
+  }
+  @keyframes rowProcessPulse {
+    0%, 100% { background-color: rgba(188, 140, 255, 0.055); }
+    50% { background-color: rgba(88, 166, 255, 0.115); }
+  }
+  .spin-ring {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border: 1.8px solid rgba(188, 140, 255, 0.28);
+    border-top-color: var(--purple);
+    border-right-color: var(--accent);
+    border-radius: 50%;
+    animation: spinRing 0.72s linear infinite;
+    vertical-align: -1.5px;
+    margin-right: 5px;
+    flex-shrink: 0;
+  }
+  .pulse-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: pulseDot 1.4s ease-in-out infinite;
+    vertical-align: 0.5px;
+    margin-right: 5px;
+    flex-shrink: 0;
+  }
+  tr.row-processing {
+    box-shadow: inset 3px 0 0 var(--purple);
+    animation: rowProcessPulse 2.1s ease-in-out infinite;
+  }
+  tr.row-processing:hover {
+    background: rgba(188, 140, 255, 0.15) !important;
+  }
+  tr.row-queued {
+    box-shadow: inset 2px 0 0 rgba(88, 166, 255, 0.55);
+    background: rgba(88, 166, 255, 0.03);
+  }
+  .b-processing {
+    display: inline-flex;
+    align-items: center;
+    background: rgba(188, 140, 255, 0.20);
+    border: 1px solid rgba(188, 140, 255, 0.45);
+    color: #e2c5ff;
+  }
+  .b-queued {
+    display: inline-flex;
+    align-items: center;
+    background: rgba(88, 166, 255, 0.14);
+    border: 1px solid rgba(88, 166, 255, 0.34);
+    color: var(--accent);
+  }
+  .row-prog {
+    width: 100%;
+    min-width: 74px;
+    max-width: 120px;
+    height: 3px;
+    margin-top: 4px;
+    border-radius: 999px;
+    background: rgba(139, 150, 168, 0.22);
+    overflow: hidden;
+  }
+  .row-prog-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), var(--purple));
+    transition: width 0.35s ease;
+  }
+  .btn-processing {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    font-size: 11px;
+    border-color: rgba(188, 140, 255, 0.55);
+    background: rgba(188, 140, 255, 0.14);
+    color: #e2c5ff;
+    cursor: wait;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .spin-ring, .pulse-dot, .dot.scanning, tr.row-processing { animation: none !important; }
+  }
   button, select, input, textarea {
     font-family: inherit;
     font-size: 13px;
@@ -497,6 +584,13 @@
       padding: 10px 12px;
       margin-bottom: 9px;
     }
+    #sessionsTable tr.row-processing {
+      border-color: rgba(188, 140, 255, 0.68);
+      box-shadow: 0 0 0 1px rgba(188, 140, 255, 0.22), 0 4px 16px rgba(188, 140, 255, 0.12);
+    }
+    #sessionsTable tr.row-queued {
+      border-color: rgba(88, 166, 255, 0.45);
+    }
     #sessionsTable td {
       border: none;
       padding: 0;
@@ -698,6 +792,7 @@
         <div class="guide-item"><span class="badge b-scrubbed">Approved</span> — Originally Quarantined, manually inspected and approved by you in the drawer. <strong>Included in SFT exports.</strong></div>
         <div class="guide-item"><span class="badge b-rescued">Rescued</span> — Original JSONL log was deleted on your Mac (30-day CLI cleanup or <code>/clear</code>), surviving permanently in PostgreSQL.</div>
         <div class="guide-item"><span class="badge b-score5">5★</span> / <span class="badge b-score4">4★</span> + <strong style="color:var(--purple)">LLM</strong> — <code>5★</code> verified & complete; <code>4★</code> cleanly completed; <code>3★</code> partial/unverified; <code>1–2★</code> failed. <code>LLM</code> means scored by your Local LLM Judge rather than heuristic rules alone.</div>
+        <div class="guide-item"><span class="badge b-processing"><span class="spin-ring"></span>Judging…</span> / <span class="badge b-queued"><span class="pulse-dot"></span>Queued</span> — Row is actively running on the Local LLM / Privacy Firewall right now (with live <code>Chunk X/Y</code> progress bar) or waiting in queue.</div>
       </div>
     </details>
 
@@ -1032,6 +1127,63 @@ let statsCache = null;
 let currentOffset = 0;
 const PAGE_LIMIT = 60;
 let activeSessionId = null;
+let activeProcessingById = {};
+const clientSyncActiveIds = new Set();
+let drawerWasBusy = false;
+
+function rebuildActiveProcessingMap(items) {
+  const next = {};
+  (items || []).forEach(it => {
+    if (it && it.id) next[String(it.id)] = it;
+  });
+  clientSyncActiveIds.forEach(sid => {
+    if (!next[sid]) next[sid] = { id: sid, phase: 'judging', chunk_done: 0, chunk_total: 0 };
+  });
+  activeProcessingById = next;
+}
+
+function getActiveItemForSession(sid) {
+  if (!sid) return null;
+  return activeProcessingById[String(sid)] || (clientSyncActiveIds.has(String(sid)) ? { id: String(sid), phase: 'judging' } : null);
+}
+
+function formatProcessingStage(it) {
+  if (!it) return { label: 'Judging…', pct: null, tip: 'Currently processing on Local LLM' };
+  let done = Number(it.chunk_done || 0);
+  let tot = Number(it.chunk_total || 0);
+  if (tot <= 1 && typeof it.title === 'string') {
+    const m = it.title.match(/\[Chunk\s+(\d+)\/(\d+)\]/i);
+    if (m) {
+      done = Number(m[1]);
+      tot = Number(m[2]);
+    }
+  }
+  const phase = String(it.phase || 'judging');
+  if (tot > 1) {
+    const pct = Math.max(4, Math.min(100, Math.round((done / tot) * 100)));
+    return {
+      label: `Chunk ${done}/${tot}`,
+      pct,
+      tip: `Actively scanning Pass-2 semantic PII chunks (${done} of ${tot} completed — ${pct}%)`,
+    };
+  }
+  if (phase === 'auto_scrub') {
+    return { label: 'Scrubbing…', pct: null, tip: 'Local LLM is extracting & replacing semantic PII surrogates' };
+  }
+  if (phase === 'presidio') {
+    return { label: 'Scanning…', pct: null, tip: 'Deterministic Presidio & secret firewall scan in progress' };
+  }
+  return { label: 'Judging…', pct: null, tip: 'Actively running Local LLM Quality & Domain Judge' };
+}
+
+function isWorkerOrQueueActive() {
+  if (clientSyncActiveIds.size > 0 || Object.keys(activeProcessingById).length > 0) return true;
+  const w = ((statsCache || {}).worker) || {};
+  const wq = ((statsCache || {}).worker_queue) || {};
+  if (w.mode === 'scanning' || w.mode === 'judging') return true;
+  if (Number(wq.pending_total || 0) > 0 || ((wq.active_items || []).length > 0)) return true;
+  return false;
+}
 
 function fmtNum(n) { return Number(n || 0).toLocaleString(); }
 function fmtTokens(n) {
@@ -1053,9 +1205,20 @@ function scoreBadge(s) {
   s = Number(s || 3);
   return `<span class="badge b-score${s}">${s}★</span>`;
 }
-function privacyBadge(row) {
+function privacyBadge(row, activeItem) {
+  const act = activeItem !== undefined ? activeItem : getActiveItemForSession(row && row.id);
+  if (act) {
+    const st = formatProcessingStage(act);
+    return `<div style="display:inline-flex;flex-direction:column;align-items:flex-start">` +
+      `<span class="badge b-processing" title="${esc(st.tip)}"><span class="spin-ring"></span>${esc(st.label)}</span>` +
+      (st.pct != null ? `<div class="row-prog"><div class="row-prog-fill" style="width:${st.pct}%"></div></div>` : '') +
+      `</div>`;
+  }
   if (row.judged_by_model === 'pending_single_rejudge') {
-    return `<span class="badge" style="background:rgba(163,113,247,0.18);color:var(--purple)" title="Queued at Priority #1 for uncapped Local LLM Re-Judge &amp; PII Chunk Scan">Queued (LLM)</span>`;
+    return `<span class="badge b-queued" title="Queued at Priority #1 for uncapped Local LLM Re-Judge &amp; PII Chunk Scan"><span class="pulse-dot"></span>Queued (Next)</span>`;
+  }
+  if (row.judged_by_model === 'pending_privacy_rescan') {
+    return `<span class="badge b-queued" title="Queued for background Local LLM Privacy &amp; Quality evaluation"><span class="pulse-dot"></span>Queued</span>`;
   }
   if (row.privacy_quarantine && !row.privacy_approved) {
     const pa = row.privacy_audit || ((row.metadata || {}).privacy) || {};
@@ -1103,6 +1266,8 @@ async function loadStats() {
   const qPending = Number(wq.pending_total || 0);
   const qActive = wq.active_items || [];
   const qNext = wq.next_up || [];
+  rebuildActiveProcessingMap(qActive);
+  updateDrawerLiveBanner();
   if (w.mode === 'scanning') {
     dot.className = 'dot scanning';
     wtxt.textContent = `Worker: Scanning ${w.current_agent || ''}...`;
@@ -1126,12 +1291,17 @@ async function loadStats() {
     const renderQRow = (it, isActive) => {
       const hasId = Boolean(it.id);
       const clickAttr = hasId ? `onclick="event.stopPropagation(); document.getElementById('workerPillWrap').classList.remove('open'); openSession('${encodeURIComponent(it.id)}')"` : '';
+      const st = isActive ? formatProcessingStage(it) : null;
+      const dispTitle = (isActive && it.base_title) ? it.base_title : (it.title || it.id || 'Task');
       return `<div class="qp-item ${hasId ? 'clickable' : ''} ${isActive ? 'active-gpu' : ''}" ${clickAttr}>
         <div style="min-width:0;flex:1 1 auto">
-          <div class="qp-title">${esc(it.title || it.id || 'Task')}</div>
+          <div class="qp-title">${esc(dispTitle)}</div>
           <div class="qp-sub">${it.agent ? agentBadge(it.agent) + ' ' : ''}<span class="mono">${esc(it.project || '')}</span>${it.message_count ? ` • ${fmtNum(it.message_count)}m` : ''}${it.estimated_sft_tokens ? ` • ${fmtTokens(it.estimated_sft_tokens)} tok` : ''}</div>
+          ${isActive && st && st.pct != null ? `<div class="row-prog" style="max-width:none;margin-top:5px"><div class="row-prog-fill" style="width:${st.pct}%"></div></div>` : ''}
         </div>
-        <span class="badge" style="${isActive ? 'background:rgba(188,140,255,0.2);color:var(--purple)' : 'color:var(--muted)'}">${isActive ? 'ACTIVE' : 'QUEUED'}</span>
+        ${isActive
+          ? `<span class="badge b-processing"><span class="spin-ring"></span>${esc(st ? st.label : 'ACTIVE')}</span>`
+          : `<span class="badge b-queued"><span class="pulse-dot"></span>QUEUED</span>`}
       </div>`;
     };
 
@@ -1350,27 +1520,44 @@ async function loadSessions(offset) {
   });
   const r = await fetch('/api/sessions?' + p.toString());
   const data = await r.json();
-  document.getElementById('explorerSummary').textContent =
-    `Showing ${currentOffset + 1}–${Math.min(currentOffset + PAGE_LIMIT, data.total)} of ${fmtNum(data.total)} trajectories (${fmtTokens(data.total_estimated_sft_tokens)} est. SFT tokens)`;
+  if (Array.isArray(data.active_items)) {
+    rebuildActiveProcessingMap(data.active_items);
+    updateDrawerLiveBanner();
+  }
+  const activeCountOnPage = (data.sessions || []).filter(s => Boolean(getActiveItemForSession(s.id))).length;
+  document.getElementById('explorerSummary').innerHTML =
+    `Showing ${data.total ? currentOffset + 1 : 0}–${Math.min(currentOffset + PAGE_LIMIT, data.total)} of ${fmtNum(data.total)} trajectories (${fmtTokens(data.total_estimated_sft_tokens)} est. SFT tokens)` +
+    (activeCountOnPage > 0 ? ` • <span style="color:var(--purple);font-weight:600"><span class="spin-ring"></span>${activeCountOnPage} processing on this page</span>` : '');
   document.getElementById('prevPageBtn').disabled = currentOffset === 0;
   document.getElementById('nextPageBtn').disabled = currentOffset + PAGE_LIMIT >= data.total;
 
-  document.querySelector('#sessionsTable tbody').innerHTML = (data.sessions || []).map(s => `
-    <tr class="clickable" onclick="openSession('${encodeURIComponent(s.id)}')">
+  document.querySelector('#sessionsTable tbody').innerHTML = (data.sessions || []).map(s => {
+    const act = getActiveItemForSession(s.id);
+    const st = act ? formatProcessingStage(act) : null;
+    const isQueued = !act && (s.judged_by_model === 'pending_single_rejudge' || s.judged_by_model === 'pending_privacy_rescan');
+    const rowCls = act ? 'clickable row-processing' : (isQueued ? 'clickable row-queued' : 'clickable');
+    let actBtnHtml = '';
+    if (act) {
+      actBtnHtml = `<button disabled class="btn-processing" title="${esc(st.tip)}"><span class="spin-ring"></span>${st.pct != null ? st.pct + '%' : 'Live'}</button>`;
+    } else if (s.judged_by_model === 'pending_single_rejudge') {
+      actBtnHtml = `<button disabled style="padding:2px 8px;font-size:11px;border-color:rgba(88,166,255,0.45);color:var(--accent);opacity:0.85;cursor:default" title="Queued next on background worker"><span class="pulse-dot"></span>Wait</button>`;
+    } else {
+      actBtnHtml = `<button onclick="queueSingleRejudge(event, '${encodeURIComponent(s.id)}', this)" style="padding:2px 8px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session for uncapped 2-pass Local LLM Re-Judge &amp; PII scan">↻ LLM</button>`;
+    }
+    return `
+    <tr class="${rowCls}" onclick="openSession('${encodeURIComponent(s.id)}')">
       <td class="sc-agent">${agentBadge(s.agent)} ${s.is_subagent ? '<span class="badge" style="color:var(--muted)">sub</span>' : ''}</td>
       <td class="mono sc-model" style="font-size:12px">${esc(s.primary_model)}</td>
       <td class="mono sc-proj" style="font-size:12px;color:var(--muted)">${esc(s.project)}</td>
       <td class="sc-title">${esc((s.title || '').slice(0, 78))} ${s.task_type ? `<span class="badge" style="background:rgba(88,166,255,0.12);color:var(--accent)">${esc(s.task_type)}</span>` : ''} ${s.source_deleted ? '<span class="badge b-rescued">Rescued</span>' : ''}</td>
       <td class="mono sc-counts">${s.message_count}m / ${s.tool_call_count}t</td>
       <td class="sc-score">${scoreBadge(s.effective_score)} ${s.llm_score != null ? '<span style="font-size:10px;color:var(--purple)" title="Scored by Local LLM">LLM</span>' : ''}</td>
-      <td class="sc-priv">${privacyBadge(s)}</td>
+      <td class="sc-priv">${privacyBadge(s, act)}</td>
       <td class="mono sc-tok">${fmtTokens(s.estimated_sft_tokens)}</td>
       <td class="sc-date" style="color:var(--muted);font-size:12px">${esc((s.started_at || '').slice(0, 16).replace('T', ' '))}</td>
-      <td class="sc-act" onclick="event.stopPropagation()">
-        <button onclick="queueSingleRejudge(event, '${encodeURIComponent(s.id)}', this)" style="padding:2px 8px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session for uncapped 2-pass Local LLM Re-Judge &amp; PII scan">↻ LLM</button>
-      </td>
-    </tr>
-  `).join('') || '<tr><td colspan="10" style="color:var(--muted)">No matching trajectories.</td></tr>';
+      <td class="sc-act" onclick="event.stopPropagation()">${actBtnHtml}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="10" style="color:var(--muted)">No matching trajectories.</td></tr>';
   const stamp = document.getElementById('explorerLiveStamp');
   if (stamp) {
     stamp.textContent = '• Updated ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
@@ -1445,6 +1632,7 @@ async function queueSingleRejudge(ev, encodedId, btn) {
     if (activeSessionId === targetEncId) await reloadDrawer();
     loadSessions(currentOffset);
     loadStats();
+    scheduleNextAutoPoll(900);
   } catch (err) {
     alert('Failed to queue single-session Re-Judge: ' + err.message);
     if (btn) {
@@ -1456,9 +1644,16 @@ async function queueSingleRejudge(ev, encodedId, btn) {
 
 async function rejudgeActiveSession(btn) {
   if (!activeSessionId) return;
+  const decodedSid = decodeURIComponent(activeSessionId);
   const orig = btn.textContent;
   btn.disabled = true;
-  btn.textContent = 'Running Local LLM...';
+  btn.innerHTML = '<span class="spin-ring"></span>Running Local LLM…';
+  clientSyncActiveIds.add(decodedSid);
+  rebuildActiveProcessingMap(Object.values(activeProcessingById));
+  updateDrawerLiveBanner();
+  if (!document.getElementById('tab-explorer').classList.contains('hidden')) {
+    loadSessions(currentOffset);
+  }
   try {
     const r = await fetch(`/api/sessions/${activeSessionId}/judge`, {
       method: 'POST',
@@ -1467,14 +1662,48 @@ async function rejudgeActiveSession(btn) {
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    clientSyncActiveIds.delete(decodedSid);
+    await loadStats();
     await reloadDrawer();
     loadSessions(currentOffset);
-    loadStats();
   } catch (err) {
+    clientSyncActiveIds.delete(decodedSid);
     alert('Single-session Local LLM Re-Judge error: ' + err.message);
   } finally {
+    clientSyncActiveIds.delete(decodedSid);
     btn.disabled = false;
     btn.textContent = orig;
+  }
+}
+
+function renderDrawerLiveBannerHtml(sid, rowObj) {
+  const act = getActiveItemForSession(sid);
+  if (act) {
+    const st = formatProcessingStage(act);
+    return `<div class="card" style="margin-bottom:10px;padding:10px 13px;background:rgba(188,140,255,0.10);border-color:rgba(188,140,255,0.50);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">` +
+      `<div style="color:#e2c5ff;font-size:12.5px;font-weight:600"><span class="spin-ring"></span>Processing live on Local LLM: ${esc(st.label)} — <span style="font-weight:450;color:var(--muted)">${esc(st.tip)}</span></div>` +
+      (st.pct != null ? `<div class="row-prog" style="width:150px;max-width:180px;height:5px;margin:0"><div class="row-prog-fill" style="width:${st.pct}%"></div></div>` : '') +
+      `</div>`;
+  }
+  if (rowObj && (rowObj.judged_by_model === 'pending_single_rejudge' || rowObj.judged_by_model === 'pending_privacy_rescan')) {
+    return `<div class="card" style="margin-bottom:10px;padding:9px 13px;background:rgba(88,166,255,0.08);border-color:rgba(88,166,255,0.40);color:var(--accent);font-size:12.5px"><span class="pulse-dot"></span><strong>Queued for Local LLM evaluation</strong> — waiting for current GPU stream to pick up this session.</div>`;
+  }
+  return '';
+}
+
+function updateDrawerLiveBanner() {
+  if (!activeSessionId) return;
+  const box = document.getElementById('dLiveBannerBox');
+  const sid = decodeURIComponent(activeSessionId);
+  const isNowActive = Boolean(getActiveItemForSession(sid));
+  if (box) {
+    if (isNowActive) {
+      box.innerHTML = renderDrawerLiveBannerHtml(sid, null);
+      drawerWasBusy = true;
+    } else if (drawerWasBusy) {
+      drawerWasBusy = false;
+      reloadDrawer();
+    }
   }
 }
 
@@ -1494,7 +1723,8 @@ async function reloadDrawer() {
   const jv = s.judge || {};
   const piiFindings = s.llm_pii_findings || [];
   const llmSpans = pa.llm_scrubbed_spans || [];
-  let auditHtml = `<div class="card" style="margin-bottom:14px;background:#0d121a">
+  drawerWasBusy = Boolean(getActiveItemForSession(s.id)) || s.judged_by_model === 'pending_single_rejudge' || s.judged_by_model === 'pending_privacy_rescan';
+  let auditHtml = `<div id="dLiveBannerBox">${renderDrawerLiveBannerHtml(s.id, s)}</div><div class="card" style="margin-bottom:14px;background:#0d121a">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
       <div>
         <strong>SFT-Safe Privacy Firewall Audit:</strong>
@@ -1744,8 +1974,17 @@ loadStats();
   } catch (_e) {}
 })();
 let _autoPollInFlight = false;
-setInterval(async () => {
-  if (_autoPollInFlight || document.visibilityState === 'hidden') return;
+let _autoPollTimer = null;
+function scheduleNextAutoPoll(customDelayMs) {
+  if (_autoPollTimer) clearTimeout(_autoPollTimer);
+  const delay = customDelayMs != null ? customDelayMs : (isWorkerOrQueueActive() ? 2200 : 8000);
+  _autoPollTimer = setTimeout(runAutoPollTick, delay);
+}
+async function runAutoPollTick() {
+  if (_autoPollInFlight || document.visibilityState === 'hidden') {
+    scheduleNextAutoPoll();
+    return;
+  }
   _autoPollInFlight = true;
   try {
     await loadStats();
@@ -1760,8 +1999,13 @@ setInterval(async () => {
     // ignore transient poll hiccup
   } finally {
     _autoPollInFlight = false;
+    scheduleNextAutoPoll();
   }
-}, 8000);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') scheduleNextAutoPoll(400);
+});
+scheduleNextAutoPoll(3000);
 
 function setEndpointPreset(url) {
   document.getElementById('llmBaseUrl').value = url;
@@ -1928,7 +2172,7 @@ async function runLlmBatchNow() {
       `<span style="color:var(--green)">✓ Background worker woken up to score & PII-audit trajectories with <strong class="mono">${esc(document.getElementById('llmModel').value)}</strong>. Watch live progress in the top-right Worker pill!</span>`,
       false
     );
-    setTimeout(loadStats, 1500);
+    scheduleNextAutoPoll(900);
   } catch (err) {
     showLlmBanner(`<span style="color:var(--red)">Error: ${esc(err.message)}</span>`, true);
   } finally {
@@ -1976,7 +2220,7 @@ async function triggerPartialRescan(btn) {
       alert(msg);
     }
     loadSessions(currentOffset);
-    setTimeout(loadStats, 800);
+    scheduleNextAutoPoll(800);
   } catch (err) {
     alert('Partial rescan error: ' + err.message);
   } finally {
@@ -2002,7 +2246,7 @@ async function triggerFullPrivacyRescan(btn) {
       `Hover over the top-right <strong>Worker Pill</strong> to watch live progress and queued trajectories.</span>`,
       false
     );
-    setTimeout(loadStats, 1000);
+    scheduleNextAutoPoll(900);
   } catch (err) {
     showLlmBanner(`<span style="color:var(--red)">Full privacy rescan error: ${esc(err.message)}</span>`, true);
   } finally {

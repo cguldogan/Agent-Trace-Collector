@@ -1825,6 +1825,43 @@ class CollectorTestSuite(unittest.TestCase):
         self.assertTrue(res["pii_clean"])
         self.assertEqual(calls["n"], 2)
 
+    def test_live_row_processing_chunk_progress_callbacks(self) -> None:
+        from src.curation import JudgeClient
+
+        jc = JudgeClient.from_config({"max_input_chars": 12000, "enable_pii_audit": True})
+        progress_events: list[tuple[int, int]] = []
+
+        def _fake_post(payload: Any) -> dict:
+            sys_txt = payload["messages"][0]["content"]
+            if "PII & Sensitive-Domain Auditor" in sys_txt:
+                return {
+                    "choices": [{
+                        "message": {
+                            "content": '{"pii_clean": true, "sensitive_domain": false, "pii_findings": [], "pii_replacements": []}'
+                        }
+                    }]
+                }
+            return {
+                "choices": [{
+                    "message": {
+                        "content": '{"score": 5, "completed": true, "task_type": "feature", "difficulty": "medium", "topic": "Build API", "reason": "Verified tests.", "pii_clean": true, "sensitive_domain": false, "pii_findings": [], "pii_replacements": []}'
+                    }
+                }]
+            }
+
+        jc._post_chat = _fake_post  # type: ignore[method-assign]
+        # Construct multi-chunk transcript (>15k unique coding lines)
+        big_turns = [
+            {"role": "user", "content": "Implement clean architecture endpoints"},
+            {"role": "tool", "content": "\n".join(f"public record OrderDto_{k}(int Id, decimal Amount_{k});" for k in range(700))},
+            {"role": "assistant", "content": "Implemented and verified with dotnet test."},
+        ]
+        verdict = jc.judge_messages(big_turns, progress_cb=lambda d, t: progress_events.append((d, t)))
+        self.assertIsNotNone(verdict)
+        self.assertGreaterEqual(len(progress_events), 3)
+        self.assertEqual(progress_events[0][0], 0)
+        self.assertEqual(progress_events[-1][0], progress_events[-1][1])
+
 
 if __name__ == "__main__":
     unittest.main()
