@@ -522,6 +522,7 @@
     #sessionsTable td.sc-counts { order: 8; color: var(--muted); }
     #sessionsTable td.sc-counts::before { content: "• "; color: var(--border); }
     #sessionsTable td.sc-tok    { order: 9; margin-left: auto; color: var(--accent); font-weight: 600; }
+    #sessionsTable td.sc-act    { order: 10; }
 
     /* Native Mobile Card Layout for Recent Exports (#exportsTable) */
     #exportsTable, #exportsTable tbody { display: block; width: 100%; }
@@ -729,6 +730,7 @@
       <label class="chk"><input type="checkbox" id="fQuarantined" onchange="loadSessions(0)" /> Quarantine Review <span class="tip" tabindex="0" data-tip="Inspect sessions held back from export due to credential file writes or semantic PII.">?</span></label>
       <button class="primary" onclick="loadSessions(0)">Filter</button>
       <button onclick="triggerAutoScrub(this)" style="border-color:var(--accent);color:var(--accent)" title="Use surrogate rules + Local LLM to scrub semantic PII and promote eligible Quarantined trajectories to Scrubbed">Auto-Scrub Quarantined</button>
+      <button onclick="triggerPartialRescan(this)" style="border-color:var(--purple);color:var(--purple)" title="Queue ONLY large coding conversations held in Quarantine due to the 32-chunk cap so the Local LLM finishes scanning all their chunks">Re-Judge Partial Large Sessions</button>
     </div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
@@ -749,7 +751,7 @@
           <thead>
             <tr>
               <th>Agent</th><th>Model</th><th>Project</th><th>Title</th>
-              <th>Msgs / Tools</th><th>Score</th><th>Privacy</th><th>Est. Tokens</th><th>Date</th>
+              <th>Msgs / Tools</th><th>Score</th><th>Privacy</th><th>Est. Tokens</th><th>Date</th><th>Action</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -939,6 +941,16 @@
           </select>
         </div>
         <div class="field">
+          <label>Max Pass-2 PII Chunks per Session <span class="tip" tabindex="0" data-tip="Controls how many ~30k-char unique-line chunks the Local LLM scans on giant multi-hour transcripts during background sweeps (single-session Re-Judge always scans 100% uncapped).">?</span></label>
+          <select id="llmMaxPiiChunks">
+            <option value="32">32 chunks (~960k chars — Fast)</option>
+            <option value="64">64 chunks (~1.9M chars)</option>
+            <option value="128" selected>128 chunks (~3.8M chars — Recommended)</option>
+            <option value="256">256 chunks (~7.6M chars)</option>
+            <option value="0">Unlimited (Scan every chunk regardless of size)</option>
+          </select>
+        </div>
+        <div class="field">
           <label>Worker Parallel Judge Streams</label>
           <select id="llmConcurrency">
             <option value="1">1 stream (Minimal GPU load)</option>
@@ -985,6 +997,7 @@
         <button onclick="testLlmConnection()" id="testLlmBtn">Test Model Connection</button>
         <button onclick="runLlmBatchNow()" id="runLlmBtn" style="border-color:var(--purple);color:var(--purple)">Run Judge Batch Now in Background</button>
         <button onclick="triggerAutoScrub(this)" style="border-color:var(--accent);color:var(--accent)">Auto-Scrub Quarantined Sessions Now</button>
+        <button onclick="triggerPartialRescan(this)" style="border-color:var(--purple);color:var(--purple)">Re-Judge Partial Large Sessions Only</button>
         <button onclick="triggerFullPrivacyRescan(this)" style="border-color:var(--green);color:var(--green)">Re-Scan &amp; Re-Evaluate Privacy (Entire Corpus)</button>
       </div>
       <div id="llmStatusBox" class="hidden" style="margin-top:14px"></div>
@@ -1041,7 +1054,22 @@ function scoreBadge(s) {
   return `<span class="badge b-score${s}">${s}★</span>`;
 }
 function privacyBadge(row) {
-  if (row.privacy_quarantine && !row.privacy_approved) return `<span class="badge b-quarantined">Quarantined</span>`;
+  if (row.judged_by_model === 'pending_single_rejudge') {
+    return `<span class="badge" style="background:rgba(163,113,247,0.18);color:var(--purple)" title="Queued at Priority #1 for uncapped Local LLM Re-Judge &amp; PII Chunk Scan">Queued (LLM)</span>`;
+  }
+  if (row.privacy_quarantine && !row.privacy_approved) {
+    const pa = row.privacy_audit || ((row.metadata || {}).privacy) || {};
+    const isPartialOnly = (
+      pa.pii_full_coverage === false &&
+      !pa.llm_sensitive_domain &&
+      row.task_type !== 'non_coding' &&
+      !((pa.sensitive_files_written || []).length)
+    );
+    if (isPartialOnly) {
+      return `<span class="badge b-quarantined" title="Held conservatively due to partial chunk scan (${pa.pii_chunks_scanned||0}/${pa.pii_chunks_total||'?'} chunks) — click ↻ to finish full Local LLM scan">Quarantined (Partial)</span>`;
+    }
+    return `<span class="badge b-quarantined" title="Held due to PII, secrets, or sensitive non-coding domain">Quarantined (PII)</span>`;
+  }
   if (row.privacy_quarantine && row.privacy_approved) return `<span class="badge b-scrubbed">Approved</span>`;
   if (row.privacy_risk === 'scrubbed') return `<span class="badge b-scrubbed">Scrubbed</span>`;
   return `<span class="badge b-clean">Clean</span>`;
@@ -1338,8 +1366,11 @@ async function loadSessions(offset) {
       <td class="sc-priv">${privacyBadge(s)}</td>
       <td class="mono sc-tok">${fmtTokens(s.estimated_sft_tokens)}</td>
       <td class="sc-date" style="color:var(--muted);font-size:12px">${esc((s.started_at || '').slice(0, 16).replace('T', ' '))}</td>
+      <td class="sc-act" onclick="event.stopPropagation()">
+        <button onclick="queueSingleRejudge(event, '${encodeURIComponent(s.id)}', this)" style="padding:2px 8px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session for uncapped 2-pass Local LLM Re-Judge &amp; PII scan">↻ LLM</button>
+      </td>
     </tr>
-  `).join('') || '<tr><td colspan="9" style="color:var(--muted)">No matching trajectories.</td></tr>';
+  `).join('') || '<tr><td colspan="10" style="color:var(--muted)">No matching trajectories.</td></tr>';
   const stamp = document.getElementById('explorerLiveStamp');
   if (stamp) {
     stamp.textContent = '• Updated ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
@@ -1393,20 +1424,54 @@ async function togglePrivacyApproval(approved) {
   loadStats();
 }
 
-async function rejudgeActiveSession(btn) {
-  if (!activeSessionId) return;
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = 'Scanning All Chunks...';
+async function queueSingleRejudge(ev, encodedId, btn) {
+  if (ev) ev.stopPropagation();
+  const targetEncId = encodedId || activeSessionId;
+  if (!targetEncId) return;
+  const orig = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Queuing...';
+  }
   try {
-    await fetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/judge`, {
+    const r = await fetch(`/api/sessions/${targetEncId}/queue-judge`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: '{}'
     });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    if (btn) btn.textContent = 'Queued ✓';
+    if (activeSessionId === targetEncId) await reloadDrawer();
+    loadSessions(currentOffset);
+    loadStats();
+  } catch (err) {
+    alert('Failed to queue single-session Re-Judge: ' + err.message);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+}
+
+async function rejudgeActiveSession(btn) {
+  if (!activeSessionId) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Running Local LLM...';
+  try {
+    const r = await fetch(`/api/sessions/${activeSessionId}/judge`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: '{}'
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
     await reloadDrawer();
     loadSessions(currentOffset);
     loadStats();
+  } catch (err) {
+    alert('Single-session Local LLM Re-Judge error: ' + err.message);
   } finally {
     btn.disabled = false;
     btn.textContent = orig;
@@ -1443,7 +1508,8 @@ async function reloadDrawer() {
         </span>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button onclick="rejudgeActiveSession(this)" style="border-color:var(--purple);color:var(--purple)">Re-Judge &amp; Scan All Chunks</button>
+        <button onclick="queueSingleRejudge(event, activeSessionId, this)" style="border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session at Priority #1 on the background worker (uncapped chunks, non-blocking)">Queue LLM Re-Judge (All Chunks)</button>
+        <button onclick="rejudgeActiveSession(this)" title="Run Local LLM synchronously now and refresh Drawer immediately">Run Sync Now</button>
         ${s.privacy_quarantine ? (
           s.privacy_approved
             ? `<button onclick="togglePrivacyApproval(false)">Move Back to Quarantine</button>`
@@ -1729,6 +1795,7 @@ function readLlmFormPayload() {
     model: document.getElementById('llmModel').value.trim(),
     reasoning_effort: document.getElementById('llmEffort').value,
     max_input_chars: Number(document.getElementById('llmMaxChars').value),
+    max_pii_chunks: Number(document.getElementById('llmMaxPiiChunks').value),
     concurrency: Number(document.getElementById('llmConcurrency').value),
     batch_size: Number(document.getElementById('llmBatchSize').value),
     enable_pii_audit: document.getElementById('llmPiiAudit').checked,
@@ -1756,6 +1823,8 @@ async function loadLlmConfig(autoFetchModels) {
   document.getElementById('llmModel').value = c.model || '';
   document.getElementById('llmEffort').value = c.reasoning_effort || 'low';
   document.getElementById('llmMaxChars').value = String(c.max_input_chars || 24000);
+  const mpcEl = document.getElementById('llmMaxPiiChunks');
+  if (mpcEl) mpcEl.value = String(c.max_pii_chunks != null ? c.max_pii_chunks : 128);
   document.getElementById('llmConcurrency').value = String(c.concurrency || 2);
   document.getElementById('llmBatchSize').value = String(c.batch_size || 25);
   document.getElementById('llmEnabled').checked = Boolean(c.enabled);
@@ -1880,6 +1949,36 @@ async function triggerAutoScrub(btn) {
     await waitForWorkerCycleAndRefresh(startCycles, txt => { btn.textContent = txt; });
   } catch (err) {
     alert('Auto-scrub error: ' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function triggerPartialRescan(btn) {
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Queuing Partial Sessions...';
+  try {
+    const r = await fetch('/api/privacy/rescan-partial', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: '{}',
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Failed to queue partial-coverage sessions');
+    const msg = d.queued_count > 0
+      ? `✓ Queued ${d.queued_count} partial-chunk coding session(s) for uncapped Local LLM chunk scanning! Watch live [Chunk X/Y] progress in the top-right Worker Pill.`
+      : `No partial-chunk coding sessions remaining — all Quarantined sessions are genuine PII/sensitive-domain holds.`;
+    if (!document.getElementById('tab-llm').classList.contains('hidden')) {
+      showLlmBanner(`<span style="color:var(--green)">${esc(msg)}</span>`, false);
+    } else {
+      alert(msg);
+    }
+    loadSessions(currentOffset);
+    setTimeout(loadStats, 800);
+  } catch (err) {
+    alert('Partial rescan error: ' + err.message);
   } finally {
     btn.disabled = false;
     btn.textContent = orig;

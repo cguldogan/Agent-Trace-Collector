@@ -404,6 +404,25 @@ def create_handler(store: PostgresTraceStore):
                     self._send_json(200, {"ok": True, "notified": "auto_scrub_quarantined"})
                     return
 
+                if path == "/api/privacy/rescan-partial":
+                    exclude_ids = body.get("exclude_ids") if isinstance(body.get("exclude_ids"), list) else []
+                    include_sub = bool(body.get("include_subagents", False))
+                    q_res = store.queue_partial_coverage_sessions(exclude_ids=exclude_ids, include_subagents=include_sub)
+                    if q_res["queued_count"] > 0:
+                        store.notify_wake(reason="run_llm_judge")
+                    self._send_json(200, {"ok": True, **q_res})
+                    return
+
+                if path.startswith("/api/sessions/") and path.endswith("/queue-judge"):
+                    sid = unquote(path[len("/api/sessions/") : -len("/queue-judge")])
+                    ok = store.queue_single_session_rejudge(sid)
+                    if not ok:
+                        self._send_json(404, {"error": "session not found"})
+                        return
+                    store.notify_wake(reason="run_llm_judge")
+                    self._send_json(200, {"ok": True, "id": sid, "queued": True})
+                    return
+
                 if path.startswith("/api/sessions/") and path.endswith("/judge"):
                     sid = unquote(path[len("/api/sessions/") : -len("/judge")])
                     row = store.get_session(sid)
@@ -411,7 +430,7 @@ def create_handler(store: PostgresTraceStore):
                         self._send_json(404, {"error": "session not found"})
                         return
                     cfg = store.get_llm_config(mask_secret=False)
-                    client = JudgeClient.from_config({**cfg, "enable_pii_audit": True})
+                    client = JudgeClient.from_config({**cfg, "enable_pii_audit": True, "max_pii_chunks": 0})
                     verdict = client.judge_messages(
                         row["messages"] or [],
                         tool_error_count=int(row.get("tool_error_count") or 0),

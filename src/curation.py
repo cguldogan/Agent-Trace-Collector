@@ -380,6 +380,36 @@ def condense_for_judge(
 
 
 NORM_DOM_REF_RE = re.compile(r"\b(?:ref|uid)[_=-]?\d+(?:_\d+)?\b")
+LONG_LINE_PII_SIGNAL_RE = re.compile(
+    r"(?i)(?:@|https?://|/users/|/home/|\\users\\|"
+    r"\b(?:name|author|owner|client|company|ltd|limited|inc|gmbh|corp|email|phone|mobile|tel|"
+    r"address|street|road|postcode|iban|vat|utr|hmrc|invoice|account|secret|token|apikey|api_key|password|passwd|bearer)\b)"
+)
+
+
+def _compact_oversized_machine_line(line: str, max_line_chars: int = 2500) -> str:
+    """Compact 10KB-500KB single-line minified JS/JSON/SVG/hex tool dumps so they don't explode
+    a coding session into 1,000+ redundant LLM chunks, while preserving head, tail, and +/-140-char
+    context windows around every PII/identity/secret signal inside the line."""
+    if len(line) <= max_line_chars:
+        return line
+    head_end = 900
+    tail_start = max(head_end, len(line) - 500)
+    spans: List[Tuple[int, int]] = []
+    for m in LONG_LINE_PII_SIGNAL_RE.finditer(line, head_end, tail_start):
+        s = max(head_end, m.start() - 140)
+        e = min(tail_start, m.end() + 140)
+        if spans and s <= spans[-1][1] + 40:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], e))
+        else:
+            spans.append((s, e))
+        if len(spans) >= 8:
+            break
+    parts = [line[:head_end]]
+    for s, e in spans:
+        parts.append(line[s:e])
+    parts.append(line[tail_start:])
+    return " ...<MACHINE_BLOB_ELIDED>... ".join(parts)
 
 
 def _clean_text_for_pii_scan(raw: str, seen_long_lines: Optional[ set ] = None) -> str:
@@ -390,6 +420,8 @@ def _clean_text_for_pii_scan(raw: str, seen_long_lines: Optional[ set ] = None) 
     for line in cleaned.splitlines():
         if BOILERPLATE_BUILD_LINE_RE.match(line):
             continue
+        if len(line) > 2500:
+            line = _compact_oversized_machine_line(line)
         if seen_long_lines is not None:
             stripped = line.strip()
             if len(stripped) >= 20:
@@ -581,7 +613,7 @@ class JudgeClient:
         max_chars: int = 24000,
         enable_pii_audit: bool = True,
         system_prompt: Optional[str] = None,
-        max_pii_chunks: int = 32,
+        max_pii_chunks: int = 128,
     ):
         self.base_url = base_url.rstrip("/")
         self.url = self.base_url + "/chat/completions"
@@ -593,13 +625,16 @@ class JudgeClient:
         self.max_chars = max_chars
         self.enable_pii_audit = enable_pii_audit
         self.system_prompt = (system_prompt or "").strip() or JUDGE_SYSTEM
-        self.max_pii_chunks = max(1, int(max_pii_chunks or 32))
+        raw_mpc = int(max_pii_chunks if max_pii_chunks is not None else 128)
+        self.max_pii_chunks = 10000 if raw_mpc <= 0 else max(1, raw_mpc)
 
     @classmethod
     def from_config(cls, cfg: Dict[str, Any]) -> "JudgeClient":
         raw_sp = str(cfg.get("system_prompt") or "").strip()
         if raw_sp == LEGACY_JUDGE_SYSTEM_V1:
             raw_sp = JUDGE_SYSTEM
+        raw_mpc = cfg.get("max_pii_chunks")
+        mpc = 128 if raw_mpc is None else int(raw_mpc)
         return cls(
             base_url=str(cfg.get("base_url") or DEFAULT_BASE_URL),
             model=str(cfg.get("model") or "GLM-5.3-Flash-EXL3"),
@@ -608,7 +643,7 @@ class JudgeClient:
             max_chars=int(cfg.get("max_input_chars") or 24000),
             enable_pii_audit=bool(cfg.get("enable_pii_audit", True)),
             system_prompt=raw_sp or None,
-            max_pii_chunks=int(cfg.get("max_pii_chunks") or 32),
+            max_pii_chunks=mpc,
         )
 
     def _headers(self) -> Dict[str, str]:
@@ -696,15 +731,24 @@ class JudgeClient:
         }
         if self.reasoning_effort and self.reasoning_effort != "default":
             payload["reasoning_effort"] = self.reasoning_effort
-        data = self._post_chat(payload)
-        reply = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        return parse_pii_chunk_verdict(THINK_BLOCK_RE.sub("", reply))
+        for attempt in range(2):
+            try:
+                data = self._post_chat(payload)
+                reply = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                parsed = parse_pii_chunk_verdict(THINK_BLOCK_RE.sub("", reply))
+                if parsed is not None:
+                    return parsed
+            except Exception:
+                if attempt == 1:
+                    raise
+        return None
 
     def judge_messages(
         self,
         messages: List[Dict[str, Any]],
         tool_error_count: int = 0,
         chunk_workers: int = 1,
+        progress_cb: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         condensed = condense_for_judge(
             messages,
@@ -764,24 +808,31 @@ class JudgeClient:
         scanned_ok += len(chunks_to_scan) - len(active_indices)
 
         if chunk_workers > 1 and len(active_indices) > 1:
-            from concurrent.futures import ThreadPoolExecutor
+            from concurrent.futures import ThreadPoolExecutor, as_completed
 
+            done_chunks = 0
             with ThreadPoolExecutor(max_workers=min(4, chunk_workers)) as pool:
                 futs = {
                     pool.submit(self.scan_pii_chunk, chunks_to_scan[i], i, len(chunks)): i
                     for i in active_indices
                 }
-                for fut, i in futs.items():
+                for fut in as_completed(futs):
+                    i = futs[fut]
+                    done_chunks += 1
                     try:
                         chunk_results[i] = fut.result()
                     except Exception:
                         chunk_results[i] = None
+                    if callable(progress_cb):
+                        progress_cb(done_chunks, len(active_indices))
         else:
-            for i in active_indices:
+            for step_n, i in enumerate(active_indices, start=1):
                 try:
                     chunk_results[i] = self.scan_pii_chunk(chunks_to_scan[i], i, len(chunks))
                 except Exception:
                     chunk_results[i] = None
+                if callable(progress_cb):
+                    progress_cb(step_n, len(active_indices))
 
         for i in active_indices:
             cv = chunk_results[i]

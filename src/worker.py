@@ -322,6 +322,7 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
     include_subagents = bool(cfg.get("include_subagents", False))
 
     client = JudgeClient.from_config(cfg)
+    uncapped_client = JudgeClient.from_config({**cfg, "max_pii_chunks": 0, "enable_pii_audit": True})
     workers = max(1, min(8, int(cfg.get("concurrency") or 2)))
     quarantine_on_pii = bool(cfg.get("quarantine_on_llm_pii", True))
     auto_scrub_pii = bool(cfg.get("auto_scrub_pii", True))
@@ -375,12 +376,14 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
 
         def _judge_row(r: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             sid_local = r["id"]
+            is_single_uncapped = r.get("judged_by_model") == "pending_single_rejudge"
+            base_title = (r.get("title") or sid_local)[:78]
             with active_lock:
                 active_map[sid_local] = {
                     "id": sid_local,
                     "agent": r.get("agent") or "",
                     "project": r.get("project") or "",
-                    "title": (r.get("title") or sid_local)[:90],
+                    "title": base_title,
                     "primary_model": r.get("primary_model") or "",
                     "message_count": len(r.get("messages") or []),
                 }
@@ -391,19 +394,38 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                 current_agent=f"{model_label} ({done_in_batch}/{total_remaining})",
                 active_items=snap,
             )
+
+            def _on_chunk(done_c: int, tot_c: int) -> None:
+                if tot_c <= 2 or (done_c != 1 and done_c != tot_c and done_c % 4 != 0):
+                    return
+                with active_lock:
+                    if sid_local in active_map:
+                        active_map[sid_local]["title"] = f"[Chunk {done_c}/{tot_c}] {base_title}"
+                    csnap = list(active_map.values())
+                store.update_heartbeat(
+                    scan_interval_sec=interval_sec,
+                    mode="judging",
+                    current_agent=f"{model_label} ({done_in_batch}/{total_remaining} • chunk {done_c}/{tot_c})",
+                    active_items=csnap,
+                )
+
+            chosen_client = uncapped_client if is_single_uncapped else client
             try:
-                return client.judge_messages(
+                return chosen_client.judge_messages(
                     r["messages"],
                     int(r.get("tool_error_count") or 0),
+                    progress_cb=_on_chunk,
                 )
             finally:
                 with active_lock:
                     active_map.pop(sid_local, None)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {pool.submit(_judge_row, row): row["id"] for row in pending}
+            futs = {pool.submit(_judge_row, row): row for row in pending}
             for fut in as_completed(futs):
-                sid = futs[fut]
+                row_meta = futs[fut]
+                sid = row_meta["id"]
+                is_targeted_rejudge = row_meta.get("judged_by_model") in ("pending_single_rejudge", "pending_privacy_rescan")
                 attempted_ids.add(sid)
                 done_in_batch += 1
                 try:
@@ -415,6 +437,7 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                             judge_model=model_label,
                             quarantine_on_pii=quarantine_on_pii,
                             auto_scrub_pii=auto_scrub_pii,
+                            allow_regex_promotion=is_targeted_rejudge,
                         )
                         total_scored += 1
                     else:

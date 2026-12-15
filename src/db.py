@@ -169,6 +169,7 @@ def default_llm_config() -> Dict[str, Any]:
         "model": os.environ.get("LLM_MODEL", "GLM-5.3-Flash-EXL3"),
         "reasoning_effort": "low",
         "max_input_chars": 24000,
+        "max_pii_chunks": 128,
         "concurrency": 2,
         "batch_size": 25,
         "enable_pii_audit": True,
@@ -260,7 +261,7 @@ class PostgresTraceStore:
         cur = self.get_llm_config(mask_secret=False)
         for k in (
             "enabled", "base_url", "model", "reasoning_effort",
-            "max_input_chars", "concurrency", "batch_size",
+            "max_input_chars", "max_pii_chunks", "concurrency", "batch_size",
             "enable_pii_audit", "auto_scrub_pii", "quarantine_on_llm_pii",
             "rejudge_outdated_models", "include_subagents",
         ):
@@ -277,6 +278,8 @@ class PostgresTraceStore:
         cur["model"] = str(cur["model"]).strip()
         cur["reasoning_effort"] = str(cur.get("reasoning_effort") or "low")
         cur["max_input_chars"] = max(2000, min(400000, int(cur.get("max_input_chars") or 24000)))
+        raw_mpc = int(cur.get("max_pii_chunks") if cur.get("max_pii_chunks") is not None else 128)
+        cur["max_pii_chunks"] = 0 if raw_mpc <= 0 else min(5000, raw_mpc)
         cur["concurrency"] = max(1, min(8, int(cur.get("concurrency") or 2)))
         cur["batch_size"] = max(1, min(500, int(cur.get("batch_size") or 25)))
         cur["enable_pii_audit"] = bool(cur.get("enable_pii_audit", True))
@@ -818,21 +821,24 @@ class PostgresTraceStore:
         clauses = ["1=1"]
         params: List[Any] = []
         if not include_subagents:
-            clauses.append("is_subagent = FALSE")
+            clauses.append("(is_subagent = FALSE OR judged_by_model = 'pending_single_rejudge')")
         if rejudge_outdated and target_model:
-            clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan' OR judged_by_model IS DISTINCT FROM %s)")
+            clauses.append(
+                "(llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan') OR judged_by_model IS DISTINCT FROM %s)"
+            )
             params.append(target_model)
         else:
-            clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan')")
+            clauses.append("(llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan'))")
         params.append(int(limit))
         where_sql = " AND ".join(clauses)
         with self.connect() as conn:
             return conn.execute(
                 f"""
-                SELECT id, agent, primary_model, project, title, tool_error_count, messages, metadata
+                SELECT id, agent, primary_model, project, title, judged_by_model, tool_error_count, messages, metadata
                 FROM sessions
                 WHERE {where_sql}
-                ORDER BY (COALESCE(judged_by_model, '') = 'pending_privacy_rescan') DESC,
+                ORDER BY (COALESCE(judged_by_model, '') = 'pending_single_rejudge') DESC,
+                         (COALESCE(judged_by_model, '') = 'pending_privacy_rescan') DESC,
                          COALESCE(estimated_sft_tokens, 0) ASC,
                          COALESCE(started_at, ingested_at) DESC
                 LIMIT %s
@@ -844,12 +850,14 @@ class PostgresTraceStore:
         clauses = ["1=1"]
         params: List[Any] = []
         if not include_subagents:
-            clauses.append("is_subagent = FALSE")
+            clauses.append("(is_subagent = FALSE OR judged_by_model = 'pending_single_rejudge')")
         if rejudge_outdated and target_model:
-            clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan' OR judged_by_model IS DISTINCT FROM %s)")
+            clauses.append(
+                "(llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan') OR judged_by_model IS DISTINCT FROM %s)"
+            )
             params.append(target_model)
         else:
-            clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan')")
+            clauses.append("(llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan'))")
         with self.connect() as conn:
             r = conn.execute(f"SELECT COUNT(*) AS c FROM sessions WHERE {' AND '.join(clauses)}", params).fetchone()
             return int((r or {}).get("c") or 0)
@@ -1037,6 +1045,90 @@ class PostgresTraceStore:
             )
             conn.commit()
 
+    def queue_single_session_rejudge(self, session_id: str) -> bool:
+        """Queue ONE specific session at Priority #1 for uncapped 2-pass Local LLM quality + chunked PII evaluation."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id, cwd, title, project, messages, metadata FROM sessions WHERE id = %s",
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return False
+            fw = SessionPrivacyFirewall(session_id=session_id, cwd=row.get("cwd") or None)
+            new_msgs = fw.scrub_messages(row["messages"] or [])
+            new_title = fw.scrub_text(row["title"] or "")
+            new_proj = fw.scrub_text(row["project"] or "")
+            delta_red = sum(fw.audit.counts.values())
+            meta = dict(row["metadata"] or {})
+            if delta_red > 0:
+                priv = dict(meta.get("privacy") or {})
+                priv["total_redactions"] = int(priv.get("total_redactions") or 0) + delta_red
+                meta["privacy"] = priv
+            conn.execute(
+                """
+                UPDATE sessions
+                SET title = %s,
+                    project = %s,
+                    messages = %s,
+                    metadata = %s,
+                    judged_by_model = 'pending_single_rejudge'
+                WHERE id = %s
+                """,
+                (new_title, new_proj, self._Jsonb(new_msgs), self._Jsonb(meta), session_id),
+            )
+            conn.commit()
+            return True
+
+    def queue_partial_coverage_sessions(
+        self,
+        *,
+        exclude_ids: Sequence[str] = (),
+        include_subagents: bool = False,
+    ) -> Dict[str, Any]:
+        """Queue ONLY coding sessions held in Quarantine due to partial chunk coverage (>32 chunks or transient drop),
+        excluding real sensitive-domain/non_coding/credential-write quarantines."""
+        excluded = set(exclude_ids or ())
+        queued_ids: List[str] = []
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, is_subagent, task_type, llm_pii_findings, judge, metadata
+                FROM sessions
+                WHERE privacy_quarantine = TRUE AND privacy_approved = FALSE
+                ORDER BY COALESCE(estimated_sft_tokens, 0) ASC
+                """
+            ).fetchall()
+            for r in rows:
+                sid = r["id"]
+                if sid in excluded:
+                    continue
+                if r["is_subagent"] and not include_subagents:
+                    continue
+                if str(r.get("task_type") or "") == "non_coding":
+                    continue
+                meta = r.get("metadata") or {}
+                priv = meta.get("privacy") or {}
+                if (
+                    priv.get("llm_sensitive_domain")
+                    or priv.get("financial_records_detected")
+                    or priv.get("personal_mail_detected")
+                    or priv.get("sensitive_files_written")
+                ):
+                    continue
+                findings = [str(x) for x in (r.get("llm_pii_findings") or (r.get("judge") or {}).get("pii_findings") or [])]
+                is_partial = any("partial chunk coverage" in f.lower() for f in findings) or (
+                    priv.get("pii_full_coverage") is False and int(priv.get("pii_chunks_total") or 0) > 1
+                )
+                if is_partial:
+                    queued_ids.append(sid)
+            if queued_ids:
+                conn.execute(
+                    "UPDATE sessions SET judged_by_model = 'pending_single_rejudge' WHERE id = ANY(%s)",
+                    (queued_ids,),
+                )
+                conn.commit()
+        return {"queued_count": len(queued_ids), "session_ids": queued_ids}
+
     def save_llm_verdict(
         self,
         session_id: str,
@@ -1139,7 +1231,7 @@ class PostgresTraceStore:
             )
 
             flag_llm_quarantine = bool(quarantine_on_pii and (pii_clean is False or sensitive_domain))
-            if allow_regex_promotion or applied_spans:
+            if allow_regex_promotion or applied_spans or (pii_full_coverage and pii_clean is True and not sensitive_domain):
                 new_quarantine = bool(regex_must_quarantine or flag_llm_quarantine)
             else:
                 new_quarantine = bool(existing["privacy_quarantine"] or flag_llm_quarantine)
@@ -1337,15 +1429,17 @@ class PostgresTraceStore:
             q_clauses = ["1=1"]
             q_params: List[Any] = []
             if not llm_cfg.get("include_subagents", False):
-                q_clauses.append("is_subagent = FALSE")
+                q_clauses.append("(is_subagent = FALSE OR judged_by_model = 'pending_single_rejudge')")
             target_m = str(llm_cfg.get("model") or "")
             if llm_cfg.get("rejudge_outdated_models", False) and target_m:
-                q_clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan' OR judged_by_model IS DISTINCT FROM %s)")
+                q_clauses.append(
+                    "(llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan') OR judged_by_model IS DISTINCT FROM %s)"
+                )
                 q_params.append(target_m)
             elif llm_cfg.get("enabled", True):
-                q_clauses.append("(llm_score IS NULL OR judged_by_model = 'pending_privacy_rescan')")
+                q_clauses.append("(llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan'))")
             else:
-                q_clauses.append("judged_by_model = 'pending_privacy_rescan'")
+                q_clauses.append("judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan')")
 
             q_where = " AND ".join(q_clauses)
             q_tot_row = conn.execute(f"SELECT COUNT(*) AS c FROM sessions WHERE {q_where}", q_params).fetchone()
@@ -1355,7 +1449,8 @@ class PostgresTraceStore:
                 SELECT id, agent, project, title, primary_model, message_count, estimated_sft_tokens
                 FROM sessions
                 WHERE {q_where}
-                ORDER BY (COALESCE(judged_by_model, '') = 'pending_privacy_rescan') DESC,
+                ORDER BY (COALESCE(judged_by_model, '') = 'pending_single_rejudge') DESC,
+                         (COALESCE(judged_by_model, '') = 'pending_privacy_rescan') DESC,
                          COALESCE(estimated_sft_tokens, 0) ASC,
                          COALESCE(started_at, ingested_at) DESC
                 LIMIT 14

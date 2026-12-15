@@ -1780,6 +1780,51 @@ class CollectorTestSuite(unittest.TestCase):
             data_tls = json.loads(raw_tls.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
             self.assertEqual(data_tls, {"ok": True, "tls": True})
 
+    def test_compacted_machine_chunks_and_uncapped_single_rejudge(self) -> None:
+        from src.curation import JudgeClient, build_pii_scan_chunks
+
+        # 1. 70KB single-line minified JSON/JS dump with embedded PII signal in the middle
+        filler_a = '{"idx":1,"val":42},' * 1800
+        filler_b = '{"idx":2,"val":99},' * 1800
+        huge_line = f'[{filler_a}{{"author":"Morgan Sterling","client_org":"Sterling Holdings Ltd"}},{filler_b}{{"ok":true}}]'
+        msgs = [
+            {"role": "user", "content": "Inspect bundle metadata"},
+            {"role": "tool", "content": huge_line},
+            {"role": "assistant", "content": "Inspected bundle cleanly."},
+        ]
+        chunks, _ = build_pii_scan_chunks(msgs, chunk_chars=28000)
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("<MACHINE_BLOB_ELIDED>", chunks[0])
+        self.assertIn("Morgan Sterling", chunks[0])
+        self.assertIn("Sterling Holdings Ltd", chunks[0])
+
+        # 2. Uncapped max_pii_chunks=0 -> 10000; default -> 128
+        default_jc = JudgeClient.from_config({})
+        self.assertEqual(default_jc.max_pii_chunks, 128)
+        uncapped_jc = JudgeClient.from_config({"max_pii_chunks": 0})
+        self.assertEqual(uncapped_jc.max_pii_chunks, 10000)
+
+        # 3. Automatic 1-retry in scan_pii_chunk recovers transient malformed reply / error
+        calls = {"n": 0}
+
+        def _flaky_post(_payload: Any) -> dict:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"choices": [{"message": {"content": "truncated non-json..."}}]}
+            return {
+                "choices": [{
+                    "message": {
+                        "content": '{"pii_clean": true, "sensitive_domain": false, "pii_findings": [], "pii_replacements": []}'
+                    }
+                }]
+            }
+
+        uncapped_jc._post_chat = _flaky_post  # type: ignore[method-assign]
+        res = uncapped_jc.scan_pii_chunk("Clean coding lines", 0, 1)
+        self.assertIsNotNone(res)
+        self.assertTrue(res["pii_clean"])
+        self.assertEqual(calls["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
