@@ -1,6 +1,6 @@
 """Dedicated 24/7 Background Trace Collector Worker (`agent-trace-worker`).
 
-- Runs an initial incremental scan across all 6 agent trace mounts on startup.
+- Runs an initial incremental scan across all 7 agent trace mounts on startup.
 - Sleeps completely idle for `scan_interval_sec` (default 3600s = 1h, configurable
   via `SCAN_INTERVAL_SEC` or dynamically in the Web UI).
 - Listens on Postgres `LISTEN trace_scan_wake` so "Scan Now" or `POST /api/wake`
@@ -31,6 +31,7 @@ from .parsers.antigravity import discover_antigravity_files, parse_antigravity_f
 from .parsers.claude_code import discover_claude_files, parse_claude_file
 from .parsers.codex import discover_codex_files, parse_codex_file
 from .parsers.copilot import discover_copilot_files, parse_copilot_file
+from .parsers.kilo import get_kilo_signature, parse_kilo_db
 from .parsers.omp import discover_omp_files, parse_omp_file
 from .parsers.opencode import get_opencode_signature, parse_opencode_db
 
@@ -47,6 +48,8 @@ def default_trace_roots() -> Dict[str, str]:
         "omp": os.environ.get("OMP_DIR", os.path.join(home, ".omp")),
         "antigravity": os.environ.get("ANTIGRAVITY_DIR", os.path.join(home, ".gemini", "antigravity-cli", "brain")),
         "copilot-cli": os.environ.get("COPILOT_DIR", os.path.join(home, ".copilot")),
+        "kilo": os.environ.get("KILO_DIR")
+        or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"), "kilo"),
     }
 
 
@@ -56,6 +59,11 @@ FILE_AGENTS: List[Tuple[str, Callable[[str], List[str]], Callable[[str], List[No
     ("omp", discover_omp_files, parse_omp_file),
     ("antigravity", discover_antigravity_files, parse_antigravity_file),
     ("copilot-cli", discover_copilot_files, parse_copilot_file),
+]
+
+SQLITE_AGENTS: List[Tuple[str, Callable[[str], Optional[Tuple[str, int, int]]], Callable[[str], List[NormalizedSession]]]] = [
+    ("opencode", get_opencode_signature, parse_opencode_db),
+    ("kilo", get_kilo_signature, parse_kilo_db),
 ]
 
 
@@ -215,34 +223,36 @@ def run_scan_cycle(
                         current_agent=f"{agent_name} ({done_in_agent}/{len(to_parse)})",
                     )
 
-    # 2. SQLite-based agent (opencode)
-    oc_root = roots.get("opencode", "")
-    oc_sig = get_opencode_signature(oc_root) if oc_root and os.path.isdir(oc_root) else None
-    if oc_sig:
-        db_path, mtime_ns, size_b = oc_sig
-        known_oc = store.load_source_signatures(agent="opencode")
-        prev = known_oc.get(db_path)
+    # 2. SQLite-based agents (opencode, kilo): one database per agent
+    for sq_agent, sig_fn, parse_fn in SQLITE_AGENTS:
+        sq_root = roots.get(sq_agent, "")
+        sq_sig = sig_fn(sq_root) if sq_root and os.path.isdir(sq_root) else None
+        if not sq_sig:
+            continue
+        db_path, mtime_ns, size_b = sq_sig
+        known_sq = store.load_source_signatures(agent=sq_agent)
+        prev = known_sq.get(db_path)
         if force or not prev or prev[0] != mtime_ns or prev[1] != size_b or prev[2] != "active":
             store.update_heartbeat(
                 scan_interval_sec=interval_sec,
                 mode="scanning",
-                current_agent="opencode",
+                current_agent=sq_agent,
             )
             try:
-                oc_sessions = parse_opencode_db(oc_root)
+                sq_sessions = parse_fn(sq_root)
                 up = store.upsert_source_and_sessions(
                     source_key=db_path,
-                    agent="opencode",
+                    agent=sq_agent,
                     mtime_ns=mtime_ns,
                     size_bytes=size_b,
-                    sessions=oc_sessions,
+                    sessions=sq_sessions,
                 )
                 total_files_ingested += 1
                 total_sessions_upserted += up
-                log.info("opencode: ingested %d session(s)", up)
+                log.info("%s: ingested %d session(s)", sq_agent, up)
             except Exception as exc:
-                log.warning("opencode db error: %s", exc)
-                errors.append(f"opencode: {exc}")
+                log.warning("%s db error: %s", sq_agent, exc)
+                errors.append(f"{sq_agent}: {exc}")
         else:
             total_files_skipped += 1
 
