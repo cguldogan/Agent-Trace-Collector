@@ -415,7 +415,14 @@ class PostgresTraceStore:
                                 messages = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)))) THEN EXCLUDED.messages ELSE sessions.messages END,
                                 tool_definitions = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tool_definitions ELSE sessions.tool_definitions END,
                                 tools_used = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tools_used ELSE sessions.tools_used END,
-                                metadata = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)))) THEN EXCLUDED.metadata ELSE sessions.metadata END,
+                                metadata = CASE
+                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)))) THEN
+                                        CASE
+                                            WHEN COALESCE((sessions.metadata->>'judge_skipped')::boolean, FALSE) THEN jsonb_set(EXCLUDED.metadata, '{judge_skipped}', 'true'::jsonb)
+                                            ELSE EXCLUDED.metadata
+                                        END
+                                    ELSE sessions.metadata
+                                END,
                                 message_count = GREATEST(sessions.message_count, EXCLUDED.message_count),
                                 user_turn_count = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.user_turn_count ELSE sessions.user_turn_count END,
                                 assistant_turn_count = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.assistant_turn_count ELSE sessions.assistant_turn_count END,
@@ -429,16 +436,29 @@ class PostgresTraceStore:
                                 END,
                                 outcome = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.outcome ELSE sessions.outcome END,
                                 heuristic_score = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.heuristic_score ELSE sessions.heuristic_score END,
-                                llm_score = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL ELSE sessions.llm_score END,
-                                judged_by_model = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL ELSE sessions.judged_by_model END,
-                                judged_at = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL ELSE sessions.judged_at END,
+                                llm_score = CASE
+                                    WHEN COALESCE((sessions.metadata->>'judge_skipped')::boolean, FALSE) OR sessions.judged_by_model = 'skipped_by_user' OR (sessions.privacy_quarantine AND (sessions.task_type = 'non_coding' OR COALESCE((sessions.metadata->'privacy'->>'llm_sensitive_domain')::boolean, FALSE) OR COALESCE((sessions.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((sessions.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE))) THEN sessions.llm_score
+                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL
+                                    ELSE sessions.llm_score
+                                END,
+                                judged_by_model = CASE
+                                    WHEN COALESCE((sessions.metadata->>'judge_skipped')::boolean, FALSE) OR sessions.judged_by_model = 'skipped_by_user' OR (sessions.privacy_quarantine AND (sessions.task_type = 'non_coding' OR COALESCE((sessions.metadata->'privacy'->>'llm_sensitive_domain')::boolean, FALSE) OR COALESCE((sessions.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((sessions.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE))) THEN sessions.judged_by_model
+                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL
+                                    ELSE sessions.judged_by_model
+                                END,
+                                judged_at = CASE
+                                    WHEN COALESCE((sessions.metadata->>'judge_skipped')::boolean, FALSE) OR sessions.judged_by_model = 'skipped_by_user' OR (sessions.privacy_quarantine AND (sessions.task_type = 'non_coding' OR COALESCE((sessions.metadata->'privacy'->>'llm_sensitive_domain')::boolean, FALSE) OR COALESCE((sessions.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((sessions.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE))) THEN sessions.judged_at
+                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL
+                                    ELSE sessions.judged_at
+                                END,
                                 llm_pii_clean = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN NULL ELSE sessions.llm_pii_clean END,
                                 llm_pii_findings = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN '[]'::jsonb ELSE sessions.llm_pii_findings END,
-                                privacy_quarantine = CASE
-                                    WHEN COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE) THEN TRUE
-                                    WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.privacy_quarantine
-                                    ELSE sessions.privacy_quarantine
-                                END,
+                    privacy_quarantine = CASE
+                        WHEN COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE) THEN TRUE
+                        WHEN sessions.privacy_quarantine AND (sessions.task_type = 'non_coding' OR COALESCE((sessions.metadata->'privacy'->>'llm_sensitive_domain')::boolean, FALSE)) THEN TRUE
+                        WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.privacy_quarantine
+                        ELSE sessions.privacy_quarantine
+                    END,
                                 privacy_risk = CASE
                                     WHEN COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE) THEN 'quarantined'
                                     WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.privacy_risk
@@ -763,7 +783,8 @@ class PostgresTraceStore:
                     judged_by_model, task_type, difficulty, llm_pii_clean, llm_pii_findings,
                     privacy_quarantine, privacy_approved, privacy_risk, judge,
                     input_tokens, output_tokens, cache_read_tokens, estimated_sft_tokens,
-                    tools_used, metadata->'privacy' AS privacy_audit
+                    tools_used, metadata->'privacy' AS privacy_audit,
+                    COALESCE((metadata->>'judge_skipped')::boolean, FALSE) AS judge_skipped
                 FROM sessions
                 WHERE {where_sql}
                 ORDER BY COALESCE(started_at, ingested_at) DESC
@@ -823,6 +844,48 @@ class PostgresTraceStore:
             conn.commit()
             return cur.rowcount > 0
 
+    def set_session_judge_skip(self, session_id: str, skipped: bool) -> bool:
+        """Mark or unmark a session as skipped from automatic Local LLM queue scanning (also aborts in-flight Pass-2 chunks)."""
+        with self.connect() as conn:
+            if skipped:
+                cur = conn.execute(
+                    """
+                    UPDATE sessions
+                    SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{judge_skipped}', 'true'::jsonb),
+                        judged_by_model = CASE
+                            WHEN judged_by_model IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan')
+                            THEN 'skipped_by_user'
+                            ELSE judged_by_model
+                        END
+                    WHERE id = %s
+                    """,
+                    (session_id,),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE sessions
+                    SET metadata = COALESCE(metadata, '{}'::jsonb) - 'judge_skipped',
+                        judged_by_model = CASE
+                            WHEN judged_by_model = 'skipped_by_user' AND llm_score IS NULL THEN NULL
+                            WHEN judged_by_model = 'skipped_by_user' THEN 'heuristic'
+                            ELSE judged_by_model
+                        END
+                    WHERE id = %s
+                    """,
+                    (session_id,),
+                )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def is_session_judge_skipped(self, session_id: str) -> bool:
+        with self.connect() as conn:
+            r = conn.execute(
+                "SELECT (COALESCE((metadata->>'judge_skipped')::boolean, FALSE) OR COALESCE(judged_by_model, '') = 'skipped_by_user') AS sk FROM sessions WHERE id = %s",
+                (session_id,),
+            ).fetchone()
+            return bool(r and r["sk"])
+
     def fetch_unjudged_sessions(
         self,
         *,
@@ -831,7 +894,9 @@ class PostgresTraceStore:
         rejudge_outdated: bool = False,
         include_subagents: bool = False,
     ) -> List[Dict[str, Any]]:
-        clauses = ["1=1"]
+        clauses = [
+            "(COALESCE(judged_by_model, '') = 'pending_single_rejudge' OR (COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE AND COALESCE(judged_by_model, '') <> 'skipped_by_user'))"
+        ]
         params: List[Any] = []
         if not include_subagents:
             clauses.append("(is_subagent = FALSE OR judged_by_model = 'pending_single_rejudge')")
@@ -847,10 +912,13 @@ class PostgresTraceStore:
         with self.connect() as conn:
             return conn.execute(
                 f"""
-                SELECT id, agent, primary_model, project, title, judged_by_model, tool_error_count, messages, metadata
+                SELECT id, agent, primary_model, project, title, judged_by_model, privacy_quarantine, is_subagent, tool_error_count, messages, metadata
                 FROM sessions
                 WHERE {where_sql}
                 ORDER BY (COALESCE(judged_by_model, '') = 'pending_single_rejudge') DESC,
+                         (privacy_quarantine = FALSE) DESC,
+                         (COALESCE(estimated_sft_tokens, 0) <= 65536) DESC,
+                         (is_subagent = FALSE) DESC,
                          (COALESCE(judged_by_model, '') = 'pending_privacy_rescan') DESC,
                          COALESCE(estimated_sft_tokens, 0) ASC,
                          COALESCE(started_at, ingested_at) DESC
@@ -860,7 +928,9 @@ class PostgresTraceStore:
             ).fetchall()
 
     def count_pending_llm_sessions(self, *, target_model: str = "", rejudge_outdated: bool = False, include_subagents: bool = False) -> int:
-        clauses = ["1=1"]
+        clauses = [
+            "(COALESCE(judged_by_model, '') = 'pending_single_rejudge' OR (COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE AND COALESCE(judged_by_model, '') <> 'skipped_by_user'))"
+        ]
         params: List[Any] = []
         if not include_subagents:
             clauses.append("(is_subagent = FALSE OR judged_by_model = 'pending_single_rejudge')")
@@ -1078,6 +1148,7 @@ class PostgresTraceStore:
             new_proj = fw.scrub_text(row["project"] or "")
             delta_red = sum(fw.audit.counts.values())
             meta = dict(row["metadata"] or {})
+            meta.pop("judge_skipped", None)
             if delta_red > 0:
                 priv = dict(meta.get("privacy") or {})
                 priv["total_redactions"] = int(priv.get("total_redactions") or 0) + delta_red
@@ -1444,7 +1515,9 @@ class PostgresTraceStore:
             # Build live Worker & LLM Judge Queue Preview for hover popover
             active_items = list((worker or {}).get("active_items") or []) if isinstance((worker or {}).get("active_items"), list) else []
             active_ids = {str(it.get("id")) for it in active_items if isinstance(it, dict) and it.get("id")}
-            q_clauses = ["1=1"]
+            q_clauses = [
+                "(COALESCE(judged_by_model, '') = 'pending_single_rejudge' OR (COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE AND COALESCE(judged_by_model, '') <> 'skipped_by_user'))"
+            ]
             q_params: List[Any] = []
             if not llm_cfg.get("include_subagents", False):
                 q_clauses.append("(is_subagent = FALSE OR judged_by_model = 'pending_single_rejudge')")
@@ -1464,10 +1537,13 @@ class PostgresTraceStore:
             pending_total = int((q_tot_row or {}).get("c") or 0)
             raw_next = conn.execute(
                 f"""
-                SELECT id, agent, project, title, primary_model, message_count, estimated_sft_tokens
+                SELECT id, agent, project, title, primary_model, privacy_quarantine, is_subagent, message_count, estimated_sft_tokens
                 FROM sessions
                 WHERE {q_where}
                 ORDER BY (COALESCE(judged_by_model, '') = 'pending_single_rejudge') DESC,
+                         (privacy_quarantine = FALSE) DESC,
+                         (COALESCE(estimated_sft_tokens, 0) <= 65536) DESC,
+                         (is_subagent = FALSE) DESC,
                          (COALESCE(judged_by_model, '') = 'pending_privacy_rescan') DESC,
                          COALESCE(estimated_sft_tokens, 0) ASC,
                          COALESCE(started_at, ingested_at) DESC

@@ -448,6 +448,16 @@ def create_handler(store: PostgresTraceStore):
                     self._send_json(200, {"ok": True, **q_res})
                     return
 
+                if path.startswith("/api/sessions/") and path.endswith("/skip-judge"):
+                    sid = unquote(path[len("/api/sessions/") : -len("/skip-judge")])
+                    skipped = bool(body.get("skipped", True))
+                    ok = store.set_session_judge_skip(sid, skipped)
+                    if not ok:
+                        self._send_json(404, {"error": "session not found"})
+                        return
+                    self._send_json(200, {"ok": True, "id": sid, "judge_skipped": skipped})
+                    return
+
                 if path.startswith("/api/sessions/") and path.endswith("/queue-judge"):
                     sid = unquote(path[len("/api/sessions/") : -len("/queue-judge")])
                     ok = store.queue_single_session_rejudge(sid)

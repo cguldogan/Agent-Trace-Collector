@@ -1306,14 +1306,23 @@ async function loadStats() {
       const fillStyle = (isActive && st && st.pct != null)
         ? ` style="background:linear-gradient(90deg, rgba(188,140,255,0.36) ${st.pct}%, rgba(188,140,255,0.11) ${st.pct}%)"`
         : '';
+      const skipBtn = hasId
+        ? `<button onclick="skipSessionJudge(event, '${encodeURIComponent(it.id)}', true, this)" style="white-space:nowrap;flex-shrink:0;padding:2px 6px;font-size:10.5px;border-color:rgba(248,81,73,0.45);color:var(--red);background:transparent" title="Skip / abort Local LLM scan for this trajectory">✕</button>`
+        : '';
+      const lowPrioTag = (!isActive && it.privacy_quarantine)
+        ? ` • <span style="color:var(--yellow)">low-prio</span>`
+        : '';
       return `<div class="qp-item ${hasId ? 'clickable' : ''} ${isActive ? 'active-gpu' : ''}" ${clickAttr}>
         <div style="min-width:0;flex:1 1 0">
           <div class="qp-title">${esc(dispTitle)}</div>
-          <div class="qp-sub">${it.agent ? agentBadge(it.agent) + ' ' : ''}<span class="mono">${esc(it.project || '')}</span>${it.message_count ? ` • ${fmtNum(it.message_count)}m` : ''}${it.estimated_sft_tokens ? ` • ${fmtTokens(it.estimated_sft_tokens)} tok` : ''}</div>
+          <div class="qp-sub">${it.agent ? agentBadge(it.agent) + ' ' : ''}<span class="mono">${esc(it.project || '')}</span>${it.message_count ? ` • ${fmtNum(it.message_count)}m` : ''}${it.estimated_sft_tokens ? ` • ${fmtTokens(it.estimated_sft_tokens)} tok` : ''}${lowPrioTag}</div>
         </div>
-        ${isActive
-          ? `<span class="badge b-processing"${fillStyle}><span class="spin-ring"></span>${esc(st ? st.label : 'ACTIVE')}</span>`
-          : `<span class="badge b-queued"><span class="pulse-dot"></span>QUEUED</span>`}
+        <div style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0">
+          ${isActive
+            ? `<span class="badge b-processing"${fillStyle}><span class="spin-ring"></span>${esc(st ? st.label : 'ACTIVE')}</span>`
+            : `<span class="badge b-queued"><span class="pulse-dot"></span>QUEUED</span>`}
+          ${skipBtn}
+        </div>
       </div>`;
     };
 
@@ -1546,15 +1555,28 @@ async function loadSessions(offset) {
   document.querySelector('#sessionsTable tbody').innerHTML = (data.sessions || []).map(s => {
     const act = getActiveItemForSession(s.id);
     const st = act ? formatProcessingStage(act) : null;
-    const isQueued = !act && (s.judged_by_model === 'pending_single_rejudge' || s.judged_by_model === 'pending_privacy_rescan');
+    const isSkipped = Boolean(s.judge_skipped) || s.judged_by_model === 'skipped_by_user';
+    const isQueued = !act && !isSkipped && (s.judged_by_model === 'pending_single_rejudge' || s.judged_by_model === 'pending_privacy_rescan');
     const rowCls = act ? 'clickable row-processing' : (isQueued ? 'clickable row-queued' : 'clickable');
+    const encId = encodeURIComponent(s.id);
     let actBtnHtml = '';
     if (act) {
-      actBtnHtml = `<button disabled class="btn-processing" title="${esc(st.tip)}"><span class="spin-ring"></span>${st.pct != null ? st.pct + '%' : 'Live'}</button>`;
-    } else if (s.judged_by_model === 'pending_single_rejudge') {
-      actBtnHtml = `<button disabled style="display:inline-flex;align-items:center;white-space:nowrap;padding:2px 8px;font-size:11px;border-color:rgba(88,166,255,0.45);color:var(--accent);opacity:0.85;cursor:default" title="Queued next on background worker"><span class="pulse-dot"></span>Wait</button>`;
+      actBtnHtml = `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap">` +
+        `<button disabled class="btn-processing" title="${esc(st.tip)}"><span class="spin-ring"></span>${st.pct != null ? st.pct + '%' : 'Live'}</button>` +
+        `<button onclick="skipSessionJudge(event, '${encId}', true, this)" style="white-space:nowrap;padding:2px 6px;font-size:11px;border-color:rgba(248,81,73,0.5);color:var(--red)" title="Abort &amp; skip remaining LLM chunks for this row">✕ Skip</button>` +
+        `</div>`;
+    } else if (isQueued) {
+      actBtnHtml = `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap">` +
+        `<button disabled style="display:inline-flex;align-items:center;white-space:nowrap;padding:2px 8px;font-size:11px;border-color:rgba(88,166,255,0.45);color:var(--accent);opacity:0.85;cursor:default" title="Waiting in background worker queue"><span class="pulse-dot"></span>Wait</button>` +
+        `<button onclick="skipSessionJudge(event, '${encId}', true, this)" style="white-space:nowrap;padding:2px 6px;font-size:11px;border-color:rgba(248,81,73,0.5);color:var(--red)" title="Remove from LLM queue &amp; skip auto-judging">✕ Skip</button>` +
+        `</div>`;
+    } else if (isSkipped) {
+      actBtnHtml = `<div style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap">` +
+        `<span class="badge" style="background:rgba(139,150,168,0.16);color:var(--muted)" title="Skipped from automatic background LLM re-judging">Skipped</span>` +
+        `<button onclick="queueSingleRejudge(event, '${encId}', this)" style="white-space:nowrap;padding:2px 7px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Unskip and queue ONLY this session for Local LLM Re-Judge">↻ LLM</button>` +
+        `</div>`;
     } else {
-      actBtnHtml = `<button onclick="queueSingleRejudge(event, '${encodeURIComponent(s.id)}', this)" style="white-space:nowrap;padding:2px 8px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session for uncapped 2-pass Local LLM Re-Judge &amp; PII scan">↻ LLM</button>`;
+      actBtnHtml = `<button onclick="queueSingleRejudge(event, '${encId}', this)" style="white-space:nowrap;padding:2px 8px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session for uncapped 2-pass Local LLM Re-Judge &amp; PII scan">↻ LLM</button>`;
     }
     return `
     <tr class="${rowCls}" onclick="openSession('${encodeURIComponent(s.id)}')">
@@ -1621,6 +1643,36 @@ async function togglePrivacyApproval(approved) {
   await reloadDrawer();
   loadSessions(currentOffset);
   loadStats();
+}
+
+async function skipSessionJudge(ev, encodedId, skipped, btn) {
+  if (ev) ev.stopPropagation();
+  const targetEncId = encodedId || activeSessionId;
+  if (!targetEncId) return;
+  const orig = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = skipped ? 'Skipping…' : 'Unskipping…';
+  }
+  try {
+    const r = await fetch(`/api/sessions/${targetEncId}/skip-judge`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ skipped: Boolean(skipped) })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    if (activeSessionId === targetEncId) await reloadDrawer();
+    loadSessions(currentOffset);
+    loadStats();
+    scheduleNextAutoPoll(900);
+  } catch (err) {
+    alert('Failed to update skip state: ' + err.message);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
 }
 
 async function queueSingleRejudge(ev, encodedId, btn) {
@@ -1752,6 +1804,10 @@ async function reloadDrawer() {
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button onclick="queueSingleRejudge(event, activeSessionId, this)" style="border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session at Priority #1 on the background worker (uncapped chunks, non-blocking)">Queue LLM Re-Judge (All Chunks)</button>
         <button onclick="rejudgeActiveSession(this)" title="Run Local LLM synchronously now and refresh Drawer immediately">Run Sync Now</button>
+        ${(Boolean((s.metadata || {}).judge_skipped) || s.judged_by_model === 'skipped_by_user')
+          ? `<button onclick="skipSessionJudge(event, activeSessionId, false, this)" title="Re-enable automatic background LLM judging on future updates">Unskip Auto-Judge</button>`
+          : `<button onclick="skipSessionJudge(event, activeSessionId, true, this)" style="border-color:rgba(248,81,73,0.45);color:var(--red)" title="Skip automatic background LLM scans on this trajectory (and abort any in-flight chunks)">Skip Auto-Judge</button>`
+        }
         ${s.privacy_quarantine ? (
           s.privacy_approved
             ? `<button onclick="togglePrivacyApproval(false)">Move Back to Quarantine</button>`

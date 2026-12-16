@@ -749,6 +749,8 @@ class JudgeClient:
         tool_error_count: int = 0,
         chunk_workers: int = 1,
         progress_cb: Optional[Any] = None,
+        skip_pass2_if_unusable: bool = False,
+        cancel_check: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         condensed = condense_for_judge(
             messages,
@@ -781,6 +783,23 @@ class JudgeClient:
             verdict["pii_chunks_scanned"] = 0
             verdict["pii_chunks_total"] = 0
             verdict["pii_full_coverage"] = False
+            return verdict
+
+        # Short-circuit Pass 2 if Pass 1 already determined this trajectory is non-coding or a sensitive personal/admin domain
+        # (it will remain Quarantined / excluded from coding exports regardless, so scanning 10-128 chunks wastes GPU queue time).
+        if skip_pass2_if_unusable and (
+            bool(verdict.get("sensitive_domain"))
+            or str(verdict.get("task_type") or "") == "non_coding"
+            or int(verdict.get("score") or 3) <= 2
+        ):
+            verdict["pii_chunks_scanned"] = 0
+            verdict["pii_chunks_total"] = 0
+            verdict["pii_full_coverage"] = False
+            verdict["pii_pass2_skipped"] = (
+                "sensitive_domain"
+                if verdict.get("sensitive_domain")
+                else ("non_coding" if str(verdict.get("task_type") or "") == "non_coding" else "low_score_quarantined")
+            )
             return verdict
 
         # Pass 2: SparkShield-style Full-Coverage Chunked Semantic PII Sweep across 100% of unique middle turns & tool outputs
@@ -821,6 +840,11 @@ class JudgeClient:
                 for fut in as_completed(futs):
                     i = futs[fut]
                     done_chunks += 1
+                    if callable(cancel_check) and cancel_check():
+                        for pending_f in futs:
+                            pending_f.cancel()
+                        verdict["pii_cancelled"] = True
+                        return verdict
                     try:
                         chunk_results[i] = fut.result()
                     except Exception:
@@ -829,6 +853,9 @@ class JudgeClient:
                         progress_cb(done_chunks, len(active_indices))
         else:
             for step_n, i in enumerate(active_indices, start=1):
+                if callable(cancel_check) and cancel_check():
+                    verdict["pii_cancelled"] = True
+                    return verdict
                 try:
                     chunk_results[i] = self.scan_pii_chunk(chunks_to_scan[i], i, len(chunks))
                 except Exception:

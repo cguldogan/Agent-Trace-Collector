@@ -2149,6 +2149,67 @@ class CollectorTestSuite(unittest.TestCase):
             self.assertEqual(asst_tc["function"]["name"], "edit_file")
             self.assertIn("patch", json.loads(asst_tc["function"]["arguments"]))
 
+    def test_pass2_short_circuit_and_mid_run_skip_cancellation(self) -> None:
+        from src.curation import JudgeClient
+
+        # 1. Pass 1 marks trajectory `non_coding` (or `sensitive_domain=True`) -> Pass 2 skips all chunk calls!
+        jc = JudgeClient.from_config({"max_input_chars": 12000, "enable_pii_audit": True})
+        calls = {"pass1": 0, "pass2": 0}
+
+        def _non_coding_post(payload: Any) -> dict:
+            usr_txt = payload["messages"][1]["content"]
+            if usr_txt.startswith("TRANSCRIPT CHUNK "):
+                calls["pass2"] += 1
+                return {"choices": [{"message": {"content": '{"pii_clean": true, "sensitive_domain": false, "pii_findings": [], "pii_replacements": []}'}}]}
+            calls["pass1"] += 1
+            return {
+                "choices": [{
+                    "message": {
+                        "content": '{"score": 2, "completed": true, "task_type": "non_coding", "difficulty": "easy", "topic": "Media channel admin", "reason": "Not coding.", "pii_clean": true, "sensitive_domain": true, "pii_findings": [], "pii_replacements": []}'
+                    }
+                }]
+            }
+
+        jc._post_chat = _non_coding_post  # type: ignore[method-assign]
+        huge_non_coding = [
+            {"role": "user", "content": "Upload media batch"},
+            *[
+                {
+                    "role": "tool",
+                    "content": "\n".join(f"frame_asset_metadata_entry_{b}_{k} = {k * 17}" for k in range(350)),
+                }
+                for b in range(4)
+            ],
+            {"role": "assistant", "content": "Uploaded."},
+        ]
+        verdict = jc.judge_messages(huge_non_coding, skip_pass2_if_unusable=True)
+        self.assertIsNotNone(verdict)
+        self.assertEqual(calls["pass1"], 1)
+        self.assertEqual(calls["pass2"], 0)
+        self.assertEqual(verdict["pii_pass2_skipped"], "sensitive_domain")
+
+        # 2. Mid-flight `cancel_check` (`✕ Skip` click) aborts remaining Pass-2 chunks immediately
+        calls2 = {"pass2": 0}
+
+        def _coding_post(payload: Any) -> dict:
+            usr_txt = payload["messages"][1]["content"]
+            if usr_txt.startswith("TRANSCRIPT CHUNK "):
+                calls2["pass2"] += 1
+                return {"choices": [{"message": {"content": '{"pii_clean": true, "sensitive_domain": false, "pii_findings": [], "pii_replacements": []}'}}]}
+            return {
+                "choices": [{
+                    "message": {
+                        "content": '{"score": 5, "completed": true, "task_type": "feature", "difficulty": "medium", "topic": "API", "reason": "OK", "pii_clean": true, "sensitive_domain": false, "pii_findings": [], "pii_replacements": []}'
+                    }
+                }]
+            }
+
+        jc._post_chat = _coding_post  # type: ignore[method-assign]
+        verdict2 = jc.judge_messages(huge_non_coding, cancel_check=lambda: calls2["pass2"] >= 1)
+        self.assertIsNotNone(verdict2)
+        self.assertTrue(verdict2.get("pii_cancelled"))
+        self.assertEqual(calls2["pass2"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

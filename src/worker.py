@@ -333,6 +333,7 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
 
     client = JudgeClient.from_config(cfg)
     uncapped_client = JudgeClient.from_config({**cfg, "max_pii_chunks": 0, "enable_pii_audit": True})
+    pass1_only_client = JudgeClient.from_config({**cfg, "enable_pii_audit": False})
     workers = max(1, min(8, int(cfg.get("concurrency") or 2)))
     quarantine_on_pii = bool(cfg.get("quarantine_on_llm_pii", True))
     auto_scrub_pii = bool(cfg.get("auto_scrub_pii", True))
@@ -428,12 +429,33 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                     active_items=csnap,
                 )
 
-            chosen_client = uncapped_client if is_single_uncapped else client
+            priv = ((r.get("metadata") or {}).get("privacy")) or {}
+            is_hard_quarantined = bool(
+                priv.get("sensitive_files_written")
+                or priv.get("financial_records_detected")
+                or priv.get("personal_mail_detected")
+                or priv.get("llm_sensitive_domain")
+            )
+            if is_single_uncapped:
+                chosen_client = uncapped_client
+            elif is_hard_quarantined:
+                chosen_client = pass1_only_client
+            else:
+                chosen_client = client
+            cancel_fn = (
+                (lambda: store.is_session_judge_skipped(sid_local))
+                if hasattr(store, "is_session_judge_skipped")
+                else None
+            )
             try:
+                if cancel_fn and cancel_fn():
+                    return {"pii_cancelled": True}
                 return chosen_client.judge_messages(
                     r["messages"],
                     int(r.get("tool_error_count") or 0),
                     progress_cb=_on_chunk,
+                    skip_pass2_if_unusable=(not is_single_uncapped and bool(r.get("privacy_quarantine"))),
+                    cancel_check=cancel_fn,
                 )
             finally:
                 with active_lock:
@@ -449,7 +471,9 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                 done_in_batch += 1
                 try:
                     verdict = fut.result()
-                    if verdict:
+                    if verdict and verdict.get("pii_cancelled"):
+                        log.info("LLM judge skipped/cancelled mid-run for %s", sid)
+                    elif verdict:
                         store.save_llm_verdict(
                             sid,
                             verdict,
