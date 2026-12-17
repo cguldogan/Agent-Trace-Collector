@@ -2210,6 +2210,37 @@ class CollectorTestSuite(unittest.TestCase):
         self.assertTrue(verdict2.get("pii_cancelled"))
         self.assertEqual(calls2["pass2"], 1)
 
+    def test_whats_new_changelog_and_remote_update_detection(self) -> None:
+        from src.server import build_version_payload, load_local_changelog, parse_semver_tuple
+
+        loc = load_local_changelog()
+        self.assertGreaterEqual(parse_semver_tuple(loc["version"]), (1, 6, 0))
+        self.assertGreaterEqual(len(loc["releases"]), 3)
+        self.assertGreater(parse_semver_tuple("1.10.0"), parse_semver_tuple("1.6.0"))
+
+        up_to_date = build_version_payload(local_doc=loc, remote_doc=loc)
+        self.assertFalse(up_to_date["update_available"])
+        self.assertEqual(up_to_date["latest_version"], loc["version"])
+
+        newer_remote = {
+            "version": "1.10.0",
+            "released_at": "2026-12-30",
+            "releases": [
+                {
+                    "version": "1.10.0",
+                    "date": "2026-12-30",
+                    "title": "Multi-node fleet sync",
+                    "highlights": [{"tag": "Sync", "title": "Fleet mirror", "desc": "Sync across workstations."}],
+                },
+                *loc["releases"],
+            ],
+        }
+        has_upd = build_version_payload(local_doc=loc, remote_doc=newer_remote)
+        self.assertTrue(has_upd["update_available"])
+        self.assertEqual(has_upd["latest_version"], "1.10.0")
+        self.assertEqual(len(has_upd["upstream_releases"]), 1)
+        self.assertEqual(has_upd["upstream_releases"][0]["version"], "1.10.0")
+
 
 if __name__ == "__main__":
     unittest.main()

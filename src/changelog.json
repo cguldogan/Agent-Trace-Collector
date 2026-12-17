@@ -1,0 +1,84 @@
+{
+  "version": "1.6.0",
+  "released_at": "2026-12-17",
+  "releases": [
+    {
+      "version": "1.6.0",
+      "date": "2026-12-17",
+      "title": "What's New Popup, Smart Queue Priority, Live Row Animations & 7-Harness Subagents",
+      "highlights": [
+        {
+          "tag": "UI",
+          "title": "What's New Release Notes & Update Detector",
+          "desc": "Automatically highlights new capabilities whenever your instance is upgraded, checks GitHub for newer releases, and stays accessible anytime from the top header version pill."
+        },
+        {
+          "tag": "Queue",
+          "title": "4-Tier Smart Judge Queue & 1-Click Skip / Abort",
+          "desc": "Prioritizes clean <=64k coding sessions ahead of quarantined or marathon logs, short-circuits Pass-2 PII chunks on unusable quarantined non-coding rows, and lets you skip or abort any queued/running row in one click."
+        },
+        {
+          "tag": "Live UI",
+          "title": "Single-Line In-Process Row Animations & Adaptive 2.2s Polling",
+          "desc": "Active rows pulse with a purple accent bar and single-line spinning stage/progress pills (Judging..., Chunk X/Y) across Trajectory Explorer, the Queue Popover, and the Inspector Drawer."
+        },
+        {
+          "tag": "Parsers",
+          "title": "Kilo Code (7th Harness) & 100% Parent-Linked Subagent Capture",
+          "desc": "Added Kilo Code 7.x SQLite (kilo.db) ingestion with credential-table read blocking, plus full subagent discovery and parent linkage across Antigravity, Codex, OpenCode, Kilo, Claude Code, and OMP."
+        }
+      ]
+    },
+    {
+      "version": "1.5.0",
+      "date": "2026-12-15",
+      "title": "Targeted Single-Row LLM Re-Judge & Oversized Bundle Compaction",
+      "highlights": [
+        {
+          "tag": "Judge",
+          "title": "Priority #1 Single-Session LLM Re-Judge",
+          "desc": "Click the inline LLM button on any row (or inside the Drawer) to queue or synchronously run an uncapped 2-pass Local LLM quality and PII evaluation on one specific trajectory."
+        },
+        {
+          "tag": "Privacy",
+          "title": "Minified Bundle Compaction & Quarantined (Partial) Badge",
+          "desc": "Compacts single-line minified JS/JSON tool dumps while preserving +-140-char PII keyword windows, raises default Pass-2 coverage to 128 chunks, and separates Quarantined (PII) from Quarantined (Partial)."
+        }
+      ]
+    },
+    {
+      "version": "1.4.0",
+      "date": "2026-12-14",
+      "title": "Dual HTTP/HTTPS Server, Presidio + SparkShield Firewall & Queue Popover",
+      "highlights": [
+        {
+          "tag": "Security",
+          "title": "Dual-Protocol HTTP & TLS/HTTPS on Port 8430",
+          "desc": "Serves both HTTP and encrypted TLS 1.2/1.3 HTTPS simultaneously on port 8430 with one-click Local Root CA download for Mac, iPhone, and Tailscale devices."
+        },
+        {
+          "tag": "Privacy",
+          "title": "Presidio Checksum Recognizers + 2-Pass Chunked LLM PII Scrubber",
+          "desc": "Combines Luhn/Mod-97/NHS/Azure secret recognizers and HMAC-seeded Faker surrogates with full-transcript chunked Local LLM semantic PII scrubbing."
+        },
+        {
+          "tag": "Mobile",
+          "title": "Hover/Tap Worker Queue Popover & Touch-First Responsive Cards",
+          "desc": "Inspect active GPU streams and upcoming queued trajectories from the top-right Worker Pill, with native mobile card layouts across all four dashboard tabs."
+        }
+      ]
+    },
+    {
+      "version": "1.3.0",
+      "date": "2026-12-11",
+      "title": "Multi-Paradigm Post-Training Exporter (NVIDIA CUDA & Apple MLX-LM-LoRA)",
+      "highlights": [
+        {
+          "tag": "Exporter",
+          "title": "9 Training Formats + 32k Turn-Checkpoint Window Splitting",
+          "desc": "Non-destructively exports SFT, Preference (DPO/ORPO/CPO/DSLA), GRPO/GSPO/DAPO, Online RL, KTO, veRL, LLaMA-Factory, PRM, and NeMo SteerLM splits with unseen-repo holdouts."
+        }
+      ]
+    }
+  ]
+}

@@ -509,6 +509,106 @@
   .drawer-controls { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
   .action-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 
+  /* What's New Release Notes Modal */
+  .wn-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 13, 0.78);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    z-index: 70;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .wn-modal {
+    width: min(680px, 96vw);
+    max-height: min(86dvh, 760px);
+    background: var(--panel);
+    border: 1px solid #354768;
+    border-radius: 12px;
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.8);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .wn-head {
+    padding: 15px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    background: #101621;
+  }
+  .wn-body {
+    padding: 16px 18px;
+    overflow-y: auto;
+    flex: 1 1 auto;
+  }
+  .wn-foot {
+    padding: 12px 18px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    background: #101621;
+  }
+  .wn-rel {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 13px 14px;
+    margin-bottom: 12px;
+    background: var(--panel-2);
+  }
+  .wn-rel.latest {
+    border-color: rgba(188, 140, 255, 0.52);
+    background: linear-gradient(180deg, rgba(188, 140, 255, 0.07), rgba(26, 33, 48, 0.95));
+  }
+  .wn-rel.upstream {
+    border-color: rgba(63, 185, 80, 0.6);
+    background: linear-gradient(180deg, rgba(63, 185, 80, 0.10), rgba(26, 33, 48, 0.95));
+  }
+  .wn-hl {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    margin-top: 9px;
+    font-size: 12.8px;
+    line-height: 1.45;
+  }
+  .wn-hl-tag {
+    min-width: 64px;
+    justify-content: center;
+    margin-top: 1px;
+  }
+  .ver-btn {
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-family: var(--mono);
+    font-weight: 600;
+    border-radius: 999px;
+    background: rgba(188, 140, 255, 0.14);
+    border: 1px solid rgba(188, 140, 255, 0.36);
+    color: #d2a8ff;
+    cursor: pointer;
+  }
+  .ver-btn:hover {
+    border-color: var(--purple);
+    background: rgba(188, 140, 255, 0.24);
+  }
+  .ver-btn.has-update {
+    background: rgba(63, 185, 80, 0.16);
+    border-color: rgba(63, 185, 80, 0.55);
+    color: var(--green);
+  }
+
   /* Responsive Tablet & Mobile Layout */
   @media (max-width: 768px) {
     /* Prevent iOS Safari auto-zoom on form focus & improve touch targets */
@@ -709,6 +809,7 @@
     <div class="brand">
       <span>Agent Trace Collector</span>
       <span class="badge b-opencode">PostgreSQL 16 JSONB</span>
+      <button type="button" id="whatsNewHeaderBtn" class="ver-btn" onclick="openWhatsNewModal()" title="View What's New &amp; check for updates">What's New</button>
       <span id="sslHeaderBadge" style="display:inline-flex;align-items:center;gap:6px"></span>
     </div>
     <div class="brand-sub">Privacy-Safe Multi-Agent Trajectory Archive • SFT / DPO / ORPO / GRPO / RL Exporter (CUDA &amp; MLX-LM-LoRA)</div>
@@ -1129,6 +1230,30 @@
       </div>
     </div>
     <div class="drawer-body" id="dBody"></div>
+  </div>
+</div>
+
+<!-- WHAT'S NEW / RELEASE NOTES MODAL -->
+<div id="whatsNewBackdrop" class="wn-backdrop hidden" onclick="if(event.target===this)dismissWhatsNew()">
+  <div class="wn-modal" role="dialog" aria-modal="true" aria-labelledby="wnModalTitle">
+    <div class="wn-head">
+      <div style="min-width:0">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span id="wnModalTitle" style="font-weight:700;font-size:15.5px">What's New in Agent Trace Collector</span>
+          <span id="wnCurrentVerBadge" class="badge b-claude">v1.0.0</span>
+        </div>
+        <div id="wnSubTitle" style="color:var(--muted);font-size:12px;margin-top:2px">Release highlights &amp; version status</div>
+      </div>
+      <button type="button" onclick="dismissWhatsNew()" style="padding:4px 10px" title="Close (Esc)">✕</button>
+    </div>
+    <div class="wn-body" id="whatsNewBody"></div>
+    <div class="wn-foot">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <button type="button" id="wnCheckBtn" onclick="checkRemoteUpdatesNow(this)" style="font-size:12px;padding:5px 10px">Check GitHub for Updates</button>
+        <span id="wnUpdateStatusTxt" style="font-size:11.5px;color:var(--muted)"></span>
+      </div>
+      <button type="button" class="primary" onclick="dismissWhatsNew()" style="padding:6px 16px">Got it</button>
+    </div>
   </div>
 </div>
 
@@ -1614,7 +1739,14 @@ function closeDrawer() {
 }
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && activeSessionId) closeDrawer();
+  if (e.key === 'Escape') {
+    const wn = document.getElementById('whatsNewBackdrop');
+    if (wn && !wn.classList.contains('hidden')) {
+      dismissWhatsNew();
+      return;
+    }
+    if (activeSessionId) closeDrawer();
+  }
 });
 
 // Touch-friendly ? tooltip toggle & auto-collapse legend on compact phone viewports
@@ -2023,6 +2155,173 @@ document.addEventListener('click', e => {
 });
 
 loadStats();
+let versionPayloadCache = null;
+
+function wnTagClass(tag) {
+  const t = String(tag || '').toLowerCase();
+  if (t.includes('priv') || t.includes('sec')) return 'b-clean';
+  if (t.includes('parse') || t.includes('export')) return 'b-scrubbed';
+  if (t.includes('queue') || t.includes('judge')) return 'b-rescued';
+  return 'b-claude';
+}
+
+function updateWhatsNewHeaderBadge() {
+  const btn = document.getElementById('whatsNewHeaderBtn');
+  if (!btn || !versionPayloadCache) return;
+  const curV = versionPayloadCache.version || '1.0.0';
+  let seenV = '';
+  try { seenV = localStorage.getItem('atc_seen_version') || ''; } catch (_e) {}
+  if (versionPayloadCache.update_available) {
+    btn.className = 'ver-btn has-update';
+    btn.innerHTML = `<span class="pulse-dot"></span>v${esc(curV)} → v${esc(versionPayloadCache.latest_version)}!`;
+    btn.title = `New version v${versionPayloadCache.latest_version} is available on GitHub — click for details & upgrade command`;
+  } else if (seenV !== curV) {
+    btn.className = 'ver-btn';
+    btn.innerHTML = `<span class="pulse-dot"></span>v${esc(curV)} • What's New`;
+    btn.title = `Updated to v${curV} — click to see what's new`;
+  } else {
+    btn.className = 'ver-btn';
+    btn.innerHTML = `v${esc(curV)} • What's New`;
+    btn.title = `Running v${curV} — click to view release notes`;
+  }
+}
+
+function renderWhatsNewModal() {
+  if (!versionPayloadCache) return;
+  const d = versionPayloadCache;
+  let seenV = '';
+  try { seenV = localStorage.getItem('atc_seen_version') || ''; } catch (_e) {}
+  document.getElementById('wnCurrentVerBadge').textContent = 'v' + (d.version || '1.0.0');
+  const sub = document.getElementById('wnSubTitle');
+  if (d.update_available) {
+    sub.innerHTML = `<span style="color:var(--green);font-weight:600">Update v${esc(d.latest_version)} is available on GitHub</span> (this instance is running v${esc(d.version)})`;
+  } else if (seenV && seenV !== d.version) {
+    sub.innerHTML = `<span style="color:var(--purple);font-weight:600">Updated from v${esc(seenV)} to v${esc(d.version)}</span> — here is what changed`;
+  } else {
+    sub.innerHTML = `Running latest local build${d.released_at ? ' (' + esc(d.released_at) + ')' : ''}${d.repo_url ? ` • <a href="${esc(d.repo_url)}" target="_blank" rel="noopener" style="color:var(--accent)">GitHub Repository</a>` : ''}`;
+  }
+
+  const stTxt = document.getElementById('wnUpdateStatusTxt');
+  if (stTxt) {
+    if (d.update_available) {
+      stTxt.innerHTML = `<span style="color:var(--green)">↑ v${esc(d.latest_version)} available upstream</span>`;
+    } else if (d.remote_checked) {
+      stTxt.innerHTML = `<span style="color:var(--green)">✓ Up to date with GitHub main</span>`;
+    } else {
+      stTxt.textContent = 'Local changelog loaded';
+    }
+  }
+
+  const renderReleaseCard = (rel, cls, pillHtml) => `
+    <div class="wn-rel ${cls}">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div style="font-weight:700;font-size:13.8px;color:var(--text)">
+          <span class="mono" style="color:var(--accent)">v${esc(rel.version)}</span> — ${esc(rel.title || '')}
+        </div>
+        <div style="display:inline-flex;align-items:center;gap:6px">
+          ${rel.date ? `<span class="mono" style="font-size:11px;color:var(--muted)">${esc(rel.date)}</span>` : ''}
+          ${pillHtml || ''}
+        </div>
+      </div>
+      ${(rel.highlights || []).map(h => `
+        <div class="wn-hl">
+          <span class="badge ${wnTagClass(h.tag)} wn-hl-tag">${esc(h.tag || 'New')}</span>
+          <div><strong style="color:var(--text)">${esc(h.title || '')}:</strong> <span style="color:var(--muted)">${esc(h.desc || '')}</span></div>
+        </div>
+      `).join('')}
+    </div>`;
+
+  let html = '';
+  if (d.update_available) {
+    const cmd = d.upgrade_command || 'git pull origin main && docker compose up -d --build';
+    html += `<div class="wn-rel upstream">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+        <strong style="color:var(--green);font-size:13.5px">↑ Newer Version Available on GitHub: v${esc(d.latest_version)}</strong>
+        <button type="button" onclick="navigator.clipboard && navigator.clipboard.writeText('${esc(cmd)}'); this.textContent='Copied ✓'" style="padding:2px 8px;font-size:11px;border-color:var(--green);color:var(--green)">Copy Upgrade Command</button>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Pull and rebuild your containers to upgrade without losing any PostgreSQL trajectories:</div>
+      <pre style="margin:4px 0 8px">${esc(cmd)}</pre>
+      ${(d.upstream_releases || []).map(ur => renderReleaseCard(ur, '', '<span class="badge b-clean">ON GITHUB</span>')).join('')}
+    </div>`;
+  }
+
+  const rels = d.releases || [];
+  html += rels.map((rel, idx) => {
+    const isCur = idx === 0;
+    const isUnseenNew = seenV !== d.version && isCur;
+    const pill = isCur
+      ? `<span class="badge ${isUnseenNew ? 'b-processing' : 'b-claude'}">${isUnseenNew ? 'NEW RELEASE' : 'CURRENT'}</span>`
+      : '';
+    return renderReleaseCard(rel, isCur ? 'latest' : '', pill);
+  }).join('');
+
+  document.getElementById('whatsNewBody').innerHTML = html || '<div style="color:var(--muted)">No release notes found.</div>';
+}
+
+function openWhatsNewModal() {
+  renderWhatsNewModal();
+  document.getElementById('whatsNewBackdrop').classList.remove('hidden');
+}
+
+function dismissWhatsNew() {
+  document.getElementById('whatsNewBackdrop').classList.add('hidden');
+  if (versionPayloadCache) {
+    try {
+      localStorage.setItem('atc_seen_version', String(versionPayloadCache.version || ''));
+      if (versionPayloadCache.update_available && versionPayloadCache.latest_version) {
+        localStorage.setItem('atc_seen_remote_version', String(versionPayloadCache.latest_version));
+      }
+    } catch (_e) {}
+    updateWhatsNewHeaderBadge();
+  }
+}
+
+async function checkRemoteUpdatesNow(btn) {
+  const orig = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Checking GitHub…';
+  }
+  try {
+    const r = await fetch('/api/version?check_remote=1&force=1');
+    if (r.ok) {
+      versionPayloadCache = await r.json();
+      updateWhatsNewHeaderBadge();
+      renderWhatsNewModal();
+    }
+  } catch (_e) {
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+}
+
+(async function initWhatsNew() {
+  try {
+    const r = await fetch('/api/version?check_remote=1');
+    if (!r.ok) return;
+    versionPayloadCache = await r.json();
+    updateWhatsNewHeaderBadge();
+    let seenLocal = '';
+    let seenRemote = '';
+    try {
+      seenLocal = localStorage.getItem('atc_seen_version') || '';
+      seenRemote = localStorage.getItem('atc_seen_remote_version') || '';
+    } catch (_e) {}
+    const shouldAutoOpenForLocalUpgrade = seenLocal !== String(versionPayloadCache.version || '');
+    const shouldAutoOpenForNewRemote = Boolean(
+      versionPayloadCache.update_available &&
+      versionPayloadCache.latest_version &&
+      seenRemote !== String(versionPayloadCache.latest_version)
+    );
+    if (shouldAutoOpenForLocalUpgrade || shouldAutoOpenForNewRemote) {
+      openWhatsNewModal();
+    }
+  } catch (_e) {}
+})();
+
 (async function initSslBadge() {
   try {
     const r = await fetch('/api/ssl/status');

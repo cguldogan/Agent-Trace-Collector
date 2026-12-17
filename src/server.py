@@ -12,6 +12,8 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
+import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,6 +34,132 @@ CERTS_DIR = Path(os.environ.get("CERTS_DIR", "/app/certs"))
 INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
 MAX_POST_BODY_BYTES = int(os.environ.get("MAX_POST_BODY_BYTES", str(64 * 1024 * 1024)))
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+CHANGELOG_PATH = os.path.join(APP_DIR, "changelog.json")
+_REMOTE_CHANGELOG_LOCK = threading.Lock()
+_REMOTE_CHANGELOG_CACHE: Dict[str, Any] = {"fetched_at": 0.0, "data": None}
+
+
+def _resolve_remote_urls() -> tuple[str, str]:
+    explicit = os.environ.get("CHANGELOG_REMOTE_URL", "").strip()
+    owner = (os.environ.get("GITHUB_OWNER") or os.environ.get("HOST_USER") or "").strip()
+    repo_name = (os.environ.get("GITHUB_REPO_NAME") or "Agent-Trace-Collector").strip()
+    repo_url = f"https://github.com/{owner}/{repo_name}" if owner else ""
+    if explicit:
+        return explicit, repo_url
+    if owner:
+        return f"https://raw.githubusercontent.com/{owner}/{repo_name}/main/src/changelog.json", repo_url
+    return "", ""
+
+
+def parse_semver_tuple(ver: Any) -> tuple[int, int, int]:
+    s = str(ver or "0.0.0").strip().lstrip("vV").split("-", 1)[0]
+    parts = [int(p) if p.isdigit() else 0 for p in (s.split(".") + ["0", "0", "0"])[:3]]
+    return (parts[0], parts[1], parts[2])
+
+
+def _sanitize_changelog_doc(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict) or not isinstance(raw.get("version"), str):
+        return None
+    releases_out = []
+    for rel in (raw.get("releases") or [])[:20]:
+        if not isinstance(rel, dict) or not rel.get("version"):
+            continue
+        highlights_out = []
+        for h in (rel.get("highlights") or [])[:12]:
+            if isinstance(h, dict) and h.get("title"):
+                highlights_out.append({
+                    "tag": str(h.get("tag") or "New")[:24],
+                    "title": str(h.get("title") or "")[:140],
+                    "desc": str(h.get("desc") or "")[:420],
+                })
+        releases_out.append({
+            "version": str(rel.get("version") or "")[:24],
+            "date": str(rel.get("date") or "")[:24],
+            "title": str(rel.get("title") or "")[:160],
+            "highlights": highlights_out,
+        })
+    return {
+        "version": str(raw["version"])[:24],
+        "released_at": str(raw.get("released_at") or "")[:24],
+        "repo_url": str(raw.get("repo_url") or "")[:200],
+        "releases": releases_out,
+    }
+
+
+def load_local_changelog(path: str = CHANGELOG_PATH) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = _sanitize_changelog_doc(json.loads(fh.read()))
+            if doc:
+                return doc
+    except Exception as exc:
+        log.warning("Failed to read changelog from %s: %s", path, exc)
+    return {"version": "1.0.0", "released_at": "", "repo_url": "", "releases": []}
+
+
+def fetch_remote_changelog(force: bool = False, ttl_sec: int = 1800) -> Optional[Dict[str, Any]]:
+    remote_url, _ = _resolve_remote_urls()
+    if _parse_bool(os.environ.get("DISABLE_UPDATE_CHECK"), False) or not remote_url:
+        return None
+    now = time.monotonic()
+    with _REMOTE_CHANGELOG_LOCK:
+        if not force and _REMOTE_CHANGELOG_CACHE["fetched_at"] > 0 and (now - _REMOTE_CHANGELOG_CACHE["fetched_at"]) < ttl_sec:
+            return _REMOTE_CHANGELOG_CACHE["data"]
+    fetched_doc: Optional[Dict[str, Any]] = None
+    try:
+        req = urllib.request.Request(
+            remote_url,
+            headers={"User-Agent": "Agent-Trace-Collector-VersionCheck/1.0"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            raw_bytes = resp.read(131072)
+        fetched_doc = _sanitize_changelog_doc(json.loads(raw_bytes.decode("utf-8")))
+    except Exception:
+        fetched_doc = None
+    with _REMOTE_CHANGELOG_LOCK:
+        _REMOTE_CHANGELOG_CACHE["fetched_at"] = now
+        _REMOTE_CHANGELOG_CACHE["data"] = fetched_doc
+    return fetched_doc
+
+
+def build_version_payload(
+    *,
+    check_remote: bool = False,
+    force_remote: bool = False,
+    local_doc: Optional[Dict[str, Any]] = None,
+    remote_doc: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    loc = local_doc or load_local_changelog()
+    cur_ver = loc.get("version") or "1.0.0"
+    cur_tup = parse_semver_tuple(cur_ver)
+    rem = remote_doc if remote_doc is not None else (fetch_remote_changelog(force=force_remote) if check_remote else None)
+
+    latest_ver = cur_ver
+    update_available = False
+    upstream_releases = []
+    if isinstance(rem, dict) and rem.get("version"):
+        rem_ver = rem["version"]
+        if parse_semver_tuple(rem_ver) > cur_tup:
+            update_available = True
+            latest_ver = rem_ver
+            upstream_releases = [
+                r for r in (rem.get("releases") or [])
+                if parse_semver_tuple(r.get("version")) > cur_tup
+            ]
+
+    _, default_repo_url = _resolve_remote_urls()
+    return {
+        "version": cur_ver,
+        "released_at": loc.get("released_at") or "",
+        "repo_url": loc.get("repo_url") or default_repo_url,
+        "releases": loc.get("releases") or [],
+        "latest_version": latest_ver,
+        "update_available": update_available,
+        "upstream_releases": upstream_releases,
+        "remote_checked": rem is not None,
+        "upgrade_command": "git pull origin main && docker compose up -d --build",
+    }
 
 
 def ensure_ssl_context(certs_dir: Path) -> Optional[ssl.SSLContext]:
@@ -249,6 +377,12 @@ def create_handler(store: PostgresTraceStore):
                     with store.connect() as conn:
                         conn.execute("SELECT 1").fetchone()
                     self._send(200, b"ok", "text/plain")
+                    return
+
+                if path == "/api/version":
+                    chk_rem = _parse_bool((qs.get("check_remote") or ["0"])[0], False)
+                    frc_rem = _parse_bool((qs.get("force") or ["0"])[0], False)
+                    self._send_json(200, build_version_payload(check_remote=chk_rem, force_remote=frc_rem))
                     return
 
                 if path == "/api/ssl/status":
