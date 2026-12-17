@@ -1,7 +1,29 @@
 {
-  "version": "1.6.0",
+  "version": "1.7.0",
   "released_at": "2026-12-17",
   "releases": [
+    {
+      "version": "1.7.0",
+      "date": "2026-12-17",
+      "title": "Formatted Trace Inspector: Per-Turn Format/Raw Toggles, Diffs, Markdown, JSON & XML Cards",
+      "highlights": [
+        {
+          "tag": "UI",
+          "title": "Per-Turn Format / Raw & Drawer-Wide Format All Toggles",
+          "desc": "Keep turns in exact lossless <pre> view by default or toggle individual turns (or the whole trace) into formatted mode in place without losing scroll position."
+        },
+        {
+          "tag": "UI",
+          "title": "Markdown, Collapsible Thinking, Inline Edit Diffs & Code Gutters",
+          "desc": "Renders XSS-safe GFM Markdown & tables, collapsible Thinking blocks, inline +/- LCS diffs for Edit tool calls, line-numbered Read gutters, and unwrapped JSON content blocks."
+        },
+        {
+          "tag": "UI",
+          "title": "Structured Agent XML Cards & Config XML Highlighting",
+          "desc": "Formats agent/tool XML envelopes (<task-notification>, <task>, <system-reminder>, <persisted-output>, <path>+<entries>) into structured status/pill cards and highlights config XML files."
+        }
+      ]
+    },
     {
       "version": "1.6.0",
       "date": "2026-12-17",

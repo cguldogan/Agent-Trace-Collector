@@ -2241,6 +2241,50 @@ class CollectorTestSuite(unittest.TestCase):
         self.assertEqual(len(has_upd["upstream_releases"]), 1)
         self.assertEqual(has_upd["upstream_releases"][0]["version"], "1.10.0")
 
+    def test_dashboard_turn_format_toggle_and_xss_safety(self) -> None:
+        import shutil
+        import subprocess
+
+        dash_path = Path(__file__).resolve().parent.parent / "src" / "dashboard.html"
+        html = dash_path.read_text(encoding="utf-8")
+        self.assertIn('id="dFormatAllBtn"', html)
+        self.assertIn("toggleTurnFormat(", html)
+        self.assertIn("toggleFormatAllTurns()", html)
+        self.assertIn("renderFormattedTurnInnerHtml(", html)
+        self.assertIn("renderFormattedToolCall(", html)
+        self.assertIn("renderFormattedToolResult(", html)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            js_verify = (
+                'const fs=require("fs"),vm=require("vm");'
+                f'const h=fs.readFileSync({json.dumps(str(dash_path))},"utf8");'
+                'const js=h.match(/<script>([\\s\\S]*?)<\\/script>/)[1];'
+                'new vm.Script(js);'
+                'const els={};'
+                'const sb={console,setTimeout:()=>1,clearTimeout:()=>{},encodeURIComponent,decodeURIComponent,URLSearchParams,'
+                'Option:function(){},navigator:{},localStorage:{getItem:()=>"",setItem:()=>{}},'
+                'window:{innerWidth:1280,location:{protocol:"http:",host:"127.0.0.1:8430",pathname:"/",search:"",origin:"http://127.0.0.1:8430"},isSecureContext:false},'
+                'fetch:async()=>({ok:true,json:async()=>({})}),'
+                'document:{visibilityState:"visible",body:{style:{},appendChild:()=>{},removeChild:()=>{}},activeElement:null,'
+                'addEventListener:()=>{},querySelectorAll:()=>[],querySelector:()=>({innerHTML:""}),'
+                'createElement:()=>{let t="";return{set textContent(v){t=String(v||"");},get innerHTML(){return t.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");},style:{},setAttribute:()=>{},select:()=>{}};},'
+                'getElementById:(id)=>els[id]||(els[id]={id,innerHTML:"",textContent:"",value:"archive",classList:{add(){},remove(){},toggle(){},contains(){return false;}},options:[],add(){},style:{}})}};'
+                'vm.createContext(sb);vm.runInContext(js,sb);'
+                'const md=sb.renderFormattedMarkdown("# Hi <script>alert(1)<\\/script>\\n[x](javascript:alert(1)) `foo_bar` a_b_c");'
+                'if(md.includes("<script>")||md.includes("href=\\"javascript:")||md.includes("<em>b</em>"))process.exit(2);'
+                'const tc=sb.renderFormattedToolCall({id:"c1",function:{name:"Edit",arguments:JSON.stringify({file_path:"a.py",old_string:"x=1",new_string:"x=2"})}});'
+                'if(!tc.includes("fmt-diff-add")||!tc.includes("fmt-diff-del"))process.exit(3);'
+                'const tr=sb.renderFormattedToolResult(JSON.stringify([{type:"input_text",text:"Showing lines 1-3 of 3\\n1: a\\n2: b\\n3: c"}]),{name:"Read"});'
+                'if(!tr.includes("fmt-gutter-table"))process.exit(4);'
+                'const xmlCard=sb.renderFormattedTurnInnerHtml({role:"user",content:"<task-notification>\\n<task-id>t1</task-id>\\n<status>completed</status>\\n<summary>Done &lt;img src=x onerror=alert(1)&gt;</summary>\\n</task-notification>"});'
+                'if(!xmlCard.includes("fmt-xml-card")||!xmlCard.includes("task-id:")||!xmlCard.includes("✓ completed")||xmlCard.includes("<img"))process.exit(5);'
+                'const mixed=sb.renderFormattedTurnInnerHtml({role:"tool",content:"<system-reminder>Note</system-reminder>\\n1\\tlet a = 1\\n2\\tlet b = 2\\n3\\tlet c = 3"});'
+                'if(!mixed.includes("fmt-xml-card")||!mixed.includes("fmt-gutter-table"))process.exit(6);'
+            )
+            proc = subprocess.run([node_bin, "-e", js_verify], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

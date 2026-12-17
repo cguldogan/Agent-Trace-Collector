@@ -326,13 +326,387 @@
     padding: 10px 12px;
     margin-bottom: 10px;
     background: var(--panel-2);
+    transition: border-color 0.14s ease, background 0.14s ease;
   }
-  .turn-role { font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px; }
+  .turn.is-formatted {
+    border-color: rgba(188, 140, 255, 0.42);
+    background: #151c29;
+  }
+  .turn.is-formatted.turn-role-box-tool {
+    border-color: rgba(210, 153, 34, 0.42);
+  }
+  .turn-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+    flex-wrap: wrap;
+  }
+  .turn-role {
+    font-weight: 700;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin-bottom: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .turn-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .turn-fmt-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    min-height: 22px;
+    font-size: 11px;
+    font-weight: 600;
+    border-radius: 5px;
+    background: rgba(139, 150, 168, 0.10);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .turn-fmt-btn:hover {
+    color: var(--text);
+    border-color: var(--accent);
+    background: rgba(88, 166, 255, 0.12);
+  }
+  .turn-fmt-btn.active {
+    color: #e2c5ff;
+    border-color: rgba(188, 140, 255, 0.55);
+    background: rgba(188, 140, 255, 0.16);
+  }
+  #dFormatAllBtn.active {
+    border-color: rgba(188, 140, 255, 0.62);
+    background: rgba(188, 140, 255, 0.18);
+    color: #e2c5ff;
+  }
   .role-user { color: var(--accent); }
   .role-assistant { color: var(--purple); }
   .role-tool { color: var(--yellow); }
   .role-system { color: var(--muted); }
   .mono { font-family: var(--mono); }
+
+  /* Formatted Trace Turn Styles (Markdown, JSON, Diffs, Tool Cards) */
+  .fmt-body {
+    font-size: 13.4px;
+    line-height: 1.56;
+    color: var(--text);
+    word-break: break-word;
+  }
+  .fmt-p { margin: 6px 0; }
+  .fmt-p:first-child { margin-top: 2px; }
+  .fmt-p:last-child { margin-bottom: 2px; }
+  .fmt-h { font-weight: 700; color: #f0f6fc; margin: 12px 0 6px; line-height: 1.3; }
+  .fmt-h:first-child { margin-top: 2px; }
+  .fmt-h1 { font-size: 17px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+  .fmt-h2 { font-size: 15.2px; padding-bottom: 3px; border-bottom: 1px solid rgba(38, 48, 69, 0.7); }
+  .fmt-h3 { font-size: 14px; }
+  .fmt-h4, .fmt-h5, .fmt-h6 { font-size: 13.2px; color: #b8c4d6; }
+  .fmt-inline-code {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: rgba(110, 118, 129, 0.24);
+    border: 1px solid rgba(139, 150, 168, 0.22);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: #d2e6ff;
+  }
+  .fmt-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+  .fmt-hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
+  .fmt-list { margin: 6px 0; padding-left: 20px; }
+  .fmt-list li { margin: 3px 0; }
+  .fmt-task-chk {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+    font-size: 10px;
+    margin-right: 5px;
+    vertical-align: -1px;
+    background: #0b0f16;
+    color: var(--muted);
+  }
+  .fmt-task-chk.done {
+    border-color: rgba(63, 185, 80, 0.6);
+    background: rgba(63, 185, 80, 0.18);
+    color: var(--green);
+  }
+  .fmt-quote {
+    margin: 8px 0;
+    padding: 6px 12px;
+    border-left: 3px solid var(--accent);
+    background: rgba(88, 166, 255, 0.06);
+    border-radius: 0 6px 6px 0;
+    color: #c9d4e3;
+  }
+  .fmt-quote.fmt-alert-warning, .fmt-quote.fmt-alert-caution {
+    border-left-color: var(--yellow);
+    background: rgba(210, 153, 34, 0.08);
+  }
+  .fmt-quote.fmt-alert-important {
+    border-left-color: var(--purple);
+    background: rgba(188, 140, 255, 0.08);
+  }
+  .fmt-quote.fmt-alert-tip {
+    border-left-color: var(--green);
+    background: rgba(63, 185, 80, 0.08);
+  }
+  .fmt-table-wrap {
+    margin: 8px 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow-x: auto;
+    background: #0c1017;
+  }
+  .fmt-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .fmt-table th, .fmt-table td {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    border-right: 1px solid rgba(38, 48, 69, 0.6);
+  }
+  .fmt-table th:last-child, .fmt-table td:last-child { border-right: none; }
+  .fmt-table tr:last-child td { border-bottom: none; }
+  .fmt-table th { background: rgba(26, 33, 48, 0.85); color: var(--text); }
+  .fmt-think {
+    border: 1px solid rgba(188, 140, 255, 0.28);
+    background: rgba(188, 140, 255, 0.05);
+    border-radius: 7px;
+    margin: 4px 0 8px;
+    overflow: hidden;
+  }
+  .fmt-think summary {
+    cursor: pointer;
+    padding: 6px 10px;
+    font-size: 11.5px;
+    color: #d2bfff;
+    font-weight: 600;
+    user-select: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .fmt-think summary:hover { background: rgba(188, 140, 255, 0.09); }
+  .fmt-think-preview {
+    color: var(--muted);
+    font-weight: 400;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .fmt-think[open] .fmt-think-preview { display: none; }
+  .fmt-think-body {
+    padding: 8px 12px 10px;
+    border-top: 1px solid rgba(188, 140, 255, 0.18);
+    font-size: 12.8px;
+    color: #c4cdd9;
+  }
+  .fmt-code-wrap {
+    margin: 7px 0;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    overflow: hidden;
+    background: #090c10;
+  }
+  .fmt-code-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 4px 10px;
+    background: #101621;
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .fmt-copy-btn {
+    padding: 1px 7px;
+    min-height: 20px;
+    font-size: 10.5px;
+    border-radius: 4px;
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    cursor: pointer;
+    font-family: var(--sans);
+  }
+  .fmt-copy-btn:hover { color: var(--text); border-color: var(--accent); }
+  .fmt-code-wrap pre {
+    margin: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+  }
+  .fmt-gutter-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .fmt-gutter-table td { border: none; padding: 0 8px; vertical-align: top; }
+  .fmt-gutter-table tr:first-child td { padding-top: 6px; }
+  .fmt-gutter-table tr:last-child td { padding-bottom: 6px; }
+  .fmt-gutter-table td.fmt-ln {
+    width: 1%;
+    white-space: nowrap;
+    text-align: right;
+    color: #566378;
+    background: #0c1017;
+    border-right: 1px solid #1c2434;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .fmt-gutter-table td.fmt-lc {
+    white-space: pre-wrap;
+    word-break: break-word;
+    padding-left: 10px;
+    color: var(--text);
+  }
+  .fmt-diff-box {
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.45;
+    padding: 4px 0;
+    overflow-x: auto;
+  }
+  .fmt-diff-line { padding: 0 10px; white-space: pre-wrap; word-break: break-word; }
+  .fmt-diff-hdr { color: #e6edf3; font-weight: 700; background: rgba(88, 166, 255, 0.08); }
+  .fmt-diff-hunk { color: #bc8cff; background: rgba(188, 140, 255, 0.10); }
+  .fmt-diff-add { color: #7ee787; background: rgba(46, 160, 67, 0.16); }
+  .fmt-diff-del { color: #ffa198; background: rgba(248, 81, 73, 0.16); }
+  .fmt-diff-ctx { color: #9aa6b8; }
+  .fmt-tc-card {
+    margin-top: 8px;
+    border: 1px solid rgba(63, 185, 80, 0.34);
+    border-radius: 7px;
+    background: #0c1119;
+    overflow: hidden;
+  }
+  .fmt-tc-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 5px 10px;
+    background: rgba(63, 185, 80, 0.09);
+    border-bottom: 1px solid rgba(63, 185, 80, 0.22);
+    font-size: 11.5px;
+  }
+  .fmt-tc-body { padding: 8px 10px; }
+  .fmt-xml-card {
+    margin: 7px 0;
+    border: 1px solid rgba(88, 166, 255, 0.34);
+    border-radius: 7px;
+    background: #0c1119;
+    overflow: hidden;
+  }
+  .fmt-xml-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 5px 10px;
+    background: rgba(88, 166, 255, 0.09);
+    border-bottom: 1px solid rgba(88, 166, 255, 0.22);
+    font-size: 11.5px;
+  }
+  .fmt-xml-title {
+    color: var(--accent);
+    font-weight: 700;
+    font-family: var(--mono);
+  }
+  .fmt-xml-card.xml-tone-ok {
+    border-color: rgba(63, 185, 80, 0.36);
+  }
+  .fmt-xml-card.xml-tone-ok > .fmt-xml-head {
+    background: rgba(63, 185, 80, 0.09);
+    border-bottom-color: rgba(63, 185, 80, 0.22);
+  }
+  .fmt-xml-card.xml-tone-ok > .fmt-xml-head .fmt-xml-title {
+    color: var(--green);
+  }
+  .fmt-xml-card.xml-tone-warn {
+    border-color: rgba(210, 153, 34, 0.38);
+  }
+  .fmt-xml-card.xml-tone-warn > .fmt-xml-head {
+    background: rgba(210, 153, 34, 0.10);
+    border-bottom-color: rgba(210, 153, 34, 0.24);
+  }
+  .fmt-xml-card.xml-tone-warn > .fmt-xml-head .fmt-xml-title {
+    color: var(--yellow);
+  }
+  .fmt-xml-card.xml-tone-err {
+    border-color: rgba(248, 81, 73, 0.44);
+  }
+  .fmt-xml-card.xml-tone-err > .fmt-xml-head {
+    background: rgba(248, 81, 73, 0.11);
+    border-bottom-color: rgba(248, 81, 73, 0.26);
+  }
+  .fmt-xml-card.xml-tone-err > .fmt-xml-head .fmt-xml-title {
+    color: var(--red);
+  }
+  .fmt-xml-body { padding: 8px 10px; }
+  .fmt-kv-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+  .fmt-kv-row:last-child { margin-bottom: 0; }
+  .fmt-kv-pill {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: rgba(139, 150, 168, 0.10);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    font-family: var(--mono);
+    max-width: 100%;
+    word-break: break-word;
+  }
+  .fmt-kv-k { color: var(--accent); font-weight: 600; flex-shrink: 0; }
+  .fmt-kv-v { color: var(--text); }
+  .fmt-j-key { color: #79c0ff; }
+  .fmt-j-str { color: #a5d6ff; }
+  .fmt-j-num { color: #ffa657; }
+  .fmt-j-bool { color: #d2a8ff; font-weight: 600; }
+  .fmt-j-null { color: #8b96a8; font-style: italic; }
+  .fmt-todo-list { display: flex; flex-direction: column; gap: 4px; margin: 4px 0; }
+  .fmt-todo-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: rgba(139, 150, 168, 0.07);
+    border: 1px solid rgba(38, 48, 69, 0.8);
+    font-size: 12.5px;
+  }
+  .fmt-section-lbl {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    margin: 6px 0 3px;
+  }
 
   /* Interactive ? Tooltip Popovers */
   .tip {
@@ -613,6 +987,8 @@
   @media (max-width: 768px) {
     /* Prevent iOS Safari auto-zoom on form focus & improve touch targets */
     button, select, input, textarea { font-size: 16px; min-height: 40px; }
+    .turn-fmt-btn { font-size: 11.5px; min-height: 26px; padding: 2px 9px; }
+    .fmt-copy-btn { font-size: 11px; min-height: 24px; padding: 2px 8px; }
     .pill select { min-height: 28px; font-size: 14px; }
     .chk input[type="checkbox"] { width: 18px; height: 18px; min-height: 18px; flex-shrink: 0; }
     .form-grid { grid-template-columns: 1fr; gap: 12px; }
@@ -769,9 +1145,9 @@
       padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 10px;
       gap: 8px;
     }
-    .drawer-controls { width: 100%; }
-    .drawer-controls select { flex: 1 1 auto; min-width: 0; font-size: 14px; min-height: 36px; }
-    .drawer-controls button { flex: 0 0 auto; min-height: 36px; font-size: 14px; padding: 6px 14px; }
+    .drawer-controls { width: 100%; flex-wrap: wrap; }
+    .drawer-controls select { flex: 1 1 180px; min-width: 0; font-size: 14px; min-height: 36px; }
+    .drawer-controls button { flex: 0 0 auto; min-height: 36px; font-size: 13.5px; padding: 6px 12px; }
     .drawer-body { padding: 12px; }
     pre { font-size: 11.5px; padding: 8px 10px; }
 
@@ -1226,6 +1602,7 @@
           <option value="unified">SFT Export Preview (inline &lt;think&gt; • unified tools)</option>
           <option value="drop">SFT Export Preview (reasoning dropped)</option>
         </select>
+        <button type="button" id="dFormatAllBtn" onclick="toggleFormatAllTurns()" title="Toggle formatted Markdown, JSON, diff, and tool cards across all turns">Format All</button>
         <button onclick="closeDrawer()">Close</button>
       </div>
     </div>
@@ -1725,7 +2102,16 @@ async function loadSessions(offset) {
 
 function pageSessions(dir) { loadSessions(currentOffset + dir * PAGE_LIMIT); }
 
+let activeDrawerMsgs = [];
+let activeToolCallById = {};
+let formattedTurnIndices = new Set();
+let drawerFormatAllActive = false;
+
 async function openSession(encodedId) {
+  if (activeSessionId !== encodedId) {
+    formattedTurnIndices = new Set();
+    drawerFormatAllActive = false;
+  }
   activeSessionId = encodedId;
   document.getElementById('drawerBackdrop').classList.remove('hidden');
   document.body.style.overflow = 'hidden';
@@ -1736,6 +2122,8 @@ function closeDrawer() {
   document.getElementById('drawerBackdrop').classList.add('hidden');
   document.body.style.overflow = '';
   activeSessionId = null;
+  activeDrawerMsgs = [];
+  activeToolCallById = {};
 }
 
 document.addEventListener('keydown', e => {
@@ -1903,6 +2291,1634 @@ function updateDrawerLiveBanner() {
   }
 }
 
+function escHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function stripAnsi(s) {
+  return String(s == null ? '' : s)
+    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
+    .replace(/\x1b\][^\x07]*\x07/g, '');
+}
+
+function copyTextSafe(txt) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(txt).catch(() => fallbackCopyText(txt));
+  }
+  return Promise.resolve(fallbackCopyText(txt));
+}
+
+function fallbackCopyText(txt) {
+  const ta = document.createElement('textarea');
+  ta.value = txt;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  ta.style.left = '-9999px';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch (_e) {}
+  document.body.removeChild(ta);
+}
+
+function copyFmtBlock(btn) {
+  const wrap = btn.closest('.fmt-code-wrap, .fmt-tc-card');
+  if (!wrap) return;
+  let txt = '';
+  const lcNodes = wrap.querySelectorAll('.fmt-gutter-table .fmt-lc');
+  const diffNodes = wrap.querySelectorAll('.fmt-diff-box .fmt-diff-line');
+  if (lcNodes.length) {
+    txt = Array.from(lcNodes).map(n => n.textContent).join('\n');
+  } else if (diffNodes.length) {
+    txt = Array.from(diffNodes).map(n => n.textContent).join('\n');
+  } else {
+    const pre = wrap.querySelector('pre');
+    txt = pre ? pre.textContent : '';
+  }
+  copyTextSafe(txt).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = 'Copied ✓';
+    setTimeout(() => { btn.textContent = orig; }, 1300);
+  });
+}
+
+function tryParseJson(raw) {
+  if (raw == null) return { ok: false, value: null };
+  if (typeof raw === 'object') return { ok: true, value: raw };
+  if (typeof raw !== 'string') return { ok: false, value: null };
+  const t = raw.trim();
+  if (!t || (t[0] !== '{' && t[0] !== '[')) return { ok: false, value: null };
+  const last = t[t.length - 1];
+  if (last !== '}' && last !== ']') return { ok: false, value: null };
+  try {
+    return { ok: true, value: JSON.parse(t) };
+  } catch (_e) {
+    return { ok: false, value: null };
+  }
+}
+
+function highlightJsonHtml(val, depth) {
+  const d = depth || 0;
+  if (d > 14) return escHtml(JSON.stringify(val, null, 2));
+  if (val === null || val === undefined) return '<span class="fmt-j-null">null</span>';
+  if (typeof val === 'boolean') return `<span class="fmt-j-bool">${val}</span>`;
+  if (typeof val === 'number') return `<span class="fmt-j-num">${Number.isFinite(val) ? val : escHtml(String(val))}</span>`;
+  if (typeof val === 'string') return `<span class="fmt-j-str">${escHtml(JSON.stringify(val))}</span>`;
+  const pad = '  '.repeat(d);
+  const childPad = '  '.repeat(d + 1);
+  if (Array.isArray(val)) {
+    if (val.length === 0) return '[]';
+    const allScalarShort = val.length <= 8 && val.every(x => (x === null || typeof x !== 'object') && String(x).length <= 24);
+    if (allScalarShort) {
+      const inline = val.map(x => highlightJsonHtml(x, d + 1)).join(', ');
+      if (inline.length <= 180) return `[${inline}]`;
+    }
+    return '[\n' + val.map(x => childPad + highlightJsonHtml(x, d + 1)).join(',\n') + '\n' + pad + ']';
+  }
+  const keys = Object.keys(val);
+  if (keys.length === 0) return '{}';
+  return '{\n' + keys.map(k =>
+    `${childPad}<span class="fmt-j-key">${escHtml(JSON.stringify(k))}</span>: ${highlightJsonHtml(val[k], d + 1)}`
+  ).join(',\n') + '\n' + pad + '}';
+}
+
+function renderJsonCard(val, label) {
+  const meta = Array.isArray(val)
+    ? `${label || 'JSON Array'} • ${fmtNum(val.length)} item${val.length === 1 ? '' : 's'}`
+    : `${label || 'JSON'} • ${fmtNum(Object.keys(val || {}).length)} key${Object.keys(val || {}).length === 1 ? '' : 's'}`;
+  return `<div class="fmt-code-wrap">` +
+    `<div class="fmt-code-bar"><span>${escHtml(meta)}</span><button type="button" class="fmt-copy-btn" onclick="copyFmtBlock(this)">Copy</button></div>` +
+    `<pre>${highlightJsonHtml(val, 0)}</pre>` +
+    `</div>`;
+}
+
+function looksLikeUnifiedDiff(text) {
+  if (!text || typeof text !== 'string') return false;
+  const lines = text.split('\n', 80);
+  if (lines.length < 2) return false;
+  let hunkOrHdr = 0;
+  let plusMinus = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (
+      ln.startsWith('diff --git ') ||
+      ln.startsWith('@@ ') ||
+      ln.startsWith('*** Begin Patch') ||
+      ln.startsWith('*** Update File:') ||
+      ln.startsWith('*** Add File:') ||
+      (ln.startsWith('--- ') && i + 1 < lines.length && lines[i + 1].startsWith('+++ '))
+    ) {
+      hunkOrHdr++;
+    } else if ((ln.startsWith('+') && !ln.startsWith('+++')) || (ln.startsWith('-') && !ln.startsWith('---'))) {
+      plusMinus++;
+    }
+  }
+  return hunkOrHdr >= 1 && (plusMinus >= 1 || text.includes('*** Begin Patch'));
+}
+
+function renderDiffCard(diffText, label) {
+  const lines = String(diffText || '').replace(/\r\n/g, '\n').split('\n');
+  let adds = 0;
+  let dels = 0;
+  const rowsHtml = lines.map(ln => {
+    let cls = 'fmt-diff-ctx';
+    if (
+      ln.startsWith('diff --git ') ||
+      ln.startsWith('index ') ||
+      ln.startsWith('--- ') ||
+      ln.startsWith('+++ ') ||
+      ln.startsWith('*** ')
+    ) {
+      cls = 'fmt-diff-hdr';
+    } else if (ln.startsWith('@@')) {
+      cls = 'fmt-diff-hunk';
+    } else if (ln.startsWith('+')) {
+      cls = 'fmt-diff-add';
+      adds++;
+    } else if (ln.startsWith('-')) {
+      cls = 'fmt-diff-del';
+      dels++;
+    }
+    return `<div class="fmt-diff-line ${cls}">${ln === '' ? ' ' : escHtml(ln)}</div>`;
+  }).join('');
+  const statHtml = ` <span style="color:var(--green)">+${adds}</span> <span style="color:var(--red)">-${dels}</span>`;
+  return `<div class="fmt-code-wrap">` +
+    `<div class="fmt-code-bar"><span>${escHtml(label || 'diff')}${statHtml}</span><button type="button" class="fmt-copy-btn" onclick="copyFmtBlock(this)">Copy</button></div>` +
+    `<div class="fmt-diff-box">${rowsHtml}</div>` +
+    `</div>`;
+}
+
+function computeLineDiffOps(oldLines, newLines) {
+  const m = oldLines.length;
+  const n = newLines.length;
+  if (m * n > 45000) {
+    const ops = [];
+    oldLines.forEach(l => ops.push({ type: 'del', line: l }));
+    newLines.forEach(l => ops.push({ type: 'add', line: l }));
+    return ops;
+  }
+  const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      dp[i][j] = oldLines[i] === newLines[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const ops = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (oldLines[i] === newLines[j]) {
+      ops.push({ type: 'ctx', line: oldLines[i] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      ops.push({ type: 'del', line: oldLines[i++] });
+    } else {
+      ops.push({ type: 'add', line: newLines[j++] });
+    }
+  }
+  while (i < m) ops.push({ type: 'del', line: oldLines[i++] });
+  while (j < n) ops.push({ type: 'add', line: newLines[j++] });
+  return ops;
+}
+
+function renderOldNewDiffCard(filePath, oldStr, newStr) {
+  const oldLines = String(oldStr == null ? '' : oldStr).replace(/\r\n/g, '\n').split('\n');
+  const newLines = String(newStr == null ? '' : newStr).replace(/\r\n/g, '\n').split('\n');
+  const ops = computeLineDiffOps(oldLines, newLines);
+  let adds = 0;
+  let dels = 0;
+  const rowsHtml = ops.map(op => {
+    if (op.type === 'add') {
+      adds++;
+      return `<div class="fmt-diff-line fmt-diff-add">+ ${escHtml(op.line)}</div>`;
+    }
+    if (op.type === 'del') {
+      dels++;
+      return `<div class="fmt-diff-line fmt-diff-del">- ${escHtml(op.line)}</div>`;
+    }
+    return `<div class="fmt-diff-line fmt-diff-ctx">  ${escHtml(op.line)}</div>`;
+  }).join('');
+  const hdr = filePath ? `${filePath}` : 'edit diff';
+  return `<div class="fmt-code-wrap">` +
+    `<div class="fmt-code-bar"><span>${escHtml(hdr)} <span style="color:var(--green)">+${adds}</span> <span style="color:var(--red)">-${dels}</span></span><button type="button" class="fmt-copy-btn" onclick="copyFmtBlock(this)">Copy</button></div>` +
+    `<div class="fmt-diff-box">${rowsHtml}</div>` +
+    `</div>`;
+}
+
+function tryParseLineNumberedOutput(text) {
+  if (!text || typeof text !== 'string') return null;
+  const rawLines = text.replace(/\r\n/g, '\n').split('\n');
+  while (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  if (rawLines.length < 3) return null;
+  let startIdx = 0;
+  let headerNote = '';
+  if (/^Showing lines \d+-\d+ of \d+/i.test(rawLines[0])) {
+    headerNote = rawLines[0].trim();
+    startIdx = 1;
+  } else if (/^<file>\s*$/i.test(rawLines[0])) {
+    startIdx = 1;
+    if (rawLines.length && /^<\/file>\s*$/i.test(rawLines[rawLines.length - 1])) rawLines.pop();
+  }
+  const body = rawLines.slice(startIdx);
+  if (body.length < 3) return null;
+  const lineRe = /^\s*(\d{1,6})(?:\t|→|:\s|\|\s?)(.*)$/;
+  const emptyNumRe = /^\s*(\d{1,6})(?:\t|→|:|\|)\s*$/;
+  const parsed = [];
+  let matched = 0;
+  let prevNum = -1;
+  let monotonic = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ln = body[i];
+    const m = ln.match(lineRe) || ln.match(emptyNumRe);
+    if (m) {
+      const n = Number(m[1]);
+      const code = m[2] != null ? m[2] : '';
+      if (prevNum === -1 || n >= prevNum) monotonic++;
+      prevNum = n;
+      matched++;
+      parsed.push({ num: String(n), code });
+    } else if (/^\[Truncated from \d+/i.test(ln) || /^\.\.\./.test(ln)) {
+      parsed.push({ num: '⋯', code: ln });
+    } else {
+      parsed.push({ num: '', code: ln });
+    }
+  }
+  if (matched < 3 || matched / body.length < 0.78 || monotonic / matched < 0.9) return null;
+  return { headerNote, rows: parsed };
+}
+
+function renderLineNumberedCard(parsed, label) {
+  const title = [label || 'File Content', parsed.headerNote, `${fmtNum(parsed.rows.length)} lines`].filter(Boolean).join(' • ');
+  const trs = parsed.rows.map(r =>
+    `<tr><td class="fmt-ln">${escHtml(r.num)}</td><td class="fmt-lc">${r.code === '' ? ' ' : escHtml(r.code)}</td></tr>`
+  ).join('');
+  return `<div class="fmt-code-wrap">` +
+    `<div class="fmt-code-bar"><span>${escHtml(title)}</span><button type="button" class="fmt-copy-btn" onclick="copyFmtBlock(this)">Copy</button></div>` +
+    `<div class="table-wrap"><table class="fmt-gutter-table"><tbody>${trs}</tbody></table></div>` +
+    `</div>`;
+}
+
+function renderCodeCard(codeText, lang) {
+  const cleanLang = String(lang || '').trim();
+  const low = cleanLang.toLowerCase();
+  if (low === 'diff' || low === 'patch' || (!low && looksLikeUnifiedDiff(codeText))) {
+    return renderDiffCard(codeText, cleanLang || 'diff');
+  }
+  if (low === 'json') {
+    const pj = tryParseJson(codeText);
+    if (pj.ok) return renderJsonCard(pj.value, 'json');
+  }
+  if (low === 'xml' || low === 'csproj' || low === 'plist' || low === 'xaml' || low === 'html' || low === 'svg') {
+    return renderHighlightedXmlCodeCard(codeText, cleanLang || 'xml');
+  }
+  const lineCnt = String(codeText || '').split('\n').length;
+  const hdr = cleanLang ? `${cleanLang} • ${fmtNum(lineCnt)} line${lineCnt === 1 ? '' : 's'}` : `code • ${fmtNum(lineCnt)} line${lineCnt === 1 ? '' : 's'}`;
+  return `<div class="fmt-code-wrap">` +
+    `<div class="fmt-code-bar"><span>${escHtml(hdr)}</span><button type="button" class="fmt-copy-btn" onclick="copyFmtBlock(this)">Copy</button></div>` +
+    `<pre>${escHtml(codeText)}</pre>` +
+    `</div>`;
+}
+
+function renderInlineEmphasisOnly(raw) {
+  let s = escHtml(raw);
+  s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^A-Za-z0-9_])__([^_\n]+)__(?![A-Za-z0-9_])/g, '$1<strong>$2</strong>');
+  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  s = s.replace(/(^|[^A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])/g, '$1<em>$2</em>');
+  return s;
+}
+
+function renderInlineMarkdown(raw) {
+  if (!raw) return '';
+  const codeTokens = [];
+  let text = String(raw).replace(/(`+)([^\n]*?)\1/g, (_m, _ticks, inner) => {
+    const idx = codeTokens.length;
+    codeTokens.push(`<code class="fmt-inline-code">${escHtml(inner)}</code>`);
+    return `\x00C${idx}\x00`;
+  });
+  const linkTokens = [];
+  text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gi, (_m, label, url) => {
+    const idx = linkTokens.length;
+    linkTokens.push(`<a href="${escHtml(url)}" target="_blank" rel="noopener noreferrer" class="fmt-link">${renderInlineEmphasisOnly(label)}</a>`);
+    return `\x00L${idx}\x00`;
+  });
+  let html = renderInlineEmphasisOnly(text);
+  html = html.replace(/\x00L(\d+)\x00/g, (_m, i) => linkTokens[Number(i)] || '');
+  html = html.replace(/\x00C(\d+)\x00/g, (_m, i) => codeTokens[Number(i)] || '');
+  return html;
+}
+
+function splitMarkdownTableRow(line) {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  const cells = [];
+  let cur = '';
+  let inTicks = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '`') inTicks = !inTicks;
+    if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
+      cur += '|';
+      i++;
+    } else if (ch === '|' && !inTicks) {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isMarkdownTableSeparator(line) {
+  if (!line || !line.includes('-')) return false;
+  return /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line);
+}
+
+function renderListItemsHtml(items) {
+  if (!items.length) return '';
+  const rootTag = items[0].ordered ? 'ol' : 'ul';
+  let html = `<${rootTag} class="fmt-list">`;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    let body = renderInlineMarkdown(it.text);
+    const taskM = it.text.match(/^\[( |x|X)\]\s+([\s\S]*)$/);
+    if (taskM) {
+      const done = taskM[1].toLowerCase() === 'x';
+      body = `<span class="fmt-task-chk ${done ? 'done' : ''}">${done ? '✓' : ''}</span>${renderInlineMarkdown(taskM[2])}`;
+    }
+    const subHtml = it.children && it.children.length ? renderListItemsHtml(it.children) : '';
+    html += `<li>${body}${subHtml}</li>`;
+  }
+  html += `</${rootTag}>`;
+  return html;
+}
+
+function renderFormattedMarkdown(text) {
+  if (!text) return '';
+  const lines = String(text).replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // 1. Blank line
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    // 2. Fenced code block (``` or ~~~)
+    const fenceM = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*).*$/);
+    if (fenceM) {
+      const fChar = fenceM[1][0];
+      const fLen = fenceM[1].length;
+      const lang = fenceM[2] || '';
+      const closeRe = new RegExp('^\\s*\\' + fChar + '{' + fLen + ',}\\s*$');
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !closeRe.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      out.push(renderCodeCard(codeLines.join('\n'), lang));
+      continue;
+    }
+
+    // 3. ATX Heading (# .. ######)
+    const hM = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*$/);
+    if (hM) {
+      const lvl = hM[1].length;
+      out.push(`<div class="fmt-h fmt-h${lvl}">${renderInlineMarkdown(hM[2])}</div>`);
+      i++;
+      continue;
+    }
+
+    // 4. Horizontal Rule
+    if (/^\s*(?:-\s*-\s*-[-\s]*|\*\s*\*\s*\*[\*\s]*|_\s*_\s*_[_\s]*)$/.test(line)) {
+      out.push('<hr class="fmt-hr" />');
+      i++;
+      continue;
+    }
+
+    // 5. GFM Table
+    if (line.includes('|') && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1])) {
+      const headers = splitMarkdownTableRow(line);
+      const aligns = splitMarkdownTableRow(lines[i + 1]).map(c => {
+        const l = c.startsWith(':');
+        const r = c.endsWith(':');
+        if (l && r) return 'center';
+        if (r) return 'right';
+        return 'left';
+      });
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|') && !/^\s*(`{3,}|~{3,})/.test(lines[i])) {
+        rows.push(splitMarkdownTableRow(lines[i]));
+        i++;
+      }
+      const ths = headers.map((h, ci) => `<th style="text-align:${aligns[ci] || 'left'}">${renderInlineMarkdown(h)}</th>`).join('');
+      const trs = rows.map(r =>
+        `<tr>${headers.map((_, ci) => `<td style="text-align:${aligns[ci] || 'left'}">${renderInlineMarkdown(r[ci] || '')}</td>`).join('')}</tr>`
+      ).join('');
+      out.push(`<div class="fmt-table-wrap"><table class="fmt-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+      continue;
+    }
+
+    // 6. Blockquote / GitHub Alert
+    if (/^\s*>\s?/.test(line)) {
+      const qLines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      let alertCls = '';
+      if (qLines.length) {
+        const alM = qLines[0].match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i);
+        if (alM) {
+          const kind = alM[1].toLowerCase();
+          alertCls = ` fmt-alert-${kind}`;
+          qLines[0] = `**${alM[1].toUpperCase()}**`;
+        }
+      }
+      out.push(`<blockquote class="fmt-quote${alertCls}">${renderFormattedMarkdown(qLines.join('\n'))}</blockquote>`);
+      continue;
+    }
+
+    // 7. Unordered / Ordered Lists (with nested indentation)
+    const listRe = /^(\s*)([-*+]|\d+\.)\s+(.*)$/;
+    if (listRe.test(line)) {
+      const rootItems = [];
+      const stack = [];
+      while (i < lines.length) {
+        const lm = lines[i].match(listRe);
+        if (lm) {
+          const indent = lm[1].replace(/\t/g, '  ').length;
+          const ordered = /^\d+\.$/.test(lm[2]);
+          const item = { indent, ordered, text: lm[3], children: [] };
+          while (stack.length && stack[stack.length - 1].indent >= indent) {
+            stack.pop();
+          }
+          if (stack.length) {
+            stack[stack.length - 1].children.push(item);
+          } else {
+            rootItems.push(item);
+          }
+          stack.push(item);
+          i++;
+        } else if (lines[i].trim() && /^\s{2,}\S/.test(lines[i]) && stack.length && !/^\s*(`{3,}|~{3,})/.test(lines[i])) {
+          stack[stack.length - 1].text += '\n' + lines[i].trim();
+          i++;
+        } else {
+          break;
+        }
+      }
+      out.push(renderListItemsHtml(rootItems));
+      continue;
+    }
+
+    // 8. Paragraph
+    const pLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^\s*(`{3,}|~{3,})/.test(lines[i]) &&
+      !/^\s*#{1,6}\s+/.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !listRe.test(lines[i]) &&
+      !/^\s*(?:-\s*-\s*-[-\s]*|\*\s*\*\s*\*[\*\s]*|_\s*_\s*_[_\s]*)$/.test(lines[i]) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1]))
+    ) {
+      pLines.push(renderInlineMarkdown(lines[i]));
+      i++;
+    }
+    if (pLines.length) {
+      out.push(`<p class="fmt-p">${pLines.join('<br />')}</p>`);
+    }
+  }
+
+  return `<div class="fmt-body">${out.join('')}</div>`;
+}
+
+function isTodoListArray(val) {
+  return (
+    Array.isArray(val) &&
+    val.length > 0 &&
+    val.length <= 100 &&
+    val.every(x => x && typeof x === 'object' && !Array.isArray(x) && (typeof x.content === 'string' || typeof x.title === 'string') && typeof x.status === 'string')
+  );
+}
+
+function renderTodoListHtml(todos) {
+  const items = todos.map(t => {
+    const st = String(t.status || 'pending').toLowerCase();
+    let badge = '<span class="badge" style="background:rgba(139,150,168,0.16);color:var(--muted)">pending</span>';
+    if (st === 'done' || st === 'completed' || st === 'complete') {
+      badge = '<span class="badge b-clean">✓ done</span>';
+    } else if (st === 'in_progress' || st === 'active' || st === 'running') {
+      badge = '<span class="badge b-processing">⟳ in_progress</span>';
+    } else if (st === 'cancelled' || st === 'skipped' || st === 'failed') {
+      badge = `<span class="badge b-quarantined">${escHtml(st)}</span>`;
+    }
+    const prio = t.priority ? `<span class="mono" style="font-size:11px;color:var(--muted)">[${escHtml(t.priority)}]</span>` : '';
+    const label = t.content != null ? t.content : t.title;
+    return `<div class="fmt-todo-item">${badge}<div style="flex:1 1 0;min-width:0">${renderInlineMarkdown(String(label || ''))}</div>${prio}</div>`;
+  }).join('');
+  return `<div class="fmt-todo-list">${items}</div>`;
+}
+
+function renderKeyValuePills(pairs) {
+  if (!pairs.length) return '';
+  return `<div class="fmt-kv-row">${pairs.map(([k, v]) =>
+    `<span class="fmt-kv-pill"><span class="fmt-kv-k">${escHtml(k)}:</span><span class="fmt-kv-v">${escHtml(String(v))}</span></span>`
+  ).join('')}</div>`;
+}
+
+function renderFormattedToolCall(tc) {
+  const fn = (tc && tc.function) || {};
+  const name = fn.name || 'tool';
+  const lowName = name.toLowerCase();
+  const idStr = tc && tc.id ? tc.id : '';
+  const rawArgs = fn.arguments != null ? fn.arguments : '';
+  const parsed = tryParseJson(rawArgs);
+
+  let bodyHtml = '';
+  if (!parsed.ok || parsed.value === null || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
+    if (parsed.ok) {
+      bodyHtml = renderJsonCard(parsed.value, 'arguments');
+    } else if (String(rawArgs).trim()) {
+      bodyHtml = looksLikeUnifiedDiff(String(rawArgs))
+        ? renderDiffCard(String(rawArgs), 'patch')
+        : renderCodeCard(String(rawArgs), 'arguments');
+    } else {
+      bodyHtml = '<span class="mono" style="font-size:11.5px;color:var(--muted)">(no arguments)</span>';
+    }
+  } else {
+    const args = Object.assign({}, parsed.value);
+
+    // 1. Todo list updates (todowrite / TodoWrite / update_steps)
+    if (isTodoListArray(args.todos || args.steps)) {
+      bodyHtml = renderTodoListHtml(args.todos || args.steps);
+    }
+    // 2. File Edit / MultiEdit / Patch tool calls
+    else if (
+      ('old_string' in args && 'new_string' in args) ||
+      ('old_str' in args && 'new_str' in args) ||
+      ('oldString' in args && 'newString' in args) ||
+      ('Target' in args && 'Replacement' in args) ||
+      Array.isArray(args.Edits) ||
+      Array.isArray(args.edits) ||
+      typeof args.patch === 'string' ||
+      typeof args.patchText === 'string'
+    ) {
+      const fPath = args.path || args.file_path || args.filePath || args.Path || args.file || '';
+      const meta = [];
+      if (fPath) meta.push(['file', fPath]);
+      ['replace_all', 'replaceAll'].forEach(k => { if (args[k] != null) meta.push([k, args[k]]); });
+      bodyHtml += renderKeyValuePills(meta);
+
+      if (typeof args.patch === 'string' || typeof args.patchText === 'string') {
+        bodyHtml += renderDiffCard(args.patch || args.patchText, fPath || 'patch');
+      } else if (Array.isArray(args.Edits) || Array.isArray(args.edits)) {
+        const list = args.Edits || args.edits;
+        bodyHtml += list.map((ed, ei) => {
+          const o = ed.Target != null ? ed.Target : (ed.old_string != null ? ed.old_string : (ed.oldString || ''));
+          const n = ed.Replacement != null ? ed.Replacement : (ed.new_string != null ? ed.new_string : (ed.newString || ''));
+          return renderOldNewDiffCard(`${fPath ? fPath + ' ' : ''}(edit #${ei + 1})`, o, n);
+        }).join('');
+      } else {
+        const o = args.old_string != null ? args.old_string : (args.old_str != null ? args.old_str : (args.oldString != null ? args.oldString : args.Target));
+        const n = args.new_string != null ? args.new_string : (args.new_str != null ? args.new_str : (args.newString != null ? args.newString : args.Replacement));
+        bodyHtml += renderOldNewDiffCard(fPath, o, n);
+      }
+    }
+    // 3. Shell / Command execution tool calls
+    else if (
+      lowName === 'bash' ||
+      lowName === 'run_command' ||
+      lowName === 'exec_command' ||
+      lowName === 'shell' ||
+      lowName === 'exec' ||
+      typeof args.command === 'string' ||
+      typeof args.CommandLine === 'string' ||
+      Array.isArray(args.cmd) ||
+      typeof args.cmd === 'string'
+    ) {
+      const cmdRaw = args.command != null ? args.command : (args.CommandLine != null ? args.CommandLine : (args.cmd != null ? args.cmd : (args.script != null ? args.script : args.input)));
+      const cmdStr = Array.isArray(cmdRaw) ? cmdRaw.join(' ') : (cmdRaw != null ? String(cmdRaw) : '');
+      const meta = [];
+      const wd = args.workdir || args.cwd || args.Cwd || args.directory;
+      const desc = args.description || args.toolSummary;
+      if (desc) meta.push(['summary', desc]);
+      if (wd) meta.push(['cwd', wd]);
+      if (args.IsDaemon) meta.push(['daemon', 'true']);
+      bodyHtml += renderKeyValuePills(meta);
+      if (cmdStr) {
+        bodyHtml += renderCodeCard(cmdStr, lowName === 'exec' && args.input ? 'exec' : 'shell');
+      } else {
+        bodyHtml += renderJsonCard(args, 'arguments');
+      }
+    }
+    // 4. Write File tool calls with multi-line content
+    else if (
+      (lowName === 'write' || lowName === 'write_file' || lowName === 'create_file') &&
+      (typeof args.content === 'string' || typeof args.Content === 'string' || typeof args.file_text === 'string')
+    ) {
+      const fPath = args.path || args.file_path || args.filePath || args.Path || args.file || '';
+      const bodyTxt = args.content != null ? args.content : (args.Content != null ? args.Content : args.file_text);
+      const meta = [];
+      if (fPath) meta.push(['file', fPath]);
+      if (args.Append) meta.push(['append', 'true']);
+      bodyHtml += renderKeyValuePills(meta);
+      if (/\.md$/i.test(fPath)) {
+        bodyHtml += `<div class="fmt-code-wrap"><div class="fmt-code-bar"><span>${escHtml(fPath)} (Markdown preview)</span></div><div style="padding:10px 12px">${renderFormattedMarkdown(bodyTxt)}</div></div>`;
+      } else {
+        const ext = (fPath.split('.').pop() || '').toLowerCase();
+        bodyHtml += renderCodeCard(bodyTxt, ext && ext !== fPath.toLowerCase() ? ext : 'file');
+      }
+    }
+    // 5. Generic structured tool arguments (short scalars as pills, multi-line strings unescaped, nested objects as highlighted JSON)
+    else {
+      const scalarPairs = [];
+      const blockParts = [];
+      Object.keys(args).forEach(k => {
+        const v = args[k];
+        if (v === null || v === undefined) {
+          scalarPairs.push([k, 'null']);
+        } else if (typeof v === 'boolean' || typeof v === 'number') {
+          scalarPairs.push([k, String(v)]);
+        } else if (typeof v === 'string') {
+          if (!v.includes('\n') && v.length <= 120) {
+            scalarPairs.push([k, v]);
+          } else if (/prompt|message|brief|summary|question/i.test(k)) {
+            blockParts.push(`<div class="fmt-section-lbl">${escHtml(k)}</div><div class="fmt-quote" style="margin:4px 0">${renderFormattedMarkdown(v)}</div>`);
+          } else {
+            blockParts.push(renderCodeCard(v, k));
+          }
+        } else {
+          blockParts.push(renderJsonCard(v, k));
+        }
+      });
+      bodyHtml = renderKeyValuePills(scalarPairs) + blockParts.join('');
+    }
+  }
+
+  return `<div class="fmt-tc-card">` +
+    `<div class="fmt-tc-head">` +
+      `<div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">` +
+        `<span style="color:var(--green);font-weight:700;font-family:var(--mono)">⚙ ${escHtml(name)}</span>` +
+        (idStr ? `<span class="mono" style="color:var(--muted);font-size:11px">(${escHtml(idStr)})</span>` : '') +
+      `</div>` +
+    `</div>` +
+    `<div class="fmt-tc-body">${bodyHtml}</div>` +
+  `</div>`;
+}
+
+function looksLikeMarkdownDoc(text, pairedToolName) {
+  if (!text || typeof text !== 'string') return false;
+  const tn = String(pairedToolName || '').toLowerCase();
+  if (/search_web|web_search|subagent|wiki|fetch_doc/.test(tn)) return true;
+  let score = 0;
+  if (/^\s*#{1,4}\s+\S/m.test(text)) score += 2;
+  if (/^\s*```[a-zA-Z0-9_-]*/m.test(text)) score += 2;
+  if (/^\s*[-*]\s+\*\*[^*\n]+\*\*/m.test(text)) score += 2;
+  if (/\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/.test(text)) score += 1;
+  if (/^\s*\|.+\|\s*\n\s*\|?\s*:?-{2,}/m.test(text)) score += 2;
+  return score >= 2;
+}
+
+const XML_HTML_SKIP_TAGS = new Set([
+  'html','head','body','div','span','p','a','br','hr','img','pre','code',
+  'ul','ol','li','table','thead','tbody','tr','td','th','h1','h2','h3','h4','h5','h6',
+  'strong','em','b','i','u','s','del','sub','sup','script','style','meta','link',
+  'button','input','select','option','textarea','form','label','iframe',
+  'svg','g','circle','rect','line','polyline','polygon','center','font'
+]);
+
+const AGENT_XML_ENVELOPE_TAGS = new Set([
+  'task-notification','task','subagent_notification','environment_context',
+  'system-reminder','persisted-output','pasted_content','tool_use_error',
+  'tools-used-before-summary','command-message','command-name','command-args',
+  'local-command-stdout','local-command-caveat','bash-input','bash-stdout','bash-stderr',
+  'user_request','system_message','additional_metadata','collaboration_mode'
+]);
+
+const CONFIG_XML_ROOT_TAGS = new Set([
+  'project','propertygroup','itemgroup','policies','inbound','outbound','backend',
+  'on-error','set-header','validate-jwt','plist','dict','configuration','assembly',
+  'manifest','dependencies','beans','envelope','NuGetConfig'.toLowerCase()
+]);
+
+function decodeXmlEntities(s) {
+  if (!s || !String(s).includes('&')) return String(s == null ? '' : s);
+  return String(s).replace(/&(#x[0-9a-fA-F]+|#\d+|lt|gt|amp|quot|apos);/g, (m, ent) => {
+    if (ent === 'lt') return '<';
+    if (ent === 'gt') return '>';
+    if (ent === 'amp') return '&';
+    if (ent === 'quot') return '"';
+    if (ent === 'apos') return "'";
+    if (ent[0] === '#') {
+      const cp = ent[1].toLowerCase() === 'x' ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
+      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) return String.fromCodePoint(cp);
+    }
+    return m;
+  });
+}
+
+function readXmlOpenTagAt(text, pos) {
+  const len = text.length;
+  if (pos >= len || text[pos] !== '<') return null;
+  const first = text[pos + 1];
+  if (!first || !/[A-Za-z]/.test(first)) return null;
+  let i = pos + 1;
+  while (i < len && /[A-Za-z0-9_.:-]/.test(text[i])) i++;
+  const tag = text.slice(pos + 1, i);
+  if (!tag) return null;
+
+  const attrs = [];
+  while (i < len) {
+    while (i < len && /\s/.test(text[i])) i++;
+    if (i >= len) return null;
+    if (text[i] === '>') {
+      return { tag, attrs, selfClosing: false, endIdx: i + 1 };
+    }
+    if (text[i] === '/' && text[i + 1] === '>') {
+      return { tag, attrs, selfClosing: true, endIdx: i + 2 };
+    }
+    if (!/[A-Za-z_:]/.test(text[i])) return null;
+    const aStart = i;
+    while (i < len && /[A-Za-z0-9_.:-]/.test(text[i])) i++;
+    const aName = text.slice(aStart, i);
+    while (i < len && /\s/.test(text[i])) i++;
+    let aVal = '';
+    if (i < len && text[i] === '=') {
+      i++;
+      while (i < len && /\s/.test(text[i])) i++;
+      const q = text[i];
+      if (q !== '"' && q !== "'") return null;
+      i++;
+      const vStart = i;
+      while (i < len && text[i] !== q) i++;
+      if (i >= len) return null;
+      aVal = decodeXmlEntities(text.slice(vStart, i));
+      i++;
+    }
+    attrs.push([aName, aVal]);
+  }
+  return null;
+}
+
+function findBalancedXmlClose(text, fromIdx, tagName) {
+  const len = text.length;
+  const closePrefix = '</' + tagName;
+  const openPrefix = '<' + tagName;
+  let depth = 1;
+  let idx = fromIdx;
+  while (idx < len) {
+    const lt = text.indexOf('<', idx);
+    if (lt === -1) return null;
+    if (text.startsWith('<!--', lt)) {
+      const ce = text.indexOf('-->', lt + 4);
+      if (ce === -1) return null;
+      idx = ce + 3;
+      continue;
+    }
+    if (text.startsWith('<![CDATA[', lt)) {
+      const cde = text.indexOf(']]>', lt + 9);
+      if (cde === -1) return null;
+      idx = cde + 3;
+      continue;
+    }
+    if (text.startsWith(closePrefix, lt)) {
+      const afterName = lt + closePrefix.length;
+      const gt = text.indexOf('>', afterName);
+      if (gt !== -1 && text.slice(afterName, gt).trim() === '') {
+        depth--;
+        if (depth === 0) {
+          return { bodyEnd: lt, afterClose: gt + 1 };
+        }
+        idx = gt + 1;
+        continue;
+      }
+    }
+    if (text.startsWith(openPrefix, lt)) {
+      const nextCh = text[lt + openPrefix.length];
+      if (nextCh === '>' || nextCh === '/' || (nextCh && /\s/.test(nextCh))) {
+        const ot = readXmlOpenTagAt(text, lt);
+        if (ot && ot.tag === tagName) {
+          if (!ot.selfClosing) depth++;
+          idx = ot.endIdx;
+          continue;
+        }
+      }
+    }
+    idx = lt + 1;
+  }
+  return null;
+}
+
+function parseXmlElementBody(bodyStr, depth) {
+  if ((depth || 0) > 10) {
+    return { children: [], text: decodeXmlEntities(bodyStr), hasSelfClosing: false };
+  }
+  const children = [];
+  let outsideNonWs = false;
+  let hasSelfClosing = false;
+  let cursor = 0;
+  const len = bodyStr.length;
+
+  while (cursor < len) {
+    const lt = bodyStr.indexOf('<', cursor);
+    if (lt === -1) {
+      if (bodyStr.slice(cursor).trim() !== '') outsideNonWs = true;
+      break;
+    }
+    if (bodyStr.slice(cursor, lt).trim() !== '') outsideNonWs = true;
+
+    if (bodyStr.startsWith('<!--', lt)) {
+      const ce = bodyStr.indexOf('-->', lt + 4);
+      if (ce === -1) {
+        outsideNonWs = true;
+        break;
+      }
+      cursor = ce + 3;
+      continue;
+    }
+    if (bodyStr.startsWith('<![CDATA[', lt)) {
+      const cde = bodyStr.indexOf(']]>', lt + 9);
+      if (cde === -1) {
+        outsideNonWs = true;
+        break;
+      }
+      if (bodyStr.slice(lt + 9, cde).trim() !== '') outsideNonWs = true;
+      cursor = cde + 3;
+      continue;
+    }
+
+    const ot = readXmlOpenTagAt(bodyStr, lt);
+    if (ot && !XML_HTML_SKIP_TAGS.has(ot.tag.toLowerCase())) {
+      if (ot.selfClosing) {
+        hasSelfClosing = true;
+        children.push({
+          tag: ot.tag,
+          attrs: ot.attrs,
+          children: [],
+          text: '',
+          selfClosing: true,
+          hasSelfClosing: true,
+          rawXml: bodyStr.slice(lt, ot.endIdx),
+        });
+        cursor = ot.endIdx;
+        continue;
+      }
+      const closeInfo = findBalancedXmlClose(bodyStr, ot.endIdx, ot.tag);
+      if (closeInfo) {
+        const rawInner = bodyStr.slice(ot.endIdx, closeInfo.bodyEnd);
+        const sub = parseXmlElementBody(rawInner, (depth || 0) + 1);
+        if (sub.hasSelfClosing) hasSelfClosing = true;
+        children.push({
+          tag: ot.tag,
+          attrs: ot.attrs,
+          children: sub.children,
+          text: sub.text,
+          selfClosing: false,
+          hasSelfClosing: sub.hasSelfClosing,
+          rawXml: bodyStr.slice(lt, closeInfo.afterClose),
+        });
+        cursor = closeInfo.afterClose;
+        continue;
+      }
+    }
+
+    outsideNonWs = true;
+    cursor = lt + 1;
+  }
+
+  // Only treat children as structured sub-fields if there is no stray prose outside the child tags
+  if (children.length > 0 && !outsideNonWs) {
+    return { children, text: '', hasSelfClosing };
+  }
+  const cdataCleaned = bodyStr.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+  return { children: [], text: decodeXmlEntities(cdataCleaned), hasSelfClosing: false };
+}
+
+function tryReadTopLevelXmlAt(text, lineStartIdx) {
+  const len = text.length;
+  let p = lineStartIdx;
+  while (p < len && (text[p] === ' ' || text[p] === '\t')) p++;
+  if (p >= len || text[p] !== '<') return null;
+
+  let hadXmlDecl = false;
+  let cur = p;
+  if (text.startsWith('<?xml', cur)) {
+    const declEnd = text.indexOf('?>', cur + 5);
+    if (declEnd === -1) return null;
+    hadXmlDecl = true;
+    cur = declEnd + 2;
+    while (cur < len && /\s/.test(text[cur])) cur++;
+  }
+  while (text.startsWith('<!--', cur)) {
+    const ce = text.indexOf('-->', cur + 4);
+    if (ce === -1) return null;
+    cur = ce + 3;
+    while (cur < len && /\s/.test(text[cur])) cur++;
+  }
+
+  const ot = readXmlOpenTagAt(text, cur);
+  if (!ot || XML_HTML_SKIP_TAGS.has(ot.tag.toLowerCase())) return null;
+  if (ot.selfClosing && !hadXmlDecl) return null;
+
+  let afterClose = ot.endIdx;
+  let innerParsed = { children: [], text: '', hasSelfClosing: ot.selfClosing };
+  if (!ot.selfClosing) {
+    const closeInfo = findBalancedXmlClose(text, ot.endIdx, ot.tag);
+    if (!closeInfo) return null;
+    afterClose = closeInfo.afterClose;
+    innerParsed = parseXmlElementBody(text.slice(ot.endIdx, closeInfo.bodyEnd), 1);
+  }
+
+  // Require closing tag to end cleanly at end-of-line or end-of-string
+  let lineTail = afterClose;
+  while (lineTail < len && (text[lineTail] === ' ' || text[lineTail] === '\t' || text[lineTail] === '\r')) lineTail++;
+  if (lineTail < len && text[lineTail] !== '\n') return null;
+  const nextLineIdx = lineTail < len && text[lineTail] === '\n' ? lineTail + 1 : lineTail;
+
+  return {
+    node: {
+      tag: ot.tag,
+      attrs: ot.attrs,
+      children: innerParsed.children,
+      text: innerParsed.text,
+      selfClosing: ot.selfClosing,
+      hasSelfClosing: innerParsed.hasSelfClosing || ot.selfClosing,
+      hadXmlDecl,
+      rawXml: text.slice(p, afterClose),
+    },
+    endIdx: nextLineIdx,
+    rawSlice: text.slice(p, afterClose),
+  };
+}
+
+function splitMixedXmlAndTextSegments(rawText) {
+  const text = String(rawText == null ? '' : rawText).replace(/\r\n/g, '\n');
+  if (!text.includes('<')) return [{ type: 'text', text }];
+
+  const segments = [];
+  let textStart = 0;
+  let pos = 0;
+  const len = text.length;
+  let inFence = null;
+
+  while (pos < len) {
+    const nl = text.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const line = text.slice(pos, lineEnd);
+
+    const fenceM = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceM) {
+      const fCh = fenceM[1][0];
+      const fLen = fenceM[1].length;
+      if (!inFence) {
+        inFence = { ch: fCh, len: fLen };
+      } else if (inFence.ch === fCh && fLen >= inFence.len && /^\s*[`~]+\s*$/.test(line)) {
+        inFence = null;
+      }
+      pos = nl === -1 ? len : nl + 1;
+      continue;
+    }
+
+    if (!inFence) {
+      const xmlHit = tryReadTopLevelXmlAt(text, pos);
+      if (xmlHit) {
+        const before = text.slice(textStart, pos);
+        if (before.trim() !== '') {
+          segments.push({ type: 'text', text: before });
+        }
+        const prev = segments.length ? segments[segments.length - 1] : null;
+        if (prev && prev.type === 'xml_group' && before.trim() === '') {
+          prev.nodes.push(xmlHit.node);
+          prev.rawXml += '\n' + xmlHit.rawSlice;
+        } else {
+          segments.push({ type: 'xml_group', nodes: [xmlHit.node], rawXml: xmlHit.rawSlice });
+        }
+        pos = xmlHit.endIdx;
+        textStart = pos;
+        continue;
+      }
+    }
+
+    pos = nl === -1 ? len : nl + 1;
+  }
+
+  if (textStart < len) {
+    const rem = text.slice(textStart);
+    if (rem.trim() !== '' || !segments.length) {
+      segments.push({ type: 'text', text: rem });
+    }
+  }
+  return segments;
+}
+
+function highlightXmlSyntaxHtml(xmlStr) {
+  const src = String(xmlStr || '').replace(/\r\n/g, '\n').replace(/\t/g, '  ');
+  const tokenRe = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<\/?[A-Za-z][A-Za-z0-9_.:-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'))?)*\s*\/?>/g;
+  let out = '';
+  let last = 0;
+  let m;
+  while ((m = tokenRe.exec(src)) !== null) {
+    if (m.index > last) out += escHtml(src.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith('<!--') || tok.startsWith('<?')) {
+      out += `<span class="fmt-j-null">${escHtml(tok)}</span>`;
+    } else if (tok.startsWith('<![CDATA[')) {
+      out += escHtml(tok);
+    } else if (tok.startsWith('</')) {
+      out += `<span class="fmt-j-key">${escHtml(tok)}</span>`;
+    } else {
+      const selfClose = tok.endsWith('/>');
+      const inner = tok.slice(1, selfClose ? -2 : -1);
+      const spIdx = inner.search(/\s/);
+      const tName = spIdx === -1 ? inner : inner.slice(0, spIdx);
+      const attrPart = spIdx === -1 ? '' : inner.slice(spIdx);
+      const attrHtml = attrPart.replace(/([A-Za-z_:][A-Za-z0-9_.:-]*)(\s*=\s*)("[^"]*"|'[^']*')?/g, (_am, ak, eq, av) =>
+        `<span class="fmt-j-bool">${escHtml(ak)}</span>${escHtml(eq || '')}${av ? `<span class="fmt-j-str">${escHtml(av)}</span>` : ''}`
+      );
+      out += `<span class="fmt-j-key">&lt;${escHtml(tName)}</span>${attrHtml}<span class="fmt-j-key">${selfClose ? '/&gt;' : '&gt;'}</span>`;
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < src.length) out += escHtml(src.slice(last));
+  return out;
+}
+
+function renderHighlightedXmlCodeCard(xmlText, label) {
+  const clean = String(xmlText || '').replace(/\r\n/g, '\n');
+  const lineCnt = clean.split('\n').length;
+  const hdr = `${label || 'xml'} • ${fmtNum(lineCnt)} line${lineCnt === 1 ? '' : 's'}`;
+  return `<div class="fmt-code-wrap">` +
+    `<div class="fmt-code-bar"><span>${escHtml(hdr)}</span><button type="button" class="fmt-copy-btn" onclick="copyFmtBlock(this)">Copy</button></div>` +
+    `<pre>${highlightXmlSyntaxHtml(clean)}</pre>` +
+    `</div>`;
+}
+
+function xmlNodeHasNestedAttrsOrRepeats(node) {
+  if (node.hasSelfClosing) return true;
+  const counts = {};
+  for (let i = 0; i < node.children.length; i++) {
+    const ch = node.children[i];
+    counts[ch.tag] = (counts[ch.tag] || 0) + 1;
+    if (counts[ch.tag] >= 3) return true;
+    if (ch.children.length > 0 && ch.attrs.length > 0) return true;
+    if (ch.children.length > 0 && xmlNodeHasNestedAttrsOrRepeats(ch)) return true;
+  }
+  return false;
+}
+
+function isConfigOrSchemaXml(nodes, rawXml) {
+  if (/^\s*<\?xml\b/i.test(rawXml)) return true;
+  if (nodes.length === 1) {
+    const n = nodes[0];
+    const low = n.tag.toLowerCase();
+    if (AGENT_XML_ENVELOPE_TAGS.has(low)) return false;
+    if (CONFIG_XML_ROOT_TAGS.has(low)) return true;
+    if (xmlNodeHasNestedAttrsOrRepeats(n)) return true;
+  }
+  return nodes.some(n => !AGENT_XML_ENVELOPE_TAGS.has(n.tag.toLowerCase()) && (CONFIG_XML_ROOT_TAGS.has(n.tag.toLowerCase()) || n.hasSelfClosing));
+}
+
+function classifyXmlStatusBadge(rawVal) {
+  const v = String(rawVal || '').trim();
+  const low = v.toLowerCase();
+  if (!v || v.length > 36) return null;
+  if (/^(?:completed|complete|success|succeeded|ok|done|passed)$/.test(low)) {
+    return { tone: 'xml-tone-ok', html: `<span class="badge b-clean">✓ ${escHtml(v)}</span>` };
+  }
+  if (/^(?:failed|failure|error|errored|cancelled|canceled|timeout|timed_out|aborted|killed)$/.test(low)) {
+    return { tone: 'xml-tone-err', html: `<span class="badge b-quarantined">✕ ${escHtml(v)}</span>` };
+  }
+  if (/^(?:running|in_progress|active|working|pending|queued)$/.test(low)) {
+    return { tone: '', html: `<span class="badge b-processing">${escHtml(v)}</span>` };
+  }
+  return { tone: '', html: `<span class="badge" style="background:rgba(139,150,168,0.16);color:var(--text)">${escHtml(v)}</span>` };
+}
+
+function renderXmlFieldBlockHtml(fieldName, rawVal) {
+  const val = String(rawVal == null ? '' : rawVal).trim();
+  const low = fieldName.toLowerCase();
+  if (!val) return '';
+
+  const pj = tryParseJson(val);
+  if (pj.ok) {
+    return `<div class="fmt-section-lbl">${escHtml(fieldName)}</div>` + renderFormattedJsonToolPayload(pj.value, fieldName);
+  }
+  if (looksLikeUnifiedDiff(val)) {
+    return `<div class="fmt-section-lbl">${escHtml(fieldName)}</div>` + renderDiffCard(val, fieldName);
+  }
+  const lnParsed = tryParseLineNumberedOutput(val);
+  if (lnParsed) {
+    return `<div class="fmt-section-lbl">${escHtml(fieldName)}</div>` + renderLineNumberedCard(lnParsed, fieldName);
+  }
+  if (/^(?:entries|event|events|stdout|stderr|bash-input|bash-stdout|bash-stderr|local-command-stdout|command|code|log|diagnostics)$/.test(low)) {
+    return renderCodeCard(val, fieldName);
+  }
+  if (/^(?:summary|task_result|prompt|message|description|note|reason|details|user_request|system-reminder|pasted_content)$/.test(low) || looksLikeMarkdownDoc(val, fieldName) || !val.includes('\n')) {
+    return `<div class="fmt-section-lbl">${escHtml(fieldName)}</div><div class="fmt-quote" style="margin:4px 0">${renderFormattedMarkdown(val)}</div>`;
+  }
+  return renderCodeCard(val, fieldName);
+}
+
+function renderStructuredXmlNodeCard(node) {
+  const lowTag = node.tag.toLowerCase();
+  let tone = '';
+  if (/error|stderr|fail/.test(lowTag)) tone = 'xml-tone-err';
+  else if (/reminder|warn|caveat/.test(lowTag)) tone = 'xml-tone-warn';
+  else if (lowTag === 'bash-input') tone = 'xml-tone-ok';
+
+  let statusBadgeHtml = '';
+  const scalarPills = [];
+  const blockHtmlParts = [];
+
+  // Promote status/state from root attributes, put remaining root attrs in pills
+  (node.attrs || []).forEach(([ak, av]) => {
+    if (!statusBadgeHtml && /^(?:status|state)$/i.test(ak)) {
+      const sb = classifyXmlStatusBadge(av);
+      if (sb) {
+        statusBadgeHtml = sb.html;
+        if (sb.tone && !tone) tone = sb.tone;
+        return;
+      }
+    }
+    if (av !== '') scalarPills.push([ak, av]);
+  });
+
+  if (node.children && node.children.length > 0) {
+    node.children.forEach(ch => {
+      const chLow = ch.tag.toLowerCase();
+      if (ch.children && ch.children.length > 0) {
+        blockHtmlParts.push(renderStructuredXmlNodeCard(ch));
+        return;
+      }
+      const val = String(ch.text == null ? '' : ch.text).trim();
+      (ch.attrs || []).forEach(([ak, av]) => {
+        if (av !== '') scalarPills.push([`${ch.tag}.${ak}`, av]);
+      });
+      if (!statusBadgeHtml && /^(?:status|state)$/.test(chLow) && !val.includes('\n') && val.length <= 36) {
+        const sb = classifyXmlStatusBadge(val);
+        if (sb) {
+          statusBadgeHtml = sb.html;
+          if (sb.tone && !tone) tone = sb.tone;
+          return;
+        }
+      }
+      const isRichSectionField = /^(?:summary|task_result|result|output|stdout|stderr|event|events|entries|content|prompt|message|description|details|body|error|reason|patch|diff|diagnostics)$/.test(chLow);
+      if (!isRichSectionField && !val.includes('\n') && val.length <= 140) {
+        if (val !== '') scalarPills.push([ch.tag, val]);
+      } else {
+        blockHtmlParts.push(renderXmlFieldBlockHtml(ch.tag, val));
+      }
+    });
+  } else {
+    const bodyVal = String(node.text == null ? '' : node.text).trim();
+    // Special structured parser for Claude Code <persisted-output>
+    const persistedM = lowTag === 'persisted-output'
+      ? bodyVal.match(/^Output too large \(([^)]+)\)\.\s*Full output saved to:\s*([^\n]+)\s*(?:\n+Preview \(([^)]+)\):\n([\s\S]*))?$/)
+      : null;
+    if (persistedM) {
+      scalarPills.push(['size', persistedM[1]]);
+      scalarPills.push(['saved_to', persistedM[2].trim()]);
+      if (persistedM[4] && persistedM[4].trim()) {
+        blockHtmlParts.push(renderFormattedPlainToolBodyNoXml(persistedM[4], '', `Preview (${persistedM[3]})`));
+      }
+    } else if (/^(?:bash-input|bash-stdout|bash-stderr|local-command-stdout)$/.test(lowTag)) {
+      blockHtmlParts.push(renderCodeCard(bodyVal, node.tag));
+    } else if (/error/.test(lowTag)) {
+      blockHtmlParts.push(`<div style="color:#ffa198;font-family:var(--mono);font-size:12.2px;white-space:pre-wrap;word-break:break-word">${escHtml(bodyVal)}</div>`);
+    } else if (bodyVal) {
+      const pj = tryParseJson(bodyVal);
+      if (pj.ok) {
+        blockHtmlParts.push(renderFormattedJsonToolPayload(pj.value, node.tag));
+      } else if (looksLikeUnifiedDiff(bodyVal)) {
+        blockHtmlParts.push(renderDiffCard(bodyVal, node.tag));
+      } else {
+        const lnP = tryParseLineNumberedOutput(bodyVal);
+        blockHtmlParts.push(lnP ? renderLineNumberedCard(lnP, node.tag) : renderFormattedMarkdown(bodyVal));
+      }
+    }
+  }
+
+  return `<div class="fmt-xml-card${tone ? ' ' + tone : ''}">` +
+    `<div class="fmt-xml-head">` +
+      `<div style="display:inline-flex;align-items:center;gap:7px;flex-wrap:wrap">` +
+        `<span class="fmt-xml-title">&lt;/&gt; ${escHtml(node.tag)}</span>` +
+        `${statusBadgeHtml}` +
+      `</div>` +
+    `</div>` +
+    `<div class="fmt-xml-body">` +
+      `${renderKeyValuePills(scalarPills)}` +
+      `${blockHtmlParts.join('')}` +
+    `</div>` +
+  `</div>`;
+}
+
+function renderXmlGroupHtml(nodes, rawXml) {
+  if (!nodes || !nodes.length) return '';
+  if (isConfigOrSchemaXml(nodes, rawXml)) {
+    const lbl = nodes.length === 1 ? `xml • <${nodes[0].tag}>` : 'xml';
+    return renderHighlightedXmlCodeCard(rawXml, lbl);
+  }
+  // Group flat sibling field tags (e.g. <path>+<type>+<entries> or <command-message>+<command-name>+<command-args>) into one clean card
+  const allLeaf = nodes.length >= 2 && nodes.every(n =>
+    (!n.children || n.children.length === 0) &&
+    (!AGENT_XML_ENVELOPE_TAGS.has(n.tag.toLowerCase()) || /^(?:command-|bash-|local-command-)/.test(n.tag.toLowerCase()))
+  );
+  const uniqueTags = new Set(nodes.map(n => n.tag.toLowerCase()));
+  if (allLeaf && uniqueTags.size === nodes.length) {
+    let groupTitle = 'structured-xml';
+    const tagList = Array.from(uniqueTags);
+    if (tagList.every(t => t.startsWith('bash-'))) groupTitle = 'bash-turn';
+    else if (tagList.some(t => t.startsWith('command-'))) groupTitle = 'slash-command';
+    else if (uniqueTags.has('path') && uniqueTags.has('entries')) groupTitle = 'directory-read';
+    else groupTitle = nodes.slice(0, 2).map(n => n.tag).join(' + ');
+    const syntheticParent = {
+      tag: groupTitle,
+      attrs: [],
+      children: nodes,
+      text: '',
+      selfClosing: false,
+      hasSelfClosing: false,
+    };
+    return renderStructuredXmlNodeCard(syntheticParent);
+  }
+  return nodes.map(n => renderStructuredXmlNodeCard(n)).join('');
+}
+
+function renderFormattedPlainToolBodyNoXml(rawText, pairedToolName, labelHint) {
+  const text = stripAnsi(rawText);
+  if (!text.trim()) {
+    return '<div class="mono" style="font-size:12px;color:var(--muted)">(empty tool output)</div>';
+  }
+
+  // 1. CLI / Antigravity command exit envelope
+  const agyCmdM = text.match(/^Command exited with code (-?\d+)\.\s*(?:\n+Command output:\n([\s\S]*)|\n+No output from the command\.\s*|\n+([\s\S]*))?$/);
+  if (agyCmdM) {
+    const code = Number(agyCmdM[1]);
+    const inner = agyCmdM[2] != null ? agyCmdM[2] : (agyCmdM[3] || '');
+    const badge = code === 0
+      ? '<span class="badge b-clean">exit 0</span>'
+      : `<span class="badge b-quarantined">exit ${code}</span>`;
+    return `<div style="margin-bottom:6px">${badge}</div>` +
+      (inner.trim() ? renderFormattedPlainToolBody(inner, pairedToolName, 'stdout') : '<div class="mono" style="font-size:12px;color:var(--muted)">No output from command.</div>');
+  }
+
+  // 2. Codex script wrapper ("Script completed\nWall time 0.2 seconds\nOutput:\n...")
+  const codexExecM = text.match(/^Script (completed|failed[^\n]*)\nWall time ([^\n]+)\n(?:Output:\n)?([\s\S]*)$/);
+  if (codexExecM) {
+    const ok = codexExecM[1] === 'completed';
+    const badge = ok
+      ? `<span class="badge b-clean">Script completed</span>`
+      : `<span class="badge b-quarantined">Script ${escHtml(codexExecM[1])}</span>`;
+    const wall = `<span class="fmt-kv-pill"><span class="fmt-kv-k">wall:</span><span class="fmt-kv-v">${escHtml(codexExecM[2])}</span></span>`;
+    const inner = codexExecM[3] || '';
+    return `<div class="fmt-kv-row" style="align-items:center">${badge}${wall}</div>` +
+      (inner.trim() ? renderFormattedPlainToolBody(inner, pairedToolName, 'output') : '');
+  }
+
+  // 3. Nested JSON inside unwrapped block
+  const pj = tryParseJson(text);
+  if (pj.ok) {
+    return renderFormattedJsonToolPayload(pj.value, pairedToolName);
+  }
+
+  // 4. Unified Diff
+  if (looksLikeUnifiedDiff(text)) {
+    return renderDiffCard(text, labelHint || 'diff');
+  }
+
+  // 5. Line-numbered file read output
+  const lnParsed = tryParseLineNumberedOutput(text);
+  if (lnParsed) {
+    return renderLineNumberedCard(lnParsed, labelHint || pairedToolName || 'File');
+  }
+
+  // 6. Markdown document (subagent replies, web search summaries, markdown docs)
+  if (looksLikeMarkdownDoc(text, pairedToolName)) {
+    return renderFormattedMarkdown(text);
+  }
+
+  // 7. Clean terminal / plain output card
+  return renderCodeCard(text, labelHint || pairedToolName || 'output');
+}
+
+function renderFormattedPlainToolBody(rawText, pairedToolName, labelHint) {
+  const text = stripAnsi(rawText);
+  if (!text.trim()) {
+    return '<div class="mono" style="font-size:12px;color:var(--muted)">(empty tool output)</div>';
+  }
+  // Unwrap outer CLI / Codex command exit wrappers first so inner XML/JSON/diff payloads render cleanly
+  const agyCmdM = text.match(/^Command exited with code (-?\d+)\.\s*(?:\n+Command output:\n([\s\S]*)|\n+No output from the command\.\s*|\n+([\s\S]*))?$/);
+  if (agyCmdM) {
+    const code = Number(agyCmdM[1]);
+    const inner = agyCmdM[2] != null ? agyCmdM[2] : (agyCmdM[3] || '');
+    const badge = code === 0
+      ? '<span class="badge b-clean">exit 0</span>'
+      : `<span class="badge b-quarantined">exit ${code}</span>`;
+    return `<div style="margin-bottom:6px">${badge}</div>` +
+      (inner.trim() ? renderFormattedPlainToolBody(inner, pairedToolName, 'stdout') : '<div class="mono" style="font-size:12px;color:var(--muted)">No output from command.</div>');
+  }
+  const codexExecM = text.match(/^Script (completed|failed[^\n]*)\nWall time ([^\n]+)\n(?:Output:\n)?([\s\S]*)$/);
+  if (codexExecM) {
+    const ok = codexExecM[1] === 'completed';
+    const badge = ok
+      ? `<span class="badge b-clean">Script completed</span>`
+      : `<span class="badge b-quarantined">Script ${escHtml(codexExecM[1])}</span>`;
+    const wall = `<span class="fmt-kv-pill"><span class="fmt-kv-k">wall:</span><span class="fmt-kv-v">${escHtml(codexExecM[2])}</span></span>`;
+    const inner = codexExecM[3] || '';
+    return `<div class="fmt-kv-row" style="align-items:center">${badge}${wall}</div>` +
+      (inner.trim() ? renderFormattedPlainToolBody(inner, pairedToolName, 'output') : '');
+  }
+
+  // Check whole-body wrappers before splitting XML so JSON/diffs/line-numbered files containing <tags> stay intact
+  const pj = tryParseJson(text);
+  if (pj.ok) return renderFormattedJsonToolPayload(pj.value, pairedToolName);
+  if (looksLikeUnifiedDiff(text)) return renderDiffCard(text, labelHint || 'diff');
+  const lnWhole = tryParseLineNumberedOutput(text);
+  if (lnWhole) return renderLineNumberedCard(lnWhole, labelHint || pairedToolName || 'File');
+
+  const segs = splitMixedXmlAndTextSegments(text);
+  if (segs.some(s => s.type === 'xml_group')) {
+    return segs.map(seg => {
+      if (seg.type === 'xml_group') return renderXmlGroupHtml(seg.nodes, seg.rawXml);
+      return seg.text.trim() ? renderFormattedPlainToolBodyNoXml(seg.text, pairedToolName, labelHint) : '';
+    }).join('');
+  }
+  return renderFormattedPlainToolBodyNoXml(text, pairedToolName, labelHint);
+}
+
+function renderFormattedRichMessageContent(content, role) {
+  const trimmed = String(content == null ? '' : content).trim();
+  if (!trimmed) return '';
+  const pj = tryParseJson(trimmed);
+  if (pj.ok) return renderJsonCard(pj.value, `${role} JSON`);
+
+  const segs = splitMixedXmlAndTextSegments(content);
+  if (segs.some(s => s.type === 'xml_group')) {
+    return segs.map(seg => {
+      if (seg.type === 'xml_group') return renderXmlGroupHtml(seg.nodes, seg.rawXml);
+      const t = seg.text.trim();
+      if (!t) return '';
+      const subJson = tryParseJson(t);
+      return subJson.ok ? renderJsonCard(subJson.value, `${role} JSON`) : renderFormattedMarkdown(seg.text);
+    }).join('');
+  }
+  return renderFormattedMarkdown(content);
+}
+
+function renderFormattedJsonToolPayload(val, pairedToolName) {
+  // 1. OpenAI Responses / Codex / MCP content-block array: [{type: "input_text"|"output_text"|"text", text: "..."}]
+  if (
+    Array.isArray(val) &&
+    val.length > 0 &&
+    val.every(b => b && typeof b === 'object' && typeof b.text === 'string' && (!b.type || /text/i.test(String(b.type))))
+  ) {
+    return val.map((b, bi) => renderFormattedPlainToolBody(b.text, pairedToolName, val.length > 1 ? `block #${bi + 1}` : '')).join('');
+  }
+
+  // 2. MCP CallToolResult envelope: { content: [{type: "text", text: "..."}], isError?: bool }
+  if (val && typeof val === 'object' && !Array.isArray(val) && Array.isArray(val.content) && val.content.length > 0 && val.content.every(b => b && typeof b.text === 'string')) {
+    const errPill = val.isError ? '<div style="margin-bottom:6px"><span class="badge b-quarantined">Tool Error</span></div>' : '';
+    return errPill + val.content.map(b => renderFormattedPlainToolBody(b.text, pairedToolName, '')).join('');
+  }
+
+  // 3. Todo list JSON output
+  if (isTodoListArray(val)) {
+    return renderTodoListHtml(val);
+  }
+
+  // 4. Structured tool result object containing scalar metadata + multi-line output fields
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    const keys = Object.keys(val);
+    const textKeys = keys.filter(k => typeof val[k] === 'string' && (val[k].includes('\n') || val[k].length > 160));
+    const otherComplexKeys = keys.filter(k => val[k] !== null && typeof val[k] === 'object');
+    if (textKeys.length > 0 && otherComplexKeys.length === 0 && keys.length <= 10) {
+      const scalars = keys
+        .filter(k => !textKeys.includes(k) && val[k] !== '' && val[k] !== null && val[k] !== undefined)
+        .map(k => [k, val[k]]);
+      const blocks = textKeys.map(k => renderFormattedPlainToolBody(val[k], pairedToolName, k));
+      return renderKeyValuePills(scalars) + blocks.join('');
+    }
+  }
+
+  return renderJsonCard(val, pairedToolName ? `${pairedToolName} JSON` : 'JSON');
+}
+
+function renderFormattedToolResult(rawContent, pairedCall) {
+  const pairedName = pairedCall ? pairedCall.name : '';
+  const pj = tryParseJson(rawContent);
+  if (pj.ok) {
+    return renderFormattedJsonToolPayload(pj.value, pairedName);
+  }
+  return renderFormattedPlainToolBody(String(rawContent == null ? '' : rawContent), pairedName, '');
+}
+
+function extractAssistantReasoning(m) {
+  const parts = [];
+  if (m.reasoning_content && String(m.reasoning_content).trim()) {
+    parts.push(String(m.reasoning_content).trim());
+  }
+  let cleanContent = String(m.content == null ? '' : m.content);
+  if (cleanContent.includes('<think>')) {
+    cleanContent = cleanContent.replace(/<think>([\s\S]*?)<\/think>\s*/gi, (_all, inner) => {
+      if (inner && inner.trim()) parts.push(inner.trim());
+      return '';
+    });
+    // Handle truncated unclosed <think> at end of message
+    const openIdx = cleanContent.indexOf('<think>');
+    if (openIdx !== -1) {
+      const tail = cleanContent.slice(openIdx + 7).trim();
+      if (tail) parts.push(tail);
+      cleanContent = cleanContent.slice(0, openIdx).trim();
+    }
+  }
+  return {
+    reasoning: parts.join('\n\n').trim(),
+    content: cleanContent,
+  };
+}
+
+function buildToolCallIndex(msgs) {
+  const map = {};
+  (msgs || []).forEach(m => {
+    (m.tool_calls || []).forEach(tc => {
+      if (tc && tc.id) {
+        const fn = tc.function || {};
+        map[String(tc.id)] = {
+          id: String(tc.id),
+          name: fn.name || 'tool',
+          arguments: fn.arguments,
+        };
+      }
+    });
+  });
+  return map;
+}
+
+function renderRawTurnInnerHtml(m) {
+  let inner = '';
+  if (m.reasoning_content) {
+    inner += `<div style="color:var(--muted);font-size:11px;margin-bottom:2px">REASONING_CONTENT:</div><pre>${esc(m.reasoning_content)}</pre>`;
+  }
+  if (m.content) {
+    inner += `<pre>${esc(m.content)}</pre>`;
+  }
+  if ((m.tool_calls || []).length) {
+    inner += m.tool_calls.map(tc =>
+      `<div style="font-size:11px;color:var(--green);margin-top:4px">TOOL_CALL: <span class="mono">${esc((tc.function||{}).name)} (${esc(tc.id)})</span></div><pre>${esc((tc.function||{}).arguments)}</pre>`
+    ).join('');
+  }
+  if (!inner) {
+    inner = '<div class="mono" style="font-size:11.5px;color:var(--muted)">(empty turn)</div>';
+  }
+  return inner;
+}
+
+function renderFormattedTurnInnerHtml(m) {
+  const role = m.role || 'unknown';
+  if (role === 'tool') {
+    const paired = m.tool_call_id ? activeToolCallById[String(m.tool_call_id)] : null;
+    return renderFormattedToolResult(m.content, paired);
+  }
+
+  let html = '';
+  const { reasoning, content } = extractAssistantReasoning(m);
+  const hasToolCalls = Boolean((m.tool_calls || []).length);
+
+  if (reasoning) {
+    const oneLine = reasoning.replace(/\s+/g, ' ').slice(0, 110);
+    const shouldOpen = (!content.trim() && !hasToolCalls) || reasoning.length <= 500;
+    html += `<details class="fmt-think"${shouldOpen ? ' open' : ''}>` +
+      `<summary>` +
+        `<span>💭 Thinking (${fmtNum(reasoning.length)} chars)</span>` +
+        `<span class="fmt-think-preview">— ${escHtml(oneLine)}${reasoning.length > 110 ? '…' : ''}</span>` +
+      `</summary>` +
+      `<div class="fmt-think-body">${renderFormattedMarkdown(reasoning)}</div>` +
+    `</details>`;
+  }
+
+  if (content && content.trim()) {
+    html += renderFormattedRichMessageContent(content, role);
+  }
+
+  if (hasToolCalls) {
+    html += m.tool_calls.map(tc => renderFormattedToolCall(tc)).join('');
+  }
+
+  if (!html) {
+    html = '<div class="mono" style="font-size:11.5px;color:var(--muted)">(empty turn)</div>';
+  }
+  return html;
+}
+
+function renderSingleTurnCardHtml(m, idx) {
+  const role = m.role || 'unknown';
+  const isFmt = formattedTurnIndices.has(idx);
+  const paired = (role === 'tool' && m.tool_call_id) ? activeToolCallById[String(m.tool_call_id)] : null;
+  const pairedBadge = paired && paired.name
+    ? `<span class="badge" style="text-transform:none;letter-spacing:normal;background:rgba(210,153,34,0.15);color:var(--yellow)">${escHtml(paired.name)}</span>`
+    : (m.name ? `<span class="badge" style="text-transform:none;letter-spacing:normal;background:rgba(210,153,34,0.15);color:var(--yellow)">${escHtml(m.name)}</span>` : '');
+  const tcIdSpan = m.tool_call_id
+    ? `<span class="mono" style="font-weight:400;text-transform:none;letter-spacing:normal;color:var(--muted)">(${escHtml(m.tool_call_id)})</span>`
+    : '';
+  const fmtStateBadge = isFmt
+    ? `<span class="badge" style="text-transform:none;letter-spacing:normal;font-size:10px;padding:1px 6px;background:rgba(188,140,255,0.16);color:#d8beff">Formatted</span>`
+    : '';
+  const inner = isFmt ? renderFormattedTurnInnerHtml(m) : renderRawTurnInnerHtml(m);
+
+  return `<div class="turn turn-role-box-${escHtml(role)}${isFmt ? ' is-formatted' : ''}" id="turn-card-${idx}">` +
+    `<div class="turn-head">` +
+      `<div class="turn-role role-${escHtml(role)}">` +
+        `<span>#${idx + 1} ${escHtml(role)}</span>` +
+        `${pairedBadge}${tcIdSpan}${fmtStateBadge}` +
+      `</div>` +
+      `<div class="turn-actions">` +
+        `<button type="button" class="turn-fmt-btn${isFmt ? ' active' : ''}" onclick="toggleTurnFormat(${idx})" title="${isFmt ? 'Switch back to exact raw text' : 'Render formatted Markdown, pretty JSON, diffs, and tool arguments'}">` +
+          `${isFmt ? '&lt;/&gt; Raw' : '≡ Format'}` +
+        `</button>` +
+      `</div>` +
+    `</div>` +
+    `${inner}` +
+  `</div>`;
+}
+
+function renderAllDrawerTurnsHtml() {
+  return (activeDrawerMsgs || []).map((m, idx) => renderSingleTurnCardHtml(m, idx)).join('');
+}
+
+function updateFormatAllButtonState() {
+  const btn = document.getElementById('dFormatAllBtn');
+  if (!btn) return;
+  const total = (activeDrawerMsgs || []).length;
+  const allFmt = total > 0 && formattedTurnIndices.size >= total;
+  btn.classList.toggle('active', allFmt);
+  if (allFmt) {
+    btn.textContent = '</> Raw All';
+    btn.title = 'Switch all turns back to exact raw text';
+  } else if (formattedTurnIndices.size > 0) {
+    btn.textContent = `Format All (${formattedTurnIndices.size}/${total})`;
+    btn.title = 'Format all remaining turns in this trace';
+  } else {
+    btn.textContent = 'Format All';
+    btn.title = 'Toggle formatted Markdown, JSON, diff, and tool cards across all turns';
+  }
+}
+
+function toggleTurnFormat(idx) {
+  if (idx < 0 || idx >= activeDrawerMsgs.length) return;
+  if (formattedTurnIndices.has(idx)) {
+    formattedTurnIndices.delete(idx);
+    drawerFormatAllActive = false;
+  } else {
+    formattedTurnIndices.add(idx);
+    if (formattedTurnIndices.size >= activeDrawerMsgs.length) {
+      drawerFormatAllActive = true;
+    }
+  }
+  const el = document.getElementById('turn-card-' + idx);
+  if (el) {
+    el.outerHTML = renderSingleTurnCardHtml(activeDrawerMsgs[idx], idx);
+  }
+  updateFormatAllButtonState();
+}
+
+function toggleFormatAllTurns() {
+  const total = (activeDrawerMsgs || []).length;
+  if (!total) return;
+  const allFmt = formattedTurnIndices.size >= total;
+  if (allFmt) {
+    formattedTurnIndices.clear();
+    drawerFormatAllActive = false;
+  } else {
+    for (let i = 0; i < total; i++) formattedTurnIndices.add(i);
+    drawerFormatAllActive = true;
+  }
+  const box = document.getElementById('dTurnsContainer');
+  if (box) {
+    box.innerHTML = renderAllDrawerTurnsHtml();
+  }
+  updateFormatAllButtonState();
+}
+
 async function reloadDrawer() {
   if (!activeSessionId) return;
   const mode = document.getElementById('dMode').value;
@@ -1958,27 +3974,16 @@ async function reloadDrawer() {
   </div>`;
 
   const msgs = mode === 'archive' ? (s.messages || []) : ((data.sft_preview || {}).messages || []);
-  const turnsHtml = msgs.map((m, idx) => {
-    const role = m.role || 'unknown';
-    let inner = '';
-    if (m.reasoning_content) {
-      inner += `<div style="color:var(--muted);font-size:11px;margin-bottom:2px">REASONING_CONTENT:</div><pre>${esc(m.reasoning_content)}</pre>`;
-    }
-    if (m.content) {
-      inner += `<pre>${esc(m.content)}</pre>`;
-    }
-    if ((m.tool_calls || []).length) {
-      inner += m.tool_calls.map(tc =>
-        `<div style="font-size:11px;color:var(--green);margin-top:4px">TOOL_CALL: <span class="mono">${esc((tc.function||{}).name)} (${esc(tc.id)})</span></div><pre>${esc((tc.function||{}).arguments)}</pre>`
-      ).join('');
-    }
-    return `<div class="turn">
-      <div class="turn-role role-${esc(role)}">#${idx + 1} ${esc(role)} ${m.tool_call_id ? `<span class="mono" style="font-weight:400;color:var(--muted)">(${esc(m.tool_call_id)})</span>` : ''}</div>
-      ${inner}
-    </div>`;
-  }).join('');
+  activeDrawerMsgs = msgs;
+  activeToolCallById = buildToolCallIndex(msgs);
+  if (drawerFormatAllActive) {
+    formattedTurnIndices = new Set(msgs.map((_, i) => i));
+  } else {
+    formattedTurnIndices = new Set(Array.from(formattedTurnIndices).filter(i => i >= 0 && i < msgs.length));
+  }
+  updateFormatAllButtonState();
 
-  document.getElementById('dBody').innerHTML = auditHtml + turnsHtml;
+  document.getElementById('dBody').innerHTML = auditHtml + `<div id="dTurnsContainer">${renderAllDrawerTurnsHtml()}</div>`;
 }
 
 function getBuilderFilters() {
