@@ -245,14 +245,19 @@ class PostgresTraceStore:
                 )
             conn.commit()
 
-    def get_llm_config(self, mask_secret: bool = False) -> Dict[str, Any]:
+    def get_llm_config(self, mask_secret: bool = False, conn: Any = None) -> Dict[str, Any]:
         cfg = default_llm_config()
-        with self.connect() as conn:
+        if conn is not None:
             row = conn.execute(
                 "SELECT value FROM worker_config WHERE key = 'llm_config'"
             ).fetchone()
-            if row and isinstance(row["value"], dict):
-                cfg.update(row["value"])
+        else:
+            with self.connect() as _conn:
+                row = _conn.execute(
+                    "SELECT value FROM worker_config WHERE key = 'llm_config'"
+                ).fetchone()
+        if row and isinstance(row["value"], dict):
+            cfg.update(row["value"])
         if str(cfg.get("system_prompt") or "").strip() == LEGACY_JUDGE_SYSTEM_V1:
             cfg["system_prompt"] = JUDGE_SYSTEM
         return mask_llm_config(cfg) if mask_secret else cfg
@@ -308,14 +313,20 @@ class PostgresTraceStore:
             conn.commit()
         return mask_llm_config(cur)
 
-    def get_scan_interval(self, fallback: int = 3600) -> int:
-        with self.connect() as conn:
+    def get_scan_interval(self, fallback: int = 3600, conn: Any = None, *, default_sec: Optional[int] = None) -> int:
+        eff_default = fallback if default_sec is None else default_sec
+        if conn is not None:
             row = conn.execute(
                 "SELECT value FROM worker_config WHERE key = 'scan_interval_sec'"
             ).fetchone()
-            if row and isinstance(row["value"], int) and row["value"] >= 60:
-                return int(row["value"])
-        return fallback
+        else:
+            with self.connect() as _conn:
+                row = _conn.execute(
+                    "SELECT value FROM worker_config WHERE key = 'scan_interval_sec'"
+                ).fetchone()
+        if row and isinstance(row["value"], int) and row["value"] >= 60:
+            return int(row["value"])
+        return eff_default
 
     def set_scan_interval(self, interval_sec: int) -> int:
         clamped = max(60, min(86400 * 7, int(interval_sec)))
@@ -1500,8 +1511,8 @@ class PostgresTraceStore:
                 """
             ).fetchall()
 
-            scan_interval = self.get_scan_interval()
-            llm_cfg = self.get_llm_config(mask_secret=True)
+            scan_interval = self.get_scan_interval(conn=conn)
+            llm_cfg = self.get_llm_config(mask_secret=True, conn=conn)
             by_task = conn.execute(
                 """
                 SELECT task_type, COUNT(*) AS count

@@ -649,22 +649,31 @@ def prepare_portable_record(
     system_prompt: Optional[str] = None,
     tool_mode: str = "native",
     stats: Optional[Counter] = None,
+    fast_preview: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Convert one stored PostgreSQL session row into a validated `opencode-sft/v2` record.
     Returns (record_or_None, error_reasons)."""
     stats = stats if stats is not None else Counter()
     limits = ExportLimits(student_context=student_context)
 
-    # Extra defense-in-depth scrub pass during export
-    fw = SessionPrivacyFirewall(
-        session_id=str(session_row.get("id") or ""),
-        cwd=session_row.get("cwd"),
-    )
-    raw_messages = json.loads(json.dumps(session_row.get("messages") or []))
+    if fast_preview:
+        # `session_row` loaded from PostgreSQL was already scrubbed by `SessionPrivacyFirewall`
+        # prior to storage; avoid redundant deep JSON round-trips and regex/Faker passes for UI previews.
+        fw = None
+        raw_messages = [dict(m) for m in (session_row.get("messages") or []) if isinstance(m, dict)]
+    else:
+        # Extra defense-in-depth scrub pass during export
+        fw = SessionPrivacyFirewall(
+            session_id=str(session_row.get("id") or ""),
+            cwd=session_row.get("cwd"),
+        )
+        raw_messages = json.loads(json.dumps(session_row.get("messages") or []))
+
     messages, outcomes = normalize_call_result_pairing(raw_messages)
     if tool_mode == "unified":
         messages = unify_tool_vocabulary(messages, stats=stats)
-    messages = fw.scrub_messages(messages)
+    if fw is not None:
+        messages = fw.scrub_messages(messages)
     messages = apply_reasoning_mode(messages, reasoning_mode)
 
     # Replace/inject concise portable system prompt
@@ -688,9 +697,19 @@ def prepare_portable_record(
         f"{session_row.get('agent')}:{session_row.get('raw_session_id')}".encode("utf-8")
     ).hexdigest()
 
-    payload_chars = len(json.dumps(messages, ensure_ascii=False)) + len(json.dumps(tools, ensure_ascii=False))
+    if fast_preview:
+        msg_chars = 0
+        for m in messages:
+            msg_chars += len(m.get("content") or "") + len(m.get("reasoning_content") or "") + 32
+            for tc in m.get("tool_calls") or ():
+                fn = tc.get("function") or {}
+                msg_chars += len(fn.get("name") or "") + len(fn.get("arguments") or "") + 40
+        payload_chars = msg_chars + len(json.dumps(tools, ensure_ascii=False))
+        safe_project = str(session_row.get("project") or "")[:80]
+    else:
+        payload_chars = len(json.dumps(messages, ensure_ascii=False)) + len(json.dumps(tools, ensure_ascii=False))
+        safe_project = fw.scrub_text(str(session_row.get("project") or ""))[:80]
     payload_tokens = payload_chars // 4
-    safe_project = fw.scrub_text(str(session_row.get("project") or ""))[:80]
 
     record = {
         "schema_version": PORTABLE_SCHEMA_VERSION,
@@ -724,10 +743,11 @@ def prepare_portable_record(
     }
 
     errors = validate_record(record)
-    serialized = json.dumps(record, ensure_ascii=False)
-    leaks = verify_zero_leaks(serialized)
-    if leaks:
-        errors.extend(f"privacy_leak:{lk}" for lk in leaks)
+    if not fast_preview:
+        serialized = json.dumps(record, ensure_ascii=False)
+        leaks = verify_zero_leaks(serialized)
+        if leaks:
+            errors.extend(f"privacy_leak:{lk}" for lk in leaks)
 
     if errors:
         return None, errors

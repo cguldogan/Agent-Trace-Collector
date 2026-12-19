@@ -2285,6 +2285,201 @@ class CollectorTestSuite(unittest.TestCase):
             proc = subprocess.run([node_bin, "-e", js_verify], capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
+    def test_lazy_session_views_gzip_and_progressive_drawer(self) -> None:
+        import gzip as gz_mod
+        import shutil
+        import socket
+        import subprocess
+        import threading
+        from src.db import PostgresTraceStore
+        from src.server import DualProtocolHTTPServer, create_handler
+
+        big_content = "line of code = 42;\n" * 160
+        sample_row = {
+            "id": "claude-code:opt-1",
+            "agent": "claude-code",
+            "raw_session_id": "opt-1",
+            "is_subagent": False,
+            "cwd": "/workspace/project",
+            "project": "demo-repo",
+            "title": "Optimize drawer",
+            "primary_model": "claude-opus-4-6",
+            "has_verification": True,
+            "outcome": "completed",
+            "heuristic_score": 5,
+            "effective_score": 5,
+            "tool_definitions": [],
+            "messages": [
+                {"role": "user", "content": "Read file and fix bug"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Inspecting target file.",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "tc_1",
+                            "type": "function",
+                            "function": {"name": "Read", "arguments": json.dumps({"file_path": "app.py"})},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "tc_1", "content": big_content},
+                {"role": "assistant", "content": "Fixed and verified."},
+            ],
+            "metadata": {},
+        }
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            train_p = Path(tmpd) / "train.jsonl"
+            raw_train_bytes = (json.dumps({"messages": sample_row["messages"]}) + "\n").encode("utf-8") * 5
+            train_p.write_bytes(raw_train_bytes)
+
+            class _FakeStore:
+                def get_session(self, sid: str) -> Any:
+                    return dict(sample_row) if sid == "claude-code:opt-1" else None
+
+                def get_export_run(self, run_id: int) -> Any:
+                    return {"id": 1, "name": "opt-ds", "output_dir": tmpd} if run_id == 1 else None
+
+            class _NoBindServer(DualProtocolHTTPServer):
+                def server_bind(self) -> None:
+                    self.server_name = "localhost"
+                    self.server_port = 8430
+
+                def server_activate(self) -> None:
+                    pass
+
+            handler_cls = create_handler(_FakeStore())  # type: ignore[arg-type]
+            handler_cls.log_message = lambda self, fmt, *a: None  # type: ignore[assignment]
+            srv = _NoBindServer(("127.0.0.1", 8430), handler_cls, ssl_context=None)
+
+            def _raw_get(path_qs: str, accept_enc: str = "gzip") -> tuple[str, bytes]:
+                c_sock, s_sock = socket.socketpair()
+                th = threading.Thread(target=srv.process_request_thread, args=(s_sock, ("127.0.0.1", 51000)))
+                th.start()
+                req = (
+                    f"GET {path_qs} HTTP/1.1\r\n"
+                    f"Host: localhost\r\n"
+                    f"Accept-Encoding: {accept_enc}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("utf-8")
+                c_sock.sendall(req)
+                buf = b""
+                while True:
+                    chunk = c_sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                c_sock.close()
+                th.join(timeout=5)
+                hdr_bytes, body_bytes = buf.split(b"\r\n\r\n", 1)
+                return hdr_bytes.decode("latin1"), body_bytes
+
+            # 1. ?view=archive with gzip -> compressed, skips sft_preview
+            h_arch, b_arch = _raw_get("/api/sessions/claude-code%3Aopt-1?view=archive", "gzip, deflate")
+            self.assertIn("Content-Encoding: gzip", h_arch)
+            d_arch = json.loads(gz_mod.decompress(b_arch).decode("utf-8"))
+            self.assertIsNone(d_arch["sft_preview"])
+            self.assertEqual(len(d_arch["session"]["messages"]), 4)
+
+            # 2. ?view=sft with gzip -> compressed, omits duplicate session.messages, unifies tools
+            h_sft, b_sft = _raw_get("/api/sessions/claude-code%3Aopt-1?view=sft&reasoning=inline&tool_mode=unified", "gzip")
+            self.assertIn("Content-Encoding: gzip", h_sft)
+            d_sft = json.loads(gz_mod.decompress(b_sft).decode("utf-8"))
+            self.assertTrue(d_sft["session"].get("messages_omitted"))
+            self.assertEqual(d_sft["session"]["messages"], [])
+            self.assertIsNotNone(d_sft["sft_preview"])
+            self.assertEqual(d_sft["sft_preview"]["messages"][2]["tool_calls"][0]["function"]["name"], "read_file")
+
+            # 3. Default (view omitted) with gzip;q=0 -> uncompressed & backward-compatible (both present)
+            h_both, b_both = _raw_get("/api/sessions/claude-code%3Aopt-1", "gzip;q=0")
+            self.assertNotIn("Content-Encoding: gzip", h_both)
+            d_both = json.loads(b_both.decode("utf-8"))
+            self.assertEqual(len(d_both["session"]["messages"]), 4)
+            self.assertIsNotNone(d_both["sft_preview"])
+
+            # 4. /download binary attachment must NOT be auto-gzipped even when Accept-Encoding: gzip is sent
+            h_dl, b_dl = _raw_get("/api/exports/1/download?file=train", "gzip")
+            self.assertNotIn("Content-Encoding: gzip", h_dl)
+            self.assertEqual(b_dl, raw_train_bytes)
+            srv.server_close()
+
+        # 5. Single-connection reuse inside PostgresTraceStore.get_dashboard_stats()
+        class _FakeCursorResult:
+            def __init__(self, one: Any = None, many: Any = None):
+                self._one = one
+                self._many = many if many is not None else []
+
+            def fetchone(self) -> Any:
+                return self._one
+
+            def fetchall(self) -> Any:
+                return self._many
+
+        class _FakeConn:
+            def __enter__(self) -> "_FakeConn":
+                return self
+
+            def __exit__(self, *a: Any) -> None:
+                pass
+
+            def execute(self, sql: str, params: Any = None) -> _FakeCursorResult:
+                if "scan_interval_sec" in sql:
+                    return _FakeCursorResult(one={"value": 1800})
+                if "llm_config" in sql:
+                    return _FakeCursorResult(one={"value": {"enabled": True, "model": "GLM-5.3"}})
+                if "COUNT(*) AS c" in sql:
+                    return _FakeCursorResult(one={"c": 0})
+                if "COUNT(*) AS total_sessions" in sql:
+                    return _FakeCursorResult(one={"total_sessions": 10})
+                if "worker_heartbeats" in sql:
+                    return _FakeCursorResult(one={"mode": "idle", "active_items": []})
+                return _FakeCursorResult(many=[])
+
+        conn_opens = {"n": 0}
+        ps = PostgresTraceStore.__new__(PostgresTraceStore)
+
+        def _counted_connect(autocommit: bool = False) -> _FakeConn:
+            conn_opens["n"] += 1
+            return _FakeConn()
+
+        ps.connect = _counted_connect  # type: ignore[method-assign]
+        st_out = ps.get_dashboard_stats()
+        self.assertEqual(conn_opens["n"], 1)
+        self.assertEqual(st_out["scan_interval_sec"], 1800)
+
+        # 6. Progressive 500-turn drawer windowing in dashboard.html
+        node_bin = shutil.which("node")
+        if node_bin:
+            dash_path = Path(__file__).resolve().parent.parent / "src" / "dashboard.html"
+            js_prog = (
+                'const fs=require("fs"),vm=require("vm");'
+                f'const h=fs.readFileSync({json.dumps(str(dash_path))},"utf8");'
+                'const js=h.match(/<script>([\\s\\S]*?)<\\/script>/)[1];'
+                'const els={};'
+                'const sb={console,setTimeout:()=>1,clearTimeout:()=>{},encodeURIComponent,decodeURIComponent,URLSearchParams,'
+                'Option:function(){},navigator:{},localStorage:{getItem:()=>"",setItem:()=>{}},'
+                'window:{innerWidth:1280,location:{protocol:"http:",host:"127.0.0.1:8430",pathname:"/",search:"",origin:"http://127.0.0.1:8430"},isSecureContext:false},'
+                'fetch:async()=>({ok:true,json:async()=>({})}),'
+                'document:{visibilityState:"visible",body:{style:{},appendChild:()=>{},removeChild:()=>{}},activeElement:null,'
+                'addEventListener:()=>{},querySelectorAll:()=>[],querySelector:()=>({innerHTML:""}),'
+                'createElement:()=>{let t="";return{set textContent(v){t=String(v||"");},get innerHTML(){return t.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");},style:{},setAttribute:()=>{},select:()=>{}};},'
+                'getElementById:(id)=>els[id]||(els[id]={id,innerHTML:"",textContent:"",value:"archive",scrollTop:0,scrollHeight:1000,clientHeight:500,'
+                'insertAdjacentHTML(pos,s){this.innerHTML+=s;},remove(){},addEventListener(){},'
+                'classList:{add(){},remove(){},toggle(){},contains(){return false;}},options:[],add:()=>{},style:{}})}};'
+                'vm.createContext(sb);vm.runInContext(js,sb);'
+                'vm.runInContext("activeDrawerMsgs=Array.from({length:500},(_,i)=>({role:i%2?\\"assistant\\":\\"user\\",content:\\"turn \\"+i}));renderedTurnStart=0;renderedTurnLimit=DRAWER_INITIAL_TURNS;",sb);'
+                'const initHtml=vm.runInContext("renderAllDrawerTurnsHtml()",sb);'
+                'const initCards=(initHtml.match(/id="turn-card-/g)||[]).length;'
+                'if(initCards!==120||!initHtml.includes("dTurnsMoreBar"))process.exit(10);'
+                'vm.runInContext("jumpToDrawerEnd()",sb);'
+                'const tailHtml=vm.runInContext("renderAllDrawerTurnsHtml()",sb);'
+                'const tailCards=(tailHtml.match(/id="turn-card-/g)||[]).length;'
+                'if(tailCards!==150||!tailHtml.includes("dTurnsPrevBar")||!tailHtml.includes("turn-card-499"))process.exit(11);'
+            )
+            proc2 = subprocess.run([node_bin, "-e", js_prog], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc2.returncode, 0, msg=proc2.stderr or proc2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

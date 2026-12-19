@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hmac
 import json
 import logging
@@ -37,6 +38,42 @@ SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 CHANGELOG_PATH = os.path.join(APP_DIR, "changelog.json")
 _REMOTE_CHANGELOG_LOCK = threading.Lock()
 _REMOTE_CHANGELOG_CACHE: Dict[str, Any] = {"fetched_at": 0.0, "data": None}
+_DASHBOARD_CACHE_LOCK = threading.Lock()
+_DASHBOARD_CACHE: Dict[str, Any] = {"sig": None, "raw": b"", "gz": b""}
+
+
+def _accepts_gzip(accept_encoding: Optional[str]) -> bool:
+    if not accept_encoding:
+        return False
+    for part in accept_encoding.lower().split(","):
+        tokens = [t.strip() for t in part.split(";")]
+        if not tokens or tokens[0] != "gzip":
+            continue
+        q_val = 1.0
+        for param in tokens[1:]:
+            if param.startswith("q="):
+                try:
+                    q_val = float(param[2:].strip())
+                except ValueError:
+                    q_val = 1.0
+        return q_val > 0.0
+    return False
+
+
+def _get_dashboard_html_cached(html_path: str) -> tuple[bytes, bytes]:
+    st = os.stat(html_path)
+    sig = (st.st_mtime_ns, st.st_size)
+    with _DASHBOARD_CACHE_LOCK:
+        if _DASHBOARD_CACHE["sig"] == sig:
+            return _DASHBOARD_CACHE["raw"], _DASHBOARD_CACHE["gz"]
+    with open(html_path, "rb") as fh:
+        raw = fh.read()
+    gz = gzip.compress(raw, compresslevel=5)
+    with _DASHBOARD_CACHE_LOCK:
+        _DASHBOARD_CACHE["sig"] = sig
+        _DASHBOARD_CACHE["raw"] = raw
+        _DASHBOARD_CACHE["gz"] = gz
+    return raw, gz
 
 
 def _resolve_remote_urls() -> tuple[str, str]:
@@ -349,11 +386,21 @@ def create_handler(store: PostgresTraceStore):
         protocol_version = "HTTP/1.1"
 
         def _send(self, code: int, body: bytes, ctype: str = "application/json", extra_headers: Dict[str, str] | None = None) -> None:
+            headers = dict(extra_headers) if extra_headers else {}
+            has_content_encoding = any(k.lower() == "content-encoding" for k in headers)
+            ctype_low = (ctype or "").lower()
+            compressible = ctype_low.startswith(("application/json", "text/html", "text/plain"))
+            if not has_content_encoding and compressible and len(body) >= 1024:
+                if not any(k.lower() == "vary" for k in headers):
+                    headers["Vary"] = "Accept-Encoding"
+                if _accepts_gzip(self.headers.get("Accept-Encoding")):
+                    body = gzip.compress(body, compresslevel=5)
+                    headers["Content-Encoding"] = "gzip"
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            for hk, hv in (extra_headers or {}).items():
+            for hk, hv in headers.items():
                 self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(body)
@@ -369,8 +416,21 @@ def create_handler(store: PostgresTraceStore):
             try:
                 if path in ("/", "/index.html"):
                     html_path = os.path.join(APP_DIR, "dashboard.html")
-                    with open(html_path, "rb") as fh:
-                        self._send(200, fh.read(), "text/html; charset=utf-8")
+                    raw_html, gz_html = _get_dashboard_html_cached(html_path)
+                    if _accepts_gzip(self.headers.get("Accept-Encoding")):
+                        self._send(
+                            200,
+                            gz_html,
+                            "text/html; charset=utf-8",
+                            {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+                        )
+                    else:
+                        self._send(
+                            200,
+                            raw_html,
+                            "text/html; charset=utf-8",
+                            {"Vary": "Accept-Encoding"},
+                        )
                     return
 
                 if path == "/healthz":
@@ -445,14 +505,40 @@ def create_handler(store: PostgresTraceStore):
                     if not row:
                         self._send_json(404, {"error": "session not found"})
                         return
+                    view = (qs.get("view") or ["both"])[0].strip().lower()
+                    if view == "archive":
+                        self._send_json(200, {
+                            "session": row,
+                            "sft_preview": None,
+                            "sft_validation_errors": [],
+                        })
+                        return
                     reasoning = (qs.get("reasoning") or ["inline"])[0]
                     tool_mode = (qs.get("tool_mode") or ["native"])[0]
                     if tool_mode not in ("native", "unified"):
                         tool_mode = "native"
+                    if view == "sft":
+                        sft_preview, sft_errors = prepare_portable_record(
+                            row,
+                            reasoning_mode=reasoning,
+                            tool_mode=tool_mode,
+                            fast_preview=True,
+                        )
+                        if sft_preview is not None:
+                            lean_session = {**row, "messages": [], "tool_definitions": [], "messages_omitted": True}
+                        else:
+                            lean_session = row
+                        self._send_json(200, {
+                            "session": lean_session,
+                            "sft_preview": sft_preview,
+                            "sft_validation_errors": sft_errors,
+                        })
+                        return
                     sft_preview, sft_errors = prepare_portable_record(
                         row,
                         reasoning_mode=reasoning,
                         tool_mode=tool_mode,
+                        fast_preview=False,
                     )
                     self._send_json(200, {
                         "session": row,

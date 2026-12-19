@@ -1,7 +1,29 @@
 {
-  "version": "1.7.0",
-  "released_at": "2026-12-17",
+  "version": "1.7.1",
+  "released_at": "2026-12-19",
   "releases": [
+    {
+      "version": "1.7.1",
+      "date": "2026-12-19",
+      "title": "Marathon Trace Drawer Speedup, Progressive Turn Windowing & HTTP Gzip",
+      "highlights": [
+        {
+          "tag": "Perf",
+          "title": "50–80x Faster Marathon Trace Opens (?view=archive & fast_preview)",
+          "desc": "Skips redundant SFT re-scrubbing and duplicate transcript serialization when inspecting traces, cutting 3k–9k turn drawer opens from 3.8–8.5s down to 50–180ms."
+        },
+        {
+          "tag": "UI",
+          "title": "Progressive Turn Windowing & Jump-to-End for 9,000+ Turn Sessions",
+          "desc": "Mounts the initial 120 turns in <10ms with content-visibility: auto, passive auto-scroll batching (+150 turns), <15ms Format All toggling, and instant Jump to End."
+        },
+        {
+          "tag": "Network",
+          "title": "HTTP Gzip Compression & Single-Connection Stats (~86% Less Polling Traffic)",
+          "desc": "Compresses JSON/HTML responses >=1 KB (209 KB -> 30 KB per auto-poll, 14.7 MB -> 1.88 MB on large traces), caches pre-gzipped dashboard.html, and reuses 1 DB connection in /api/stats."
+        }
+      ]
+    },
     {
       "version": "1.7.0",
       "date": "2026-12-17",

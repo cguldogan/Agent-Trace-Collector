@@ -326,6 +326,8 @@
     padding: 10px 12px;
     margin-bottom: 10px;
     background: var(--panel-2);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 110px;
     transition: border-color 0.14s ease, background 0.14s ease;
   }
   .turn.is-formatted {
@@ -556,6 +558,7 @@
   }
   .fmt-gutter-table {
     width: 100%;
+    table-layout: fixed;
     border-collapse: collapse;
     font-family: var(--mono);
     font-size: 12px;
@@ -565,7 +568,7 @@
   .fmt-gutter-table tr:first-child td { padding-top: 6px; }
   .fmt-gutter-table tr:last-child td { padding-bottom: 6px; }
   .fmt-gutter-table td.fmt-ln {
-    width: 1%;
+    width: 52px;
     white-space: nowrap;
     text-align: right;
     color: #566378;
@@ -2102,28 +2105,80 @@ async function loadSessions(offset) {
 
 function pageSessions(dir) { loadSessions(currentOffset + dir * PAGE_LIMIT); }
 
+const DRAWER_INITIAL_TURNS = 120;
+const DRAWER_BATCH_TURNS = 150;
 let activeDrawerMsgs = [];
 let activeToolCallById = {};
 let formattedTurnIndices = new Set();
 let drawerFormatAllActive = false;
+let renderedTurnStart = 0;
+let renderedTurnLimit = DRAWER_INITIAL_TURNS;
+let drawerFetchController = null;
+let drawerScrollListenerAttached = false;
+let drawerScrollLoadScheduled = false;
+
+function ensureDrawerScrollListener() {
+  if (drawerScrollListenerAttached) return;
+  const bodyEl = typeof document !== 'undefined' && document.getElementById('dBody');
+  if (!bodyEl || typeof bodyEl.addEventListener !== 'function') return;
+  drawerScrollListenerAttached = true;
+  bodyEl.addEventListener('scroll', () => {
+    if (drawerScrollLoadScheduled) return;
+    const total = (activeDrawerMsgs || []).length;
+    if (!total) return;
+    const { end } = getDrawerRenderBounds(total);
+    if (end >= total) return;
+    const distFromBottom = bodyEl.scrollHeight - (bodyEl.scrollTop + bodyEl.clientHeight);
+    if (distFromBottom <= 450) {
+      drawerScrollLoadScheduled = true;
+      const run = () => {
+        drawerScrollLoadScheduled = false;
+        const curTotal = (activeDrawerMsgs || []).length;
+        if (!curTotal) return;
+        const curBounds = getDrawerRenderBounds(curTotal);
+        if (curBounds.end < curTotal) {
+          const curDist = bodyEl.scrollHeight - (bodyEl.scrollTop + bodyEl.clientHeight);
+          if (curDist <= 450) {
+            loadMoreDrawerTurns(DRAWER_BATCH_TURNS);
+          }
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+      else run();
+    }
+  }, { passive: true });
+}
+
+ensureDrawerScrollListener();
 
 async function openSession(encodedId) {
   if (activeSessionId !== encodedId) {
     formattedTurnIndices = new Set();
     drawerFormatAllActive = false;
+    renderedTurnStart = 0;
+    renderedTurnLimit = DRAWER_INITIAL_TURNS;
+    const bodyEl = document.getElementById('dBody');
+    if (bodyEl) bodyEl.scrollTop = 0;
   }
   activeSessionId = encodedId;
+  ensureDrawerScrollListener();
   document.getElementById('drawerBackdrop').classList.remove('hidden');
   document.body.style.overflow = 'hidden';
   await reloadDrawer();
 }
 
 function closeDrawer() {
+  if (drawerFetchController) {
+    try { drawerFetchController.abort(); } catch (_e) {}
+    drawerFetchController = null;
+  }
   document.getElementById('drawerBackdrop').classList.add('hidden');
   document.body.style.overflow = '';
   activeSessionId = null;
   activeDrawerMsgs = [];
   activeToolCallById = {};
+  renderedTurnStart = 0;
+  renderedTurnLimit = DRAWER_INITIAL_TURNS;
 }
 
 document.addEventListener('keydown', e => {
@@ -3861,8 +3916,165 @@ function renderSingleTurnCardHtml(m, idx) {
   `</div>`;
 }
 
+function getDrawerRenderBounds(total) {
+  if (total <= 0) return { start: 0, end: 0 };
+  let start = renderedTurnStart;
+  if (start >= total) {
+    start = Math.max(0, total - DRAWER_INITIAL_TURNS);
+  }
+  start = Math.max(0, start);
+  const minEnd = Math.min(total, start + DRAWER_INITIAL_TURNS);
+  const end = Math.min(total, Math.max(minEnd, renderedTurnLimit));
+  return { start, end };
+}
+
+function renderDrawerPrevBarHtml(start, end, total) {
+  const step = Math.min(DRAWER_BATCH_TURNS, start);
+  return `<div id="dTurnsPrevBar" class="card" style="margin-bottom:10px;padding:10px 13px;background:#0d121a;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">` +
+    `<div style="font-size:12.5px;color:var(--muted)">Showing turns <strong style="color:var(--text)">${fmtNum(start + 1)}–${fmtNum(end)}</strong> of <strong style="color:var(--text)">${fmtNum(total)}</strong></div>` +
+    `<div style="display:flex;gap:8px;flex-wrap:wrap">` +
+      `<button type="button" onclick="loadEarlierDrawerTurns(DRAWER_BATCH_TURNS)" style="border-color:var(--accent);color:var(--accent)">Load Earlier +${fmtNum(step)}</button>` +
+      `<button type="button" onclick="showDrawerTurnsFromStart()">Show From #1</button>` +
+    `</div>` +
+  `</div>`;
+}
+
+function renderDrawerMoreBarHtml(start, end, total) {
+  const remaining = Math.max(0, total - end);
+  const step = Math.min(DRAWER_BATCH_TURNS, remaining);
+  return `<div id="dTurnsMoreBar" class="card" style="margin-top:4px;margin-bottom:10px;padding:10px 13px;background:#0d121a;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">` +
+    `<div style="font-size:12.5px;color:var(--muted)">Showing <strong style="color:var(--text)">${fmtNum(start + 1)}–${fmtNum(end)}</strong> of <strong style="color:var(--text)">${fmtNum(total)}</strong> turns</div>` +
+    `<div style="display:flex;gap:8px;flex-wrap:wrap">` +
+      `<button type="button" class="primary" onclick="loadMoreDrawerTurns(DRAWER_BATCH_TURNS)">Load +${fmtNum(step)} More</button>` +
+      `<button type="button" onclick="loadMoreDrawerTurns(${total})">Render All (${fmtNum(total)})</button>` +
+      `<button type="button" onclick="jumpToDrawerEnd()" style="border-color:var(--purple);color:var(--purple)">Jump to End</button>` +
+    `</div>` +
+  `</div>`;
+}
+
 function renderAllDrawerTurnsHtml() {
-  return (activeDrawerMsgs || []).map((m, idx) => renderSingleTurnCardHtml(m, idx)).join('');
+  const msgs = activeDrawerMsgs || [];
+  const total = msgs.length;
+  if (!total) return '<div id="dTurnsList"></div>';
+  const { start, end } = getDrawerRenderBounds(total);
+  const parts = [];
+  for (let i = start; i < end; i++) {
+    parts.push(renderSingleTurnCardHtml(msgs[i], i));
+  }
+  const prevBar = start > 0 ? renderDrawerPrevBarHtml(start, end, total) : '';
+  const moreBar = end < total ? renderDrawerMoreBarHtml(start, end, total) : '';
+  return `${prevBar}<div id="dTurnsList">${parts.join('')}</div>${moreBar}`;
+}
+
+function loadMoreDrawerTurns(count) {
+  const msgs = activeDrawerMsgs || [];
+  const total = msgs.length;
+  if (!total) return;
+  const { start, end } = getDrawerRenderBounds(total);
+  if (end >= total) return;
+  const delta = Math.max(1, Number(count || DRAWER_BATCH_TURNS));
+  const nextEnd = Math.min(total, end + delta);
+  renderedTurnStart = start;
+  renderedTurnLimit = nextEnd;
+
+  const listEl = typeof document !== 'undefined' && document.getElementById('dTurnsList');
+  if (listEl) {
+    const parts = [];
+    for (let i = end; i < nextEnd; i++) {
+      parts.push(renderSingleTurnCardHtml(msgs[i], i));
+    }
+    if (parts.length) {
+      listEl.insertAdjacentHTML('beforeend', parts.join(''));
+    }
+    const prevBar = document.getElementById('dTurnsPrevBar');
+    if (prevBar) {
+      if (start > 0) prevBar.outerHTML = renderDrawerPrevBarHtml(start, nextEnd, total);
+      else prevBar.remove();
+    }
+    const moreBar = document.getElementById('dTurnsMoreBar');
+    if (nextEnd < total) {
+      if (moreBar) moreBar.outerHTML = renderDrawerMoreBarHtml(start, nextEnd, total);
+      else listEl.insertAdjacentHTML('afterend', renderDrawerMoreBarHtml(start, nextEnd, total));
+    } else if (moreBar) {
+      moreBar.remove();
+    }
+  } else {
+    const box = typeof document !== 'undefined' && document.getElementById('dTurnsContainer');
+    if (box) box.innerHTML = renderAllDrawerTurnsHtml();
+  }
+}
+
+function loadEarlierDrawerTurns(count) {
+  const msgs = activeDrawerMsgs || [];
+  const total = msgs.length;
+  if (!total) return;
+  const { start, end } = getDrawerRenderBounds(total);
+  if (start <= 0) return;
+  const delta = Math.max(1, Number(count || DRAWER_BATCH_TURNS));
+  const nextStart = Math.max(0, start - delta);
+  renderedTurnStart = nextStart;
+  renderedTurnLimit = end;
+
+  const listEl = typeof document !== 'undefined' && document.getElementById('dTurnsList');
+  const bodyEl = typeof document !== 'undefined' && document.getElementById('dBody');
+  if (listEl) {
+    const prevScrollHeight = bodyEl ? bodyEl.scrollHeight : 0;
+    const prevScrollTop = bodyEl ? bodyEl.scrollTop : 0;
+    const parts = [];
+    for (let i = nextStart; i < start; i++) {
+      parts.push(renderSingleTurnCardHtml(msgs[i], i));
+    }
+    if (parts.length) {
+      listEl.insertAdjacentHTML('afterbegin', parts.join(''));
+    }
+    const prevBar = document.getElementById('dTurnsPrevBar');
+    if (nextStart > 0) {
+      if (prevBar) prevBar.outerHTML = renderDrawerPrevBarHtml(nextStart, end, total);
+      else listEl.insertAdjacentHTML('beforebegin', renderDrawerPrevBarHtml(nextStart, end, total));
+    } else if (prevBar) {
+      prevBar.remove();
+    }
+    if (bodyEl) {
+      const addedHeight = bodyEl.scrollHeight - prevScrollHeight;
+      if (addedHeight > 0) bodyEl.scrollTop = prevScrollTop + addedHeight;
+    }
+  } else {
+    const box = typeof document !== 'undefined' && document.getElementById('dTurnsContainer');
+    if (box) box.innerHTML = renderAllDrawerTurnsHtml();
+  }
+}
+
+function showDrawerTurnsFromStart() {
+  const msgs = activeDrawerMsgs || [];
+  const total = msgs.length;
+  renderedTurnStart = 0;
+  renderedTurnLimit = Math.min(total, DRAWER_INITIAL_TURNS);
+  const box = typeof document !== 'undefined' && document.getElementById('dTurnsContainer');
+  if (box) {
+    box.innerHTML = renderAllDrawerTurnsHtml();
+  }
+  const bodyEl = typeof document !== 'undefined' && document.getElementById('dBody');
+  if (bodyEl) bodyEl.scrollTop = 0;
+}
+
+function jumpToDrawerEnd() {
+  const msgs = activeDrawerMsgs || [];
+  const total = msgs.length;
+  if (!total) return;
+  if (total > 400) {
+    renderedTurnStart = Math.max(0, total - DRAWER_BATCH_TURNS);
+    renderedTurnLimit = total;
+    const box = typeof document !== 'undefined' && document.getElementById('dTurnsContainer');
+    if (box) {
+      box.innerHTML = renderAllDrawerTurnsHtml();
+    }
+  } else {
+    loadMoreDrawerTurns(total);
+  }
+  const bodyEl = typeof document !== 'undefined' && document.getElementById('dBody');
+  if (bodyEl) {
+    bodyEl.scrollTop = bodyEl.scrollHeight;
+  }
 }
 
 function updateFormatAllButtonState() {
@@ -3921,11 +4133,31 @@ function toggleFormatAllTurns() {
 
 async function reloadDrawer() {
   if (!activeSessionId) return;
+  if (drawerFetchController) {
+    try { drawerFetchController.abort(); } catch (_e) {}
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  drawerFetchController = controller;
+  const reqSessionId = activeSessionId;
+
   const mode = document.getElementById('dMode').value;
   const reasoning = mode === 'drop' ? 'drop' : 'inline';
   const toolMode = mode === 'unified' ? 'unified' : 'native';
-  const r = await fetch(`/api/sessions/${activeSessionId}?reasoning=${reasoning}&tool_mode=${toolMode}`);
-  const data = await r.json();
+  const url = mode === 'archive'
+    ? `/api/sessions/${reqSessionId}?view=archive`
+    : `/api/sessions/${reqSessionId}?view=sft&reasoning=${reasoning}&tool_mode=${toolMode}`;
+
+  let data;
+  try {
+    const r = await fetch(url, controller ? { signal: controller.signal } : undefined);
+    data = await r.json();
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    throw err;
+  }
+  if (drawerFetchController !== controller || activeSessionId !== reqSessionId) return;
+  drawerFetchController = null;
+
   const s = data.session || {};
   document.getElementById('dTitle').textContent = s.title || s.id;
   document.getElementById('dMeta').innerHTML =
@@ -3973,7 +4205,7 @@ async function reloadDrawer() {
     </div>` : ''}
   </div>`;
 
-  const msgs = mode === 'archive' ? (s.messages || []) : ((data.sft_preview || {}).messages || []);
+  const msgs = mode === 'archive' ? (s.messages || []) : (((data.sft_preview || {}).messages) || s.messages || []);
   activeDrawerMsgs = msgs;
   activeToolCallById = buildToolCallIndex(msgs);
   if (drawerFormatAllActive) {
@@ -3984,6 +4216,7 @@ async function reloadDrawer() {
   updateFormatAllButtonState();
 
   document.getElementById('dBody').innerHTML = auditHtml + `<div id="dTurnsContainer">${renderAllDrawerTurnsHtml()}</div>`;
+  ensureDrawerScrollListener();
 }
 
 function getBuilderFilters() {
