@@ -339,10 +339,23 @@ def _query_to_filters(qs: Dict[str, Any]) -> Dict[str, Any]:
         filters["model_prefix"] = first("model_prefix")
     if first("min_score") not in (None, "", "all"):
         filters["min_score"] = int(first("min_score"))
+    if first("max_score") not in (None, "", "all"):
+        filters["max_score"] = int(first("max_score"))
     if first("outcome"):
         filters["outcome"] = first("outcome")
-    if first("task_type"):
-        filters["task_type"] = first("task_type")
+    raw_tts_vals = qs.get("task_types") or []
+    if raw_tts_vals:
+        tt_list = [t.strip() for v in raw_tts_vals for t in str(v).split(",") if t.strip() and t.strip() != "all"]
+        if tt_list:
+            filters["task_types"] = tt_list
+    elif first("task_type"):
+        raw_tt = str(first("task_type"))
+        if "," in raw_tt:
+            tt_list = [t.strip() for t in raw_tt.split(",") if t.strip() and t.strip() != "all"]
+            if tt_list:
+                filters["task_types"] = tt_list
+        else:
+            filters["task_type"] = raw_tt
     if first("tool"):
         filters["tool"] = first("tool")
     if first("min_tool_calls") not in (None, ""):
@@ -355,6 +368,7 @@ def _query_to_filters(qs: Dict[str, Any]) -> Dict[str, Any]:
     filters["exclude_quarantined"] = _parse_bool(first("exclude_quarantined"), False)
     filters["exclude_local_models"] = _parse_bool(first("exclude_local_models"), False)
     filters["exclude_non_coding"] = _parse_bool(first("exclude_non_coding"), False)
+    filters["exclude_failed_outcomes"] = _parse_bool(first("exclude_failed_outcomes"), False)
     if first("has_thinking") in ("1", "true"):
         filters["has_thinking"] = True
     if first("has_verification") in ("1", "true"):
@@ -473,6 +487,10 @@ def create_handler(store: PostgresTraceStore):
                     wq = dict(stats.get("worker_queue") or {})
                     wq["active_items"] = _merge_active_items(wq.get("active_items"))
                     stats["worker_queue"] = wq
+                    for exp_item in stats.get("recent_exports") or []:
+                        if isinstance(exp_item, dict):
+                            out_d = str(exp_item.get("output_dir") or "").strip()
+                            exp_item["files_on_disk"] = bool(out_d and (Path(out_d) / "train.jsonl").is_file())
                     with sync_lock:
                         has_sync = bool(sync_active_map)
                     if has_sync and isinstance(stats.get("worker"), dict) and stats["worker"].get("mode") == "idle":
@@ -544,6 +562,75 @@ def create_handler(store: PostgresTraceStore):
                         "session": row,
                         "sft_preview": sft_preview,
                         "sft_validation_errors": sft_errors,
+                    })
+                    return
+
+                if path.startswith("/api/exports/") and path.endswith("/preview"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4 or not parts[2].isdigit():
+                        self._send_json(400, {"error": "invalid export run id"})
+                        return
+                    run_id = int(parts[2])
+                    which = (qs.get("file") or ["train"])[0].strip().lower()
+                    if which not in ("train", "valid", "test"):
+                        which = "train"
+                    limit = min(20, max(1, int((qs.get("limit") or ["5"])[0])))
+                    offset = max(0, int((qs.get("offset") or ["0"])[0]))
+                    run = store.get_export_run(run_id)
+                    if not run:
+                        self._send_json(404, {"error": "export run not found"})
+                        return
+                    fname_map = {
+                        "train": "train.jsonl",
+                        "valid": "valid.jsonl",
+                        "test": "test.jsonl",
+                        "dataset_info": "dataset_info.json",
+                        "report": "report.json",
+                    }
+                    out_dir_str = str(run.get("output_dir") or "").strip()
+                    out_dir_path = Path(out_dir_str) if out_dir_str else None
+                    files_status: Dict[str, Dict[str, Any]] = {}
+                    for fkey, fname in fname_map.items():
+                        fp = (out_dir_path / fname) if out_dir_path else None
+                        exists = bool(fp and fp.is_file())
+                        files_status[fkey] = {
+                            "exists": exists,
+                            "size_bytes": fp.stat().st_size if (exists and fp is not None) else 0,
+                        }
+                    records: list[Any] = []
+                    target_fp = (out_dir_path / fname_map[which]) if out_dir_path else None
+                    if target_fp and target_fp.is_file():
+                        with target_fp.open("r", encoding="utf-8", errors="replace") as fh:
+                            seen_idx = 0
+                            for raw_line in fh:
+                                raw_line = raw_line.strip()
+                                if not raw_line:
+                                    continue
+                                if seen_idx < offset:
+                                    seen_idx += 1
+                                    continue
+                                if len(records) >= limit:
+                                    break
+                                try:
+                                    records.append(json.loads(raw_line))
+                                except json.JSONDecodeError:
+                                    records.append({"_raw": raw_line[:2000]})
+                                seen_idx += 1
+                    report_obj = run.get("report") if isinstance(run.get("report"), dict) else {}
+                    total_in_file = int(
+                        report_obj.get(f"{which}_records")
+                        if report_obj.get(f"{which}_records") is not None
+                        else (run.get(f"{which}_records") or 0)
+                    )
+                    self._send_json(200, {
+                        "export_run": {k: v for k, v in run.items() if k != "report"},
+                        "report": report_obj,
+                        "files_status": files_status,
+                        "file": which,
+                        "offset": offset,
+                        "limit": limit,
+                        "total": total_in_file,
+                        "records": records,
                     })
                     return
 
@@ -765,11 +852,37 @@ def create_handler(store: PostgresTraceStore):
                     self._send_json(200, {"ok": True, "id": sid, "privacy_approved": approved})
                     return
 
+                if path.startswith("/api/exports/") and path.endswith("/delete"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4 or not parts[2].isdigit():
+                        self._send_json(400, {"error": "invalid export run id"})
+                        return
+                    run_id = int(parts[2])
+                    deleted = store.delete_export_run(run_id)
+                    if not deleted:
+                        self._send_json(404, {"error": "export run not found"})
+                        return
+                    if bool(body.get("delete_files", True)) and deleted.get("output_dir"):
+                        try:
+                            target_dir = Path(str(deleted["output_dir"])).resolve()
+                            exports_root = EXPORTS_DIR.resolve()
+                            if target_dir.is_relative_to(exports_root) and target_dir != exports_root and target_dir.exists():
+                                shutil.rmtree(target_dir, ignore_errors=True)
+                        except Exception as rm_exc:
+                            log.warning("Failed to delete export directory for run %s: %s", run_id, rm_exc)
+                    self._send_json(200, {"ok": True, "deleted_id": run_id})
+                    return
+
                 if path == "/api/export":
-                    filters = body.get("filters") if isinstance(body.get("filters"), dict) else {}
+                    filters = dict(body.get("filters")) if isinstance(body.get("filters"), dict) else {}
                     # Exclude quarantined sessions by default unless user explicitly unchecked it
                     if "exclude_quarantined" not in filters:
                         filters["exclude_quarantined"] = True
+                    exclude_failed_outcomes = bool(
+                        filters.get("exclude_failed_outcomes", body.get("exclude_failed_outcomes", False))
+                    )
+                    if exclude_failed_outcomes:
+                        filters["exclude_failed_outcomes"] = True
                     dataset_format = str(body.get("dataset_format") or "sft")
                     if dataset_format not in SUPPORTED_DATASET_FORMATS:
                         dataset_format = "sft"
@@ -784,6 +897,7 @@ def create_handler(store: PostgresTraceStore):
                         split_strategy = "repo_grouped"
                     deduplicate_prefixes = bool(body.get("deduplicate_prefixes", True))
                     split_long_sessions = bool(body.get("split_long_sessions", True))
+                    strip_harness_scaffolding = bool(body.get("strip_harness_scaffolding", True))
                     student_context = int(body.get("student_context") or 32768)
                     valid_ratio = float(body.get("valid_ratio") if body.get("valid_ratio") is not None else 0.05)
                     test_ratio = float(body.get("test_ratio") if body.get("test_ratio") is not None else 0.0)
@@ -801,8 +915,10 @@ def create_handler(store: PostgresTraceStore):
                         neg_filters = {
                             **filters,
                             "min_score": 1,
+                            "max_score": 2,
                             "min_tool_calls": 0,
                         }
+                        neg_filters.pop("exclude_failed_outcomes", None)
                         neg_filters.pop("has_verification", None)
                         negative_rows = store.fetch_sessions_for_export(neg_filters)
 
@@ -821,6 +937,8 @@ def create_handler(store: PostgresTraceStore):
                         negative_rows=negative_rows,
                         test_ratio=test_ratio,
                         split_long_sessions=split_long_sessions,
+                        trust_pre_scrubbed=True,
+                        strip_harness_scaffolding=strip_harness_scaffolding,
                     )
                     run_row = store.record_export_run(
                         name=safe_name,
@@ -832,6 +950,7 @@ def create_handler(store: PostgresTraceStore):
                             "split_strategy": split_strategy,
                             "deduplicate_prefixes": deduplicate_prefixes,
                             "split_long_sessions": split_long_sessions,
+                            "strip_harness_scaffolding": strip_harness_scaffolding,
                             "student_context": student_context,
                             "valid_ratio": valid_ratio,
                             "test_ratio": test_ratio,

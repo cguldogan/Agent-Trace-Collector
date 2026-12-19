@@ -1,7 +1,34 @@
 {
-  "version": "1.7.1",
+  "version": "1.8.0",
   "released_at": "2026-12-19",
   "releases": [
+    {
+      "version": "1.8.0",
+      "date": "2026-12-19",
+      "title": "Dataset Builder v2: Strict Context Budgeting, Leak-Free 3-Way Splits, Scaffolding Hygiene & Sample Inspector",
+      "highlights": [
+        {
+          "tag": "Exporter",
+          "title": "Strict <= Student Context Window Budgeting & Leak-Free 3-Way Splits",
+          "desc": "Proportionally budgets parallel tool fan-outs and splits oversized multi-call steps so 100% of emitted windows fit max_seq_length (p95 70.3k -> 30.0k, max <= 32,768), and partitions train/valid/test along whole repo & conversation buckets with 0 overlap."
+        },
+        {
+          "tag": "Exporter",
+          "title": "Harness Scaffolding Hygiene & Codex JS-REPL Unwrapping",
+          "desc": "Strips <system-reminder>, dead <persisted-output> paths, and internal ToolSearch/ExitPlanMode meta-tools, unwraps Codex tools.exec_command JS wrappers + JSON-array outputs into clean bash commands, and excludes failed outcomes."
+        },
+        {
+          "tag": "Perf",
+          "title": "9x Faster Full-Corpus Exports & SQL Negative-Pool Pushdown",
+          "desc": "Avoids redundant Presidio/Faker re-scrubbing on pre-scrubbed DB rows (retaining single-pass zero-leak verification with deep-scrub fallback) and filters <=2-star DPO/KTO negatives directly in SQL."
+        },
+        {
+          "tag": "UI",
+          "title": "Export Sample & Token Distribution Inspector Drawer",
+          "desc": "Inspect p50/p95/max token histograms, split-leak badges, and formatted train/valid/test sample records across all 9 training formats, plus Task-Type filtering, custom system prompts, and 1-click export cleanup."
+        }
+      ]
+    },
     {
       "version": "1.7.1",
       "date": "2026-12-19",

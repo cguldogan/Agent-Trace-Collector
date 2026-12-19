@@ -986,6 +986,167 @@
     color: var(--green);
   }
 
+  /* Dataset Builder & Export Sample Inspector */
+  .exp-act-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .exp-inspect-btn {
+    padding: 3px 9px;
+    font-size: 11.5px;
+    border-color: rgba(88, 166, 255, 0.55);
+    color: var(--accent);
+    background: rgba(88, 166, 255, 0.08);
+    white-space: nowrap;
+  }
+  .exp-inspect-btn:hover {
+    border-color: var(--accent);
+    background: rgba(88, 166, 255, 0.18);
+  }
+  .exp-del-btn {
+    padding: 3px 7px;
+    font-size: 11.5px;
+    border-color: var(--border);
+    color: var(--muted);
+    background: transparent;
+    line-height: 1.2;
+  }
+  .exp-del-btn:hover {
+    border-color: rgba(248, 81, 73, 0.65);
+    color: var(--red);
+    background: rgba(248, 81, 73, 0.12);
+  }
+  .ei-split-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: #0b0f17;
+    padding: 3px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+  }
+  .ei-split-btn {
+    padding: 4px 9px;
+    font-size: 11.5px;
+    font-family: var(--mono);
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .ei-split-btn:hover {
+    color: var(--text);
+    border-color: var(--border);
+  }
+  .ei-split-btn.active {
+    background: rgba(88, 166, 255, 0.16);
+    border-color: rgba(88, 166, 255, 0.5);
+    color: var(--accent);
+  }
+  .ei-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px;
+    margin: 10px 0;
+  }
+  .ei-stat-box {
+    background: #0d121a;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+  }
+  .ei-stat-lbl {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    margin-bottom: 3px;
+  }
+  .ei-stat-val {
+    font-size: 15px;
+    font-weight: 700;
+    font-family: var(--mono);
+  }
+  .ei-rec-card {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: #101621;
+    margin-bottom: 14px;
+    overflow: hidden;
+  }
+  .ei-rec-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    background: #151d2b;
+    border-bottom: 1px solid var(--border);
+  }
+  .ei-rec-body {
+    padding: 10px 12px;
+  }
+  .ei-pref-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 10px;
+    margin-top: 8px;
+  }
+  .ei-pref-col {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #0c1018;
+    overflow: hidden;
+    min-width: 0;
+  }
+  .ei-pref-col.chosen {
+    border-color: rgba(63, 185, 80, 0.45);
+  }
+  .ei-pref-col.rejected {
+    border-color: rgba(248, 81, 73, 0.45);
+  }
+  .ei-pref-head {
+    padding: 6px 10px;
+    font-size: 11.5px;
+    font-weight: 700;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .ei-pref-col.chosen .ei-pref-head {
+    background: rgba(63, 185, 80, 0.12);
+    border-bottom: 1px solid rgba(63, 185, 80, 0.25);
+    color: var(--green);
+  }
+  .ei-pref-col.rejected .ei-pref-head {
+    background: rgba(248, 81, 73, 0.12);
+    border-bottom: 1px solid rgba(248, 81, 73, 0.25);
+    color: var(--red);
+  }
+  .ei-pref-body {
+    padding: 8px 10px;
+  }
+  .ei-step-card {
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+    margin-top: 8px;
+    background: #0c1018;
+  }
+  .ei-step-card.step-good { border-left: 3px solid var(--green); }
+  .ei-step-card.step-bad { border-left: 3px solid var(--red); }
+  #eiViewModeBtn.active {
+    border-color: rgba(188, 140, 255, 0.62);
+    background: rgba(188, 140, 255, 0.18);
+    color: #e2c5ff;
+  }
+
   /* Responsive Tablet & Mobile Layout */
   @media (max-width: 768px) {
     /* Prevent iOS Safari auto-zoom on form focus & improve touch targets */
@@ -1128,8 +1289,14 @@
     #exportsTable td.ec-cnt   { order: 4; flex: 1 1 100%; color: var(--green); }
     #exportsTable td.ec-opts  { order: 5; flex: 1 1 100%; word-break: break-word; }
     #exportsTable td.ec-path  { display: none; }
-    #exportsTable td.ec-dl    { order: 6; flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--border); }
+    #exportsTable td.ec-dl    { order: 6; flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--border); }
     #exportsTable td.ec-dl a  { margin: 0 !important; padding: 4px 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 5px; text-decoration: none; font-size: 12px; }
+    #exportsTable td.ec-dl .exp-inspect-btn,
+    #exportsTable td.ec-dl .exp-del-btn { min-height: 30px; font-size: 12px; padding: 4px 10px; }
+    #exportsTable td.ec-dl .exp-act-group { margin-left: auto; }
+    .ei-split-tabs { width: 100%; overflow-x: auto; }
+    .ei-split-btn { min-height: 32px; font-size: 12px; }
+    .ei-pref-grid { grid-template-columns: 1fr; }
 
     /* Action buttons on Builder & LLM Config */
     .action-bar > button { flex: 1 1 100%; }
@@ -1355,7 +1522,7 @@
       <div class="form-grid">
         <div class="field">
           <label>Training Paradigm / Dataset Format <span class="tip tip-right" tabindex="0" data-tip="Exports standard portable JSONL schemas compatible with both NVIDIA (HuggingFace TRL, Unsloth, Axolotl, veRL) and Apple Silicon (Goekdeniz-Guelmez/mlx-lm-lora): SFT (messages+tools), Preference (DPO/ORPO/CPO/DSLA/Judge), GRPO/GSPO/Dr.GRPO/DAPO/KLPO (prompt+answer+type), or Online RL (Online DPO/XPO/PPO/RLHF).">?</span></label>
-          <select id="exFormat">
+          <select id="exFormat" onchange="previewExportCount()">
             <optgroup label="Cross-Platform (NVIDIA CUDA TRL/Unsloth &amp; Apple MLX-LM-LoRA)">
               <option value="sft" selected>SFT — Multi-Turn Chat &amp; Tool-Calls (SFT / QAT / DFT)</option>
               <option value="preference">Preference Pairs — DPO / ORPO / CPO / DSLA / Judge</option>
@@ -1380,8 +1547,22 @@
           <select id="exAgent" onchange="previewExportCount()"><option value="all">All Agents</option></select>
         </div>
         <div class="field">
+          <label>Coding Task Type <span class="tip" tabindex="0" data-tip="Filter exported trajectories by coding task category (non-coding sessions are always excluded from SFT exports).">?</span></label>
+          <select id="exTaskType" onchange="previewExportCount()">
+            <option value="all" selected>All Coding Task Types</option>
+            <option value="feature">feature</option>
+            <option value="bugfix">bugfix</option>
+            <option value="refactor">refactor</option>
+            <option value="testing">testing</option>
+            <option value="devops">devops</option>
+            <option value="research">research</option>
+            <option value="config">config</option>
+            <option value="other">other</option>
+          </select>
+        </div>
+        <div class="field">
           <label>Teacher Model Prefix(es) <span class="tip" tabindex="0" data-tip="Optional comma-separated teacher prefixes (e.g. 'claude-opus, claude-sonnet, gpt-5, gpt-6'). Leave blank with 'Frontier Teachers Only' checked to include all frontier teachers automatically.">?</span></label>
-          <input type="text" id="exModelPrefix" placeholder="All frontier teachers (or e.g. claude-opus, gpt-5)" oninput="previewExportCount()" />
+          <input type="text" id="exModelPrefix" placeholder="All frontier teachers (or e.g. claude-opus, gpt-5)" oninput="previewExportCount(160)" />
         </div>
         <div class="field">
           <label>Minimum Quality Score (Positive / Chosen) <span class="tip" tabindex="0" data-tip="Uses Local LLM score when available. For Preference (DPO/ORPO/DSLA), ≥ 4 selects 'chosen' trajectories while real failed steps &amp; ≤ 2★ retries automatically supply 'rejected' pairs.">?</span></label>
@@ -1409,7 +1590,7 @@
         </div>
         <div class="field">
           <label>Student Model Context Window <span class="tip" tabindex="0" data-tip="Scales smart tool-output truncation (35% head + key error lines + 25% tail) to match your trainer's max_seq_length / cutoff_len.">?</span></label>
-          <select id="exContext">
+          <select id="exContext" onchange="previewExportCount()">
             <option value="16384">16,384 tokens</option>
             <option value="32768" selected>32,768 tokens</option>
             <option value="65536">65,536 tokens</option>
@@ -1438,12 +1619,24 @@
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin-bottom:14px">
         <label class="chk"><input type="checkbox" id="exFrontierOnly" checked onchange="previewExportCount()" /> Frontier Teachers Only (Exclude local GLM / EXL3 / 4-bit) <span class="tip" tabindex="0" data-tip="Prevents self-distillation degradation by excluding local/quantized runs (GLM, LiteLLM, EXL3, 4-bit, 7B–35B) while keeping frontier teachers (Claude Opus/Sonnet, GPT-5/6, Codex, Gemini).">?</span></label>
-        <label class="chk"><input type="checkbox" id="exSplitWindows" checked /> Split Oversized Sessions at Turn Checkpoints (≤ Context Window) <span class="tip" tabindex="0" data-tip="Splits multi-turn 60k–130k trajectories at user-turn boundaries (with prior workspace file &amp; goal handoff headers) so Turns 2–4 (tests &amp; verification) are never clipped by max_seq_length.">?</span></label>
+        <label class="chk"><input type="checkbox" id="exSplitWindows" checked onchange="previewExportCount()" /> Split Oversized Sessions at Turn Checkpoints (≤ Context Window) <span class="tip" tabindex="0" data-tip="Splits multi-turn 60k–130k trajectories at user-turn boundaries (with prior workspace file &amp; goal handoff headers) so Turns 2–4 (tests &amp; verification) are never clipped by max_seq_length.">?</span></label>
+        <label class="chk"><input type="checkbox" id="exStripScaffolding" checked /> Strip Harness Scaffolding (<code>&lt;system-reminder&gt;</code>, <code>ToolSearch</code>, Codex JS wrappers) <span class="tip" tabindex="0" data-tip="Removes CLI-internal reminders, dead .claude preview temp paths, and unwraps Codex tools.exec_command wrappers so student models learn clean, portable tool use.">?</span></label>
+        <label class="chk"><input type="checkbox" id="exExcludeFailed" checked onchange="previewExportCount()" /> Exclude Failed Outcomes <span class="tip" tabindex="0" data-tip="Excludes trajectories whose execution outcome was failure even if scored ≥3–4★.">?</span></label>
         <label class="chk"><input type="checkbox" id="exExcludeQuarantined" checked onchange="previewExportCount()" /> Exclude Privacy-Quarantined Sessions (Recommended)</label>
         <label class="chk"><input type="checkbox" id="exDedupPrefixes" checked /> Deduplicate Forked / Resumed Prefixes <span class="tip" tabindex="0" data-tip="Drops shorter forked/resumed sessions whose turn history is an exact prefix of a longer completed trajectory so early turns aren't overweighted.">?</span></label>
         <label class="chk"><input type="checkbox" id="exIncludeSub" checked onchange="previewExportCount()" /> Include Subagent Runs</label>
         <label class="chk"><input type="checkbox" id="exVerifOnly" onchange="previewExportCount()" /> Verified Trajectories Only</label>
       </div>
+      <details class="guide-box" style="margin-bottom:14px">
+        <summary>Optional: Custom Portable System Prompt Override</summary>
+        <div style="margin-top:8px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <span style="font-size:12px;color:var(--muted)">Override the portable system message injected into exported records. Leave blank to use the default engineering agent prompt.</span>
+            <button type="button" onclick="document.getElementById('exSystemPrompt').value=''" style="padding:3px 9px;font-size:12px">Reset</button>
+          </div>
+          <textarea id="exSystemPrompt" rows="3" class="mono" spellcheck="false" style="width:100%;font-size:12px;line-height:1.45;resize:vertical" placeholder="Leave blank to use standard portable engineering agent system prompt..."></textarea>
+        </div>
+      </details>
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
         <div id="exportPreviewBadge" class="pill">Matching corpus: calculating...</div>
         <button class="primary" onclick="runExport()" id="exportBtn">Export & Validate Dataset</button>
@@ -1455,7 +1648,7 @@
       <h3>Recent Dataset Exports</h3>
       <div class="table-wrap">
         <table id="exportsTable">
-          <thead><tr><th>ID</th><th>Dataset Name</th><th>Train / Valid</th><th>Options</th><th>Output Path</th><th>Download</th><th>Created</th></tr></thead>
+          <thead><tr><th>ID</th><th>Dataset Name</th><th>Splits &amp; Tokens</th><th>Options</th><th>Output Path</th><th>Download &amp; Inspect</th><th>Created</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -1613,6 +1806,31 @@
   </div>
 </div>
 
+<!-- DATASET EXPORT & SAMPLE INSPECTOR DRAWER -->
+<div id="exportInspectorBackdrop" class="modal-backdrop hidden" onclick="if(event.target===this)closeExportInspector()">
+  <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="eiTitle">
+    <div class="drawer-head">
+      <div style="min-width:0">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span id="eiTitle" style="font-weight:700;font-size:15px;word-break:break-word">Dataset Export Inspector</span>
+          <span id="eiFormatBadge" class="badge b-opencode">sft</span>
+        </div>
+        <div id="eiMeta" style="color:var(--muted);font-size:12px;margin-top:2px"></div>
+      </div>
+      <div class="drawer-controls">
+        <div class="ei-split-tabs" id="eiSplitTabs">
+          <button type="button" class="ei-split-btn active" data-split="train" onclick="switchExportInspectorSplit('train')">train.jsonl</button>
+          <button type="button" class="ei-split-btn" data-split="valid" onclick="switchExportInspectorSplit('valid')">valid.jsonl</button>
+          <button type="button" class="ei-split-btn hidden" id="eiTestSplitBtn" data-split="test" onclick="switchExportInspectorSplit('test')">test.jsonl</button>
+        </div>
+        <button type="button" id="eiViewModeBtn" class="active" onclick="toggleExportInspectorViewMode()" title="Switch between Formatted view and Raw JSONL">Formatted</button>
+        <button type="button" onclick="closeExportInspector()">Close</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="eiBody"></div>
+  </div>
+</div>
+
 <!-- WHAT'S NEW / RELEASE NOTES MODAL -->
 <div id="whatsNewBackdrop" class="wn-backdrop hidden" onclick="if(event.target===this)dismissWhatsNew()">
   <div class="wn-modal" role="dialog" aria-modal="true" aria-labelledby="wnModalTitle">
@@ -1642,6 +1860,7 @@ let statsCache = null;
 let currentOffset = 0;
 const PAGE_LIMIT = 60;
 let activeSessionId = null;
+let activeExportRunId = null;
 let activeProcessingById = {};
 const clientSyncActiveIds = new Set();
 let drawerWasBusy = false;
@@ -1706,6 +1925,24 @@ function fmtTokens(n) {
   if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
   return String(n);
+}
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return `${n} B`;
+}
+function escJsSingle(s) {
+  return escHtml(String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+}
+function formatDatasetBadge(fmt) {
+  const f = String(fmt || 'sft').toLowerCase();
+  let cls = 'b-opencode';
+  if (f === 'preference' || f === 'kto') cls = 'b-claude';
+  else if (f === 'grpo' || f === 'verl' || f === 'online_rl') cls = 'b-codex';
+  else if (f === 'prm' || f === 'nemo_steerlm' || f === 'llama_factory') cls = 'b-omp';
+  return `<span class="badge ${cls}">${esc(f)}</span>`;
 }
 function esc(s) {
   const d = document.createElement('div');
@@ -1944,23 +2181,58 @@ async function loadStats() {
   `).join('');
 
   // Recent exports
-  document.querySelector('#exportsTable tbody').innerHTML = (data.recent_exports || []).map(e => `
+  document.querySelector('#exportsTable tbody').innerHTML = (data.recent_exports || []).map(e => {
+    const rep = e.report || {};
+    const opts = e.options || {};
+    const fmt = rep.dataset_format || opts.dataset_format || 'sft';
+    const estTok = rep.estimated_tokens || null;
+    const ctxLim = Number(rep.student_context || opts.student_context || 0);
+    let tokLineHtml = '';
+    if (estTok && (estTok.p95 != null || estTok.max != null)) {
+      const maxOver = ctxLim > 0 && Number(estTok.max || 0) > ctxLim;
+      const maxColor = maxOver ? 'var(--yellow)' : 'var(--green)';
+      tokLineHtml = `<div style="font-size:11px;color:var(--muted);margin-top:2px">` +
+        `p95 <span style="color:var(--text)">${fmtTokens(estTok.p95)}</span> • ` +
+        `max <span style="color:${maxColor}">${fmtTokens(estTok.max)}</span>` +
+        `${estTok.total ? ` • tot ${fmtTokens(estTok.total)}` : ''}` +
+        `</div>`;
+    }
+    const filesMissing = e.files_on_disk === false;
+    const dlLinksHtml = filesMissing
+      ? `<span class="badge b-rescued" title="JSONL files were moved or deleted from ./exports/, report metadata preserved in PostgreSQL">Report Only</span>`
+      : `<a href="/api/exports/${e.id}/download?file=train" style="color:var(--accent);margin-right:8px">train.jsonl</a>` +
+        `<a href="/api/exports/${e.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>` +
+        `${(rep.files || {}).test ? `<a href="/api/exports/${e.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}` +
+        `${(rep.files || {}).dataset_info ? `<a href="/api/exports/${e.id}/download?file=dataset_info" style="color:var(--purple);margin-right:8px">dataset_info.json</a>` : ''}` +
+        `<a href="/api/exports/${e.id}/download?file=report" style="color:var(--muted);margin-right:8px">report</a>`;
+    const safeName = escJsSingle(e.name || '');
+    return `
     <tr>
       <td class="mono ec-id">#${e.id}</td>
-      <td class="mono ec-name" style="font-weight:600">${esc(e.name)}</td>
-      <td class="mono ec-cnt">${fmtNum(e.train_records)} train / ${fmtNum(e.valid_records)} valid${(e.report||{}).test_records ? ' / ' + fmtNum(e.report.test_records) + ' test' : ''}</td>
-      <td class="mono ec-opts" style="font-size:11px;color:var(--muted)">fmt=${esc((e.options||{}).dataset_format||'sft')}, reasoning=${esc((e.options||{}).reasoning_mode||'drop')}, tools=${esc((e.options||{}).tool_mode||'native')}, split=${esc((e.options||{}).split_strategy||'random')}</td>
+      <td class="mono ec-name" style="font-weight:600">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span>${esc(e.name)}</span>
+          ${formatDatasetBadge(fmt)}
+        </div>
+      </td>
+      <td class="mono ec-cnt">
+        <div>${fmtNum(e.train_records)} train / ${fmtNum(e.valid_records)} valid${rep.test_records ? ' / ' + fmtNum(rep.test_records) + ' test' : ''}</div>
+        ${tokLineHtml}
+      </td>
+      <td class="mono ec-opts" style="font-size:11px;color:var(--muted)">reasoning=${esc(opts.reasoning_mode||'drop')}, tools=${esc(opts.tool_mode||'native')}, split=${esc(opts.split_strategy||'random')}${ctxLim ? ', ctx=' + Math.round(ctxLim/1024) + 'k' : ''}</td>
       <td class="mono ec-path" style="font-size:11px">./exports/${esc(e.name)}/</td>
       <td class="ec-dl">
-        <a href="/api/exports/${e.id}/download?file=train" style="color:var(--accent);margin-right:8px">train.jsonl</a>
-        <a href="/api/exports/${e.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>
-        ${((e.report||{}).files||{}).test ? `<a href="/api/exports/${e.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}
-        ${((e.report||{}).files||{}).dataset_info ? `<a href="/api/exports/${e.id}/download?file=dataset_info" style="color:var(--purple);margin-right:8px">dataset_info.json</a>` : ''}
-        <a href="/api/exports/${e.id}/download?file=report" style="color:var(--muted)">report</a>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px">${dlLinksHtml}</div>
+          <div class="exp-act-group">
+            <button type="button" class="exp-inspect-btn" onclick="openExportInspector(${e.id})" title="Inspect quality report, token distribution, and formatted sample records">Inspect</button>
+            <button type="button" class="exp-del-btn" onclick="deleteExportRun(${e.id}, '${safeName}')" title="Delete export run and remove files from ./exports/">✕</button>
+          </div>
+        </div>
       </td>
       <td class="ec-date" style="color:var(--muted);font-size:12px">${esc((e.created_at||'').slice(0,19).replace('T',' '))}</td>
-    </tr>
-  `).join('') || '<tr><td colspan="7" style="color:var(--muted)">No exports yet. Configure filters above and click Export.</td></tr>';
+    </tr>`;
+  }).join('') || '<tr><td colspan="7" style="color:var(--muted)">No exports yet. Configure filters above and click Export.</td></tr>';
 }
 
 function jumpToBuilderModel(model) {
@@ -2173,7 +2445,7 @@ function closeDrawer() {
     drawerFetchController = null;
   }
   document.getElementById('drawerBackdrop').classList.add('hidden');
-  document.body.style.overflow = '';
+  if (!activeExportRunId) document.body.style.overflow = '';
   activeSessionId = null;
   activeDrawerMsgs = [];
   activeToolCallById = {};
@@ -2186,6 +2458,11 @@ document.addEventListener('keydown', e => {
     const wn = document.getElementById('whatsNewBackdrop');
     if (wn && !wn.classList.contains('hidden')) {
       dismissWhatsNew();
+      return;
+    }
+    const ei = document.getElementById('exportInspectorBackdrop');
+    if (ei && !ei.classList.contains('hidden')) {
+      closeExportInspector();
       return;
     }
     if (activeSessionId) closeDrawer();
@@ -4219,39 +4496,105 @@ async function reloadDrawer() {
   ensureDrawerScrollListener();
 }
 
+let exportPreviewTimer = null;
+let exportPreviewController = null;
+
 function getBuilderFilters() {
   return {
     agent: document.getElementById('exAgent').value,
+    task_type: document.getElementById('exTaskType').value,
     model_prefix: document.getElementById('exModelPrefix').value.trim(),
     min_score: Number(document.getElementById('exMinScore').value),
     min_tool_calls: Number(document.getElementById('exMinTools').value || 0),
     exclude_quarantined: document.getElementById('exExcludeQuarantined').checked,
     exclude_local_models: document.getElementById('exFrontierOnly').checked,
+    exclude_failed_outcomes: document.getElementById('exExcludeFailed').checked,
     exclude_non_coding: true,
     include_subagents: document.getElementById('exIncludeSub').checked,
     has_verification: document.getElementById('exVerifOnly').checked ? true : undefined,
   };
 }
 
-async function previewExportCount() {
+async function runExportPreviewFetch() {
+  if (exportPreviewController) {
+    try { exportPreviewController.abort(); } catch (_e) {}
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  exportPreviewController = controller;
+
   const f = getBuilderFilters();
+  const fmt = document.getElementById('exFormat').value || 'sft';
+  const ctx = Number(document.getElementById('exContext').value || 32768);
+  const splitWindows = document.getElementById('exSplitWindows').checked;
+  const ctxK = Math.round(ctx / 1024) + 'k';
+
   const p = new URLSearchParams({
     limit: 1,
     offset: 0,
     agent: f.agent,
+    task_type: f.task_type,
     model_prefix: f.model_prefix,
     min_score: f.min_score,
     min_tool_calls: f.min_tool_calls,
     exclude_quarantined: f.exclude_quarantined ? '1' : '0',
     exclude_local_models: f.exclude_local_models ? '1' : '0',
+    exclude_failed_outcomes: f.exclude_failed_outcomes ? '1' : '0',
     exclude_non_coding: '1',
     include_subagents: f.include_subagents ? '1' : '0',
     has_verification: f.has_verification ? '1' : '0',
   });
-  const r = await fetch('/api/sessions?' + p.toString());
-  const d = await r.json();
-  document.getElementById('exportPreviewBadge').innerHTML =
-    `Matching corpus: <strong>${fmtNum(d.total)} trajectories</strong> (~<strong>${fmtTokens(d.total_estimated_sft_tokens)}</strong> tokens)`;
+
+  let d;
+  try {
+    const r = await fetch('/api/sessions?' + p.toString(), controller ? { signal: controller.signal } : undefined);
+    d = await r.json();
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    throw err;
+  }
+  if (exportPreviewController !== controller) return;
+  exportPreviewController = null;
+
+  const total = Number(d.total || 0);
+  const estTok = Number(d.total_estimated_sft_tokens || 0);
+  const isMultiTurn = ['sft', 'llama_factory', 'nemo_steerlm', 'prm'].includes(fmt);
+  let suffix = '';
+  if (isMultiTurn) {
+    if (splitWindows) {
+      const estWindows = total > 0 ? Math.max(total, Math.ceil(estTok / (ctx * 0.72))) : 0;
+      suffix = ` • est. ~<strong>${fmtNum(estWindows)}</strong> ≤${ctxK} windows`;
+    } else {
+      suffix = ` • single-record ≤${ctxK} cap`;
+    }
+  } else if (fmt === 'preference') {
+    suffix = ` • chosen pool (paired w/ rejected &amp; failed retries)`;
+  } else if (fmt === 'kto') {
+    suffix = ` • positive pool (+ unpaired negatives)`;
+  } else if (fmt === 'grpo' || fmt === 'verl' || fmt === 'online_rl') {
+    suffix = ` • ${esc(fmt.toUpperCase())} prompt tasks`;
+  }
+
+  const badgeEl = document.getElementById('exportPreviewBadge');
+  if (badgeEl) {
+    badgeEl.innerHTML =
+      `Matching corpus: <strong>${fmtNum(total)} trajectories</strong> (~<strong>${fmtTokens(estTok)} tokens</strong>${suffix})`;
+  }
+}
+
+function previewExportCount(debounceMs) {
+  if (exportPreviewTimer) {
+    clearTimeout(exportPreviewTimer);
+    exportPreviewTimer = null;
+  }
+  const wait = Number(debounceMs || 0);
+  if (wait > 0) {
+    exportPreviewTimer = setTimeout(() => {
+      exportPreviewTimer = null;
+      runExportPreviewFetch().catch(() => {});
+    }, wait);
+    return Promise.resolve();
+  }
+  return runExportPreviewFetch().catch(() => {});
 }
 
 function renderModeTrainingSnippets(fmt, dirName, ctx) {
@@ -4327,9 +4670,15 @@ async function runExport() {
   const btn = document.getElementById('exportBtn');
   const box = document.getElementById('exportResultBox');
   btn.disabled = true;
-  btn.textContent = 'Preparing, Redacting & Validating...';
+  const startedMs = Date.now();
+  btn.textContent = 'Exporting & Validating… (0.0s)';
+  const elapsedTimer = setInterval(() => {
+    const sec = ((Date.now() - startedMs) / 1000).toFixed(1);
+    btn.textContent = `Exporting & Validating… (${sec}s)`;
+  }, 120);
   try {
     const [valRatioStr, testRatioStr] = (document.getElementById('exValidRatio').value || '0.05|0').split('|');
+    const customSysPrompt = (document.getElementById('exSystemPrompt').value || '').trim();
     const payload = {
       name: document.getElementById('exName').value.trim(),
       dataset_format: document.getElementById('exFormat').value,
@@ -4339,6 +4688,8 @@ async function runExport() {
       split_strategy: document.getElementById('exSplitStrategy').value,
       deduplicate_prefixes: document.getElementById('exDedupPrefixes').checked,
       split_long_sessions: document.getElementById('exSplitWindows').checked,
+      strip_harness_scaffolding: document.getElementById('exStripScaffolding').checked,
+      system_prompt: customSysPrompt || null,
       student_context: Number(document.getElementById('exContext').value),
       valid_ratio: Number(valRatioStr || 0),
       test_ratio: Number(testRatioStr || 0),
@@ -4354,12 +4705,41 @@ async function runExport() {
     const run = d.export_run || {};
     const hasTest = Boolean((rep.files || {}).test);
     const hasDsInfo = Boolean((rep.files || {}).dataset_info);
+    const estTok = rep.estimated_tokens || {};
+    const ctxLim = Number(rep.student_context || payload.student_context || 0);
+    const maxTok = estTok.max != null ? Number(estTok.max) : null;
+    const maxFitsCtx = maxTok != null && ctxLim > 0 ? maxTok <= ctxLim : null;
+    const leakChk = rep.holdout_leak_check || {};
+    const zeroConvLeak = leakChk.zero_conversation_overlap !== false;
+    const zeroRepoLeak = leakChk.zero_repo_overlap !== false;
+    const leakBadgeHtml = (zeroConvLeak && zeroRepoLeak)
+      ? `<span class="badge b-clean" title="Verified zero conversation overlap and zero repository overlap across holdout splits">✓ 0 Split Leaks</span>`
+      : `<span class="badge b-rescued" title="Conversation overlap ok=${zeroConvLeak}, repo overlap ok=${zeroRepoLeak}">⚠ Split Overlap Check</span>`;
+    const ctxBadgeHtml = maxFitsCtx === true
+      ? `<span class="badge b-clean" title="Max record length (${fmtNum(maxTok)} tok) fits within ${fmtNum(ctxLim)} student context">✓ Max ≤ Context</span>`
+      : (maxFitsCtx === false
+          ? `<span class="badge b-rescued" title="Max record (${fmtNum(maxTok)} tok) exceeds ${fmtNum(ctxLim)} student context">⚠ Max &gt; Context</span>`
+          : '');
+    const tokenStatsHtml = (estTok.total != null || estTok.median != null || estTok.p95 != null || estTok.max != null)
+      ? `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:10px">` +
+          (estTok.total != null ? `<span class="fmt-kv-pill"><span class="fmt-kv-k">total:</span><span class="fmt-kv-v">${fmtTokens(estTok.total)}</span></span>` : '') +
+          (estTok.median != null ? `<span class="fmt-kv-pill"><span class="fmt-kv-k">p50:</span><span class="fmt-kv-v">${fmtTokens(estTok.median)}</span></span>` : '') +
+          (estTok.p95 != null ? `<span class="fmt-kv-pill"><span class="fmt-kv-k">p95:</span><span class="fmt-kv-v">${fmtTokens(estTok.p95)}</span></span>` : '') +
+          (estTok.max != null ? `<span class="fmt-kv-pill"><span class="fmt-kv-k">max:</span><span class="fmt-kv-v">${fmtTokens(estTok.max)}${ctxLim ? ' / ' + Math.round(ctxLim / 1024) + 'k' : ''}</span></span>` : '') +
+          `${ctxBadgeHtml}${leakBadgeHtml}` +
+        `</div>`
+      : `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:10px">${leakBadgeHtml}</div>`;
+
     box.classList.remove('hidden');
     box.innerHTML = `
       <div class="card" style="background:#0d1520;border-color:#238636">
-        <div style="font-weight:700;color:var(--green);margin-bottom:6px">
-          ✓ Exported [${esc(rep.dataset_format||'sft')}] ${fmtNum(rep.train_records)} train + ${fmtNum(rep.valid_records)} valid${hasTest ? ' + ' + fmtNum(rep.test_records) + ' test' : ''} records (tools=${esc(rep.tool_mode||'native')}, split=${esc(rep.effective_split_strategy||'random')}, ${fmtNum(rep.oversized_sessions_split||0)} oversized windowed, ${fmtNum(rep.prefix_duplicates_dropped||0)} prefix dupes dropped, 0 leaks)
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+          <div style="font-weight:700;color:var(--green)">
+            ✓ Exported [${esc(rep.dataset_format||'sft')}] ${fmtNum(rep.train_records)} train + ${fmtNum(rep.valid_records)} valid${hasTest ? ' + ' + fmtNum(rep.test_records) + ' test' : ''} records (tools=${esc(rep.tool_mode||'native')}, split=${esc(rep.effective_split_strategy||'random')}, ${fmtNum(rep.oversized_sessions_split||0)} oversized windowed, ${fmtNum(rep.prefix_duplicates_dropped||0)} prefix dupes dropped)
+          </div>
+          ${run.id ? `<button type="button" class="exp-inspect-btn" onclick="openExportInspector(${run.id})" style="padding:5px 12px;font-size:12px">Inspect Export &amp; Samples</button>` : ''}
         </div>
+        ${tokenStatsHtml}
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
           Download:
           <a href="/api/exports/${run.id}/download?file=train" style="color:var(--accent);margin:0 8px">train.jsonl</a>
@@ -4381,9 +4761,605 @@ curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=va
     box.classList.remove('hidden');
     box.innerHTML = `<div style="color:var(--red)">Export error: ${esc(err.message)}</div>`;
   } finally {
+    clearInterval(elapsedTimer);
     btn.disabled = false;
     btn.textContent = 'Export & Validate Dataset';
   }
+}
+
+async function deleteExportRun(id, name) {
+  const label = name ? `#${id} (${name})` : `#${id}`;
+  if (!confirm(`Delete export ${label} and remove its files from ./exports/?`)) return;
+  try {
+    const r = await fetch(`/api/exports/${id}/delete`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ delete_files: true }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    if (activeExportRunId === Number(id)) {
+      closeExportInspector();
+    }
+    loadStats();
+  } catch (err) {
+    alert('Failed to delete export: ' + err.message);
+  }
+}
+
+// =========================================================================
+// DATASET EXPORT & SAMPLE INSPECTOR DRAWER
+// =========================================================================
+const EXPORT_SAMPLE_LIMIT = 5;
+let activeExportSplit = 'train';
+let activeExportOffset = 0;
+let activeExportViewMode = 'formatted'; // 'formatted' | 'raw'
+let activeExportPreviewData = null;
+let exportInspectorController = null;
+
+function openExportInspector(runId) {
+  activeExportRunId = Number(runId);
+  activeExportSplit = 'train';
+  activeExportOffset = 0;
+  activeExportViewMode = 'formatted';
+  activeExportPreviewData = null;
+  updateExportInspectorControls();
+  document.getElementById('eiTitle').textContent = `Export #${activeExportRunId}`;
+  document.getElementById('eiMeta').textContent = 'Loading export report & samples…';
+  document.getElementById('eiBody').innerHTML =
+    `<div style="padding:24px 8px;color:var(--muted)"><span class="spin-ring"></span>Loading report &amp; sample records…</div>`;
+  document.getElementById('eiBody').scrollTop = 0;
+  document.getElementById('exportInspectorBackdrop').classList.remove('hidden');
+  document.body.style.overflow = 'hidden';
+  loadExportInspectorPreview();
+}
+
+function closeExportInspector() {
+  if (exportInspectorController) {
+    try { exportInspectorController.abort(); } catch (_e) {}
+    exportInspectorController = null;
+  }
+  document.getElementById('exportInspectorBackdrop').classList.add('hidden');
+  activeExportRunId = null;
+  activeExportPreviewData = null;
+  if (!activeSessionId) document.body.style.overflow = '';
+}
+
+function updateExportInspectorControls() {
+  const tabs = document.querySelectorAll('#eiSplitTabs .ei-split-btn');
+  tabs.forEach(b => {
+    b.classList.toggle('active', b.dataset.split === activeExportSplit);
+  });
+  const modeBtn = document.getElementById('eiViewModeBtn');
+  if (modeBtn) {
+    const isFmt = activeExportViewMode === 'formatted';
+    modeBtn.classList.toggle('active', isFmt);
+    modeBtn.textContent = isFmt ? 'Formatted' : '</> Raw JSONL';
+    modeBtn.title = isFmt ? 'Switch to Raw JSONL view' : 'Switch to Formatted sample view';
+  }
+}
+
+function switchExportInspectorSplit(split) {
+  if (!activeExportRunId) return;
+  if (activeExportSplit === split && activeExportOffset === 0) return;
+  activeExportSplit = split;
+  activeExportOffset = 0;
+  updateExportInspectorControls();
+  loadExportInspectorPreview();
+}
+
+function pageExportInspector(dir) {
+  if (!activeExportRunId) return;
+  const nextOff = Math.max(0, activeExportOffset + dir * EXPORT_SAMPLE_LIMIT);
+  if (nextOff === activeExportOffset) return;
+  activeExportOffset = nextOff;
+  loadExportInspectorPreview();
+}
+
+function toggleExportInspectorViewMode() {
+  activeExportViewMode = activeExportViewMode === 'formatted' ? 'raw' : 'formatted';
+  updateExportInspectorControls();
+  if (activeExportPreviewData) {
+    renderExportInspectorBody(activeExportPreviewData);
+  }
+}
+
+async function loadExportInspectorPreview() {
+  if (!activeExportRunId) return;
+  if (exportInspectorController) {
+    try { exportInspectorController.abort(); } catch (_e) {}
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  exportInspectorController = controller;
+  const reqRunId = activeExportRunId;
+  const reqSplit = activeExportSplit;
+  const reqOffset = activeExportOffset;
+
+  const sampleHost = document.getElementById('eiSamplesHost');
+  if (sampleHost) {
+    sampleHost.innerHTML = `<div style="padding:14px 4px;color:var(--muted)"><span class="spin-ring"></span>Loading ${escHtml(reqSplit)}.jsonl records (${reqOffset + 1}–${reqOffset + EXPORT_SAMPLE_LIMIT})…</div>`;
+  }
+
+  const url = `/api/exports/${reqRunId}/preview?file=${encodeURIComponent(reqSplit)}&limit=${EXPORT_SAMPLE_LIMIT}&offset=${reqOffset}`;
+  let data;
+  try {
+    const r = await fetch(url, controller ? { signal: controller.signal } : undefined);
+    data = await r.json();
+    if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (activeExportRunId === reqRunId) {
+      document.getElementById('eiBody').innerHTML =
+        `<div class="card" style="border-color:var(--red);color:var(--red)">Failed to load export preview: ${escHtml(err.message)}</div>`;
+    }
+    return;
+  }
+  if (exportInspectorController !== controller || activeExportRunId !== reqRunId) return;
+  exportInspectorController = null;
+  activeExportPreviewData = data;
+  renderExportInspectorBody(data);
+}
+
+function renderCountMapPillsHtml(title, obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  const entries = Object.entries(obj).filter(([, v]) => v != null && Number(v) !== 0);
+  if (!entries.length) return '';
+  entries.sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
+  return `<div style="margin-top:8px">` +
+    `<div class="fmt-section-lbl" style="margin-top:0">${escHtml(title)}</div>` +
+    `<div class="fmt-kv-row">${entries.map(([k, v]) =>
+      `<span class="fmt-kv-pill"><span class="fmt-kv-k">${escHtml(k)}:</span><span class="fmt-kv-v">${fmtNum(v)}</span></span>`
+    ).join('')}</div>` +
+  `</div>`;
+}
+
+function renderExportInspectorSummaryHtml(data) {
+  const run = data.export_run || {};
+  const rep = data.report || run.report || {};
+  const opts = run.options || {};
+  const filesStatus = data.files_status || {};
+  const estTok = rep.estimated_tokens || {};
+  const ctxLim = Number(rep.student_context || opts.student_context || 0);
+  const ctxK = ctxLim ? Math.round(ctxLim / 1024) + 'k' : '';
+  const leakChk = rep.holdout_leak_check || {};
+
+  const trainCnt = rep.train_records != null ? rep.train_records : (run.train_records || 0);
+  const validCnt = rep.valid_records != null ? rep.valid_records : (run.valid_records || 0);
+  const testCnt = rep.test_records != null ? rep.test_records : 0;
+  const rejCnt = rep.rejected_records != null ? rep.rejected_records : (rep.skipped_records != null ? rep.skipped_records : (rep.dropped_records != null ? rep.dropped_records : 0));
+
+  const splitStrat = rep.effective_split_strategy || rep.split_strategy || opts.split_strategy || 'random';
+  const zeroConv = leakChk.zero_conversation_overlap !== false;
+  const zeroRepo = leakChk.zero_repo_overlap;
+
+  const leakPills = [];
+  leakPills.push(zeroConv
+    ? `<span class="badge b-clean" title="Zero conversation IDs appear in more than one split">✓ 0 Conv Overlap</span>`
+    : `<span class="badge b-quarantined" title="Conversation overlap detected between splits">✕ Conv Overlap</span>`
+  );
+  if (zeroRepo === true) {
+    leakPills.push(`<span class="badge b-clean" title="Zero repository overlap across train/valid/test splits">✓ 0 Repo Overlap</span>`);
+  } else if (zeroRepo === false) {
+    leakPills.push(`<span class="badge b-rescued" title="Repositories are shared across splits (expected for random shuffle or single-repo corpus)">Repo Overlap (shared)</span>`);
+  }
+
+  let tokHtml = '';
+  if (estTok && (estTok.total != null || estTok.median != null || estTok.p95 != null || estTok.max != null)) {
+    const maxVal = estTok.max != null ? Number(estTok.max) : null;
+    const p95Val = estTok.p95 != null ? Number(estTok.p95) : null;
+    const maxOver = maxVal != null && ctxLim > 0 && maxVal > ctxLim;
+    const p95Over = p95Val != null && ctxLim > 0 && p95Val > ctxLim;
+    const maxBadge = (maxVal != null && ctxLim > 0)
+      ? (maxOver
+          ? `<span class="badge b-rescued" title="Max exported record (${fmtNum(maxVal)} tokens) exceeds target student context (${fmtNum(ctxLim)} tokens)">⚠ Max &gt; ${ctxK}</span>`
+          : `<span class="badge b-clean" title="All exported records fit within target student context (${fmtNum(ctxLim)} tokens)">✓ Max ≤ ${ctxK}</span>`)
+      : '';
+    tokHtml = `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">` +
+      `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">` +
+        `<span class="fmt-section-lbl" style="margin:0">Token Distribution ${ctxK ? `(Target Context: ${ctxK})` : ''}</span>` +
+        `${maxBadge}` +
+      `</div>` +
+      `<div class="fmt-kv-row">` +
+        (estTok.total != null ? `<span class="fmt-kv-pill"><span class="fmt-kv-k">Total:</span><span class="fmt-kv-v">${fmtTokens(estTok.total)}</span></span>` : '') +
+        (estTok.median != null ? `<span class="fmt-kv-pill"><span class="fmt-kv-k">Median (p50):</span><span class="fmt-kv-v">${fmtTokens(estTok.median)}</span></span>` : '') +
+        (estTok.p95 != null ? `<span class="fmt-kv-pill" style="${p95Over ? 'border-color:rgba(210,153,34,0.6)' : ''}"><span class="fmt-kv-k">p95:</span><span class="fmt-kv-v" style="color:${p95Over ? 'var(--yellow)' : 'var(--text)'}">${fmtTokens(estTok.p95)}</span></span>` : '') +
+        (estTok.max != null ? `<span class="fmt-kv-pill" style="${maxOver ? 'border-color:rgba(210,153,34,0.6)' : 'border-color:rgba(63,185,80,0.45)'}"><span class="fmt-kv-k">Max:</span><span class="fmt-kv-v" style="color:${maxOver ? 'var(--yellow)' : 'var(--green)'}">${fmtTokens(estTok.max)}</span></span>` : '') +
+      `</div>` +
+    `</div>`;
+  }
+
+  // Gather transform counts from report.transform_counts / report.transforms + top-level numeric transform counters
+  const transformCounts = Object.assign({}, rep.transform_counts || rep.transforms || {});
+  const topTransformKeys = [
+    'oversized_sessions_split',
+    'context_windows_emitted',
+    'prefix_duplicates_dropped',
+    'tool_calls_unified',
+    'harness_reminders_stripped',
+    'codex_wrappers_unwrapped',
+    'toolsearch_dropped',
+  ];
+  topTransformKeys.forEach(k => {
+    if (rep[k] != null && transformCounts[k] == null && Number(rep[k]) > 0) {
+      transformCounts[k] = rep[k];
+    }
+  });
+
+  // File download & disk status pills
+  const fileOrder = ['train', 'valid', 'test', 'dataset_info', 'report'];
+  const fileLabels = {
+    train: 'train.jsonl',
+    valid: 'valid.jsonl',
+    test: 'test.jsonl',
+    dataset_info: 'dataset_info.json',
+    report: 'report.json',
+  };
+  const filePills = fileOrder.map(fk => {
+    const st = filesStatus[fk];
+    if (!st) return '';
+    if (st.exists) {
+      return `<a href="/api/exports/${run.id}/download?file=${fk}" class="fmt-kv-pill" style="text-decoration:none;border-color:rgba(88,166,255,0.35)">` +
+        `<span class="fmt-kv-k">${escHtml(fileLabels[fk])}</span>` +
+        `<span class="fmt-kv-v" style="color:var(--muted)">${fmtBytes(st.size_bytes)}</span>` +
+      `</a>`;
+    }
+    return `<span class="fmt-kv-pill" style="opacity:0.55" title="${escHtml(fileLabels[fk])} not found on disk">` +
+      `<span style="color:var(--muted)">${escHtml(fileLabels[fk])} (missing)</span>` +
+    `</span>`;
+  }).filter(Boolean).join('');
+
+  return `<div class="card" style="margin-bottom:14px;background:#0d121a">` +
+    `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">` +
+      `<strong style="font-size:13.5px">Dataset Quality &amp; Token Distribution</strong>` +
+      `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">` +
+        `<span class="badge b-scrubbed">split=${escHtml(splitStrat)}</span>` +
+        `${leakPills.join('')}` +
+      `</div>` +
+    `</div>` +
+    `<div class="ei-summary-grid">` +
+      `<div class="ei-stat-box"><div class="ei-stat-lbl">Train Records</div><div class="ei-stat-val" style="color:var(--green)">${fmtNum(trainCnt)}</div></div>` +
+      `<div class="ei-stat-box"><div class="ei-stat-lbl">Valid Records</div><div class="ei-stat-val" style="color:var(--accent)">${fmtNum(validCnt)}</div></div>` +
+      (testCnt > 0 || (filesStatus.test && filesStatus.test.exists)
+        ? `<div class="ei-stat-box"><div class="ei-stat-lbl">Test Records</div><div class="ei-stat-val" style="color:var(--purple)">${fmtNum(testCnt)}</div></div>`
+        : '') +
+      `<div class="ei-stat-box"><div class="ei-stat-lbl">Rejected / Filtered</div><div class="ei-stat-val" style="color:${rejCnt > 0 ? 'var(--yellow)' : 'var(--muted)'}">${fmtNum(rejCnt)}</div></div>` +
+    `</div>` +
+    `${tokHtml}` +
+    `${renderCountMapPillsHtml('By Agent', rep.by_agent)}` +
+    `${renderCountMapPillsHtml('By Teacher Model', rep.by_model || rep.by_teacher_model)}` +
+    `${renderCountMapPillsHtml('Transform Counts', transformCounts)}` +
+    (filePills ? `<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border)"><div class="fmt-section-lbl" style="margin-top:0">Export Files on Disk</div><div class="fmt-kv-row">${filePills}</div></div>` : '') +
+  `</div>`;
+}
+
+function renderExportMessagesHtml(msgs) {
+  const prevToolMap = activeToolCallById;
+  activeToolCallById = buildToolCallIndex(msgs);
+  try {
+    return (msgs || []).map((m, mi) => {
+      const role = m.role || 'unknown';
+      const paired = (role === 'tool' && m.tool_call_id) ? activeToolCallById[String(m.tool_call_id)] : null;
+      const pairedBadge = paired && paired.name
+        ? `<span class="badge" style="text-transform:none;letter-spacing:normal;background:rgba(210,153,34,0.15);color:var(--yellow)">${escHtml(paired.name)}</span>`
+        : (m.name ? `<span class="badge" style="text-transform:none;letter-spacing:normal;background:rgba(210,153,34,0.15);color:var(--yellow)">${escHtml(m.name)}</span>` : '');
+      const tcIdSpan = m.tool_call_id
+        ? `<span class="mono" style="font-weight:400;text-transform:none;letter-spacing:normal;color:var(--muted)">(${escHtml(m.tool_call_id)})</span>`
+        : '';
+      const inner = renderFormattedTurnInnerHtml(m);
+      return `<div class="turn turn-role-box-${escHtml(role)} is-formatted">` +
+        `<div class="turn-head"><div class="turn-role role-${escHtml(role)}"><span>#${mi + 1} ${escHtml(role)}</span>${pairedBadge}${tcIdSpan}</div></div>` +
+        `${inner}</div>`;
+    }).join('');
+  } finally {
+    activeToolCallById = prevToolMap;
+  }
+}
+
+function renderExportContentOrMessages(val, fallbackRole) {
+  if (val == null || val === '') {
+    return `<div class="mono" style="font-size:12px;color:var(--muted)">(empty)</div>`;
+  }
+  if (Array.isArray(val)) {
+    if (val.length && typeof val[0] === 'object' && val[0] !== null && 'role' in val[0]) {
+      return renderExportMessagesHtml(val);
+    }
+    return renderJsonCard(val, fallbackRole || 'items');
+  }
+  if (typeof val === 'string') {
+    return renderFormattedRichMessageContent(val, fallbackRole || 'text');
+  }
+  return renderJsonCard(val, fallbackRole || 'data');
+}
+
+function renderCollapsibleSystemBlock(sysText) {
+  if (!sysText || !String(sysText).trim()) return '';
+  const s = String(sysText);
+  const preview = s.replace(/\s+/g, ' ').slice(0, 100);
+  const shouldOpen = s.length <= 260;
+  return `<details class="fmt-think" style="margin-bottom:8px;border-color:rgba(139,150,168,0.3);background:rgba(139,150,168,0.05)"${shouldOpen ? ' open' : ''}>` +
+    `<summary style="color:var(--muted)"><span>System Prompt (${fmtNum(s.length)} chars)</span><span class="fmt-think-preview">— ${escHtml(preview)}${s.length > 100 ? '…' : ''}</span></summary>` +
+    `<div class="fmt-think-body">${renderFormattedMarkdown(s)}</div>` +
+  `</details>`;
+}
+
+function renderCollapsibleToolsSchema(rawTools) {
+  let tools = rawTools;
+  if (typeof tools === 'string') {
+    const pj = tryParseJson(tools);
+    if (pj.ok) tools = pj.value;
+  }
+  if (!Array.isArray(tools) || !tools.length) return '';
+  const names = tools.map(t => (t && t.function && t.function.name) || (t && t.name) || 'tool');
+  const preview = names.slice(0, 8).join(', ') + (names.length > 8 ? ` +${names.length - 8}` : '');
+  return `<details class="fmt-think" style="margin-bottom:8px;border-color:rgba(63,185,80,0.3);background:rgba(63,185,80,0.05)">` +
+    `<summary style="color:var(--green)"><span>⚙ tools: ${fmtNum(tools.length)}</span><span class="fmt-think-preview">— ${escHtml(preview)}</span></summary>` +
+    `<div class="fmt-think-body">${renderJsonCard(tools, `tools (${tools.length})`)}</div>` +
+  `</details>`;
+}
+
+function renderExportSampleRecordHtml(rec, recNum, datasetFormat) {
+  const fmt = String(datasetFormat || 'sft').toLowerCase();
+  if (activeExportViewMode === 'raw') {
+    return `<div class="ei-rec-card">` +
+      `<div class="ei-rec-head"><strong class="mono" style="font-size:12.5px">Record #${recNum}</strong><span class="badge b-scrubbed">Raw JSONL</span></div>` +
+      `<div class="ei-rec-body">` +
+        `<div class="fmt-code-wrap" style="margin:0">` +
+          `<div class="fmt-code-bar"><span>JSONL line #${recNum}</span><button type="button" class="fmt-copy-btn" onclick="copyFmtBlock(this)">Copy</button></div>` +
+          `<pre>${highlightJsonHtml(rec, 0)}</pre>` +
+        `</div>` +
+      `</div>` +
+    `</div>`;
+  }
+
+  const meta = (rec && typeof rec.metadata === 'object' && rec.metadata) ? rec.metadata : {};
+  const headBadges = [];
+  if (meta.agent) headBadges.push(agentBadge(meta.agent));
+  const modelVal = meta.model || meta.teacher_model || meta.primary_model || rec.model;
+  if (modelVal) headBadges.push(`<span class="fmt-kv-pill"><span class="fmt-kv-k">model:</span><span class="fmt-kv-v">${escHtml(modelVal)}</span></span>`);
+  if (meta.project) headBadges.push(`<span class="fmt-kv-pill"><span class="fmt-kv-k">project:</span><span class="fmt-kv-v">${escHtml(meta.project)}</span></span>`);
+  if (meta.task_type) headBadges.push(`<span class="badge" style="background:rgba(88,166,255,0.12);color:var(--accent)">${escHtml(meta.task_type)}</span>`);
+  if (meta.window_index != null && (meta.window_total != null || meta.window_count != null)) {
+    const wt = meta.window_total != null ? meta.window_total : meta.window_count;
+    headBadges.push(`<span class="badge b-claude">window ${escHtml(meta.window_index)}/${escHtml(wt)}</span>`);
+  } else if (meta.window != null) {
+    headBadges.push(`<span class="badge b-claude">window ${escHtml(meta.window)}</span>`);
+  }
+  const estTokObj = meta.token_estimate || {};
+  const payTok = meta.payload_tokens != null ? meta.payload_tokens : (estTokObj.payload_tokens != null ? estTokObj.payload_tokens : (meta.estimated_tokens != null ? meta.estimated_tokens : rec.payload_tokens));
+  if (payTok != null) {
+    headBadges.push(`<span class="fmt-kv-pill"><span class="fmt-kv-k">tokens:</span><span class="fmt-kv-v">${fmtTokens(payTok)}</span></span>`);
+  }
+
+  let bodyHtml = '';
+
+  // 1. SFT (messages + optional tools)
+  if (Array.isArray(rec.messages)) {
+    bodyHtml += renderCollapsibleToolsSchema(rec.tools);
+    bodyHtml += renderExportMessagesHtml(rec.messages);
+  }
+  // 2. Preference (chosen / rejected)
+  else if (rec.chosen != null || rec.rejected != null) {
+    const prefScore = rec.preference_score != null ? rec.preference_score : meta.preference_score;
+    const chosenScore = rec.chosen_score != null ? rec.chosen_score : meta.chosen_score;
+    const rejScore = rec.rejected_score != null ? rec.rejected_score : meta.rejected_score;
+    if (prefScore != null) {
+      headBadges.push(`<span class="badge b-clean">pref_score=${escHtml(prefScore)}</span>`);
+    }
+    bodyHtml += renderCollapsibleSystemBlock(rec.system);
+    if (rec.prompt != null) {
+      bodyHtml += `<div class="fmt-section-lbl" style="margin-top:0">Prompt</div>` +
+        `<div class="turn turn-role-box-user is-formatted">${renderExportContentOrMessages(rec.prompt, 'user')}</div>`;
+    }
+    bodyHtml += `<div class="ei-pref-grid">` +
+      `<div class="ei-pref-col chosen">` +
+        `<div class="ei-pref-head"><span>✓ Chosen</span>${chosenScore != null ? `<span class="badge b-clean">${escHtml(chosenScore)}★</span>` : (prefScore != null ? `<span class="badge b-clean">score ${escHtml(prefScore)}</span>` : '')}</div>` +
+        `<div class="ei-pref-body">${renderExportContentOrMessages(rec.chosen, 'assistant')}</div>` +
+      `</div>` +
+      `<div class="ei-pref-col rejected">` +
+        `<div class="ei-pref-head"><span>✕ Rejected</span>${rejScore != null ? `<span class="badge b-quarantined">${escHtml(rejScore)}★</span>` : ''}</div>` +
+        `<div class="ei-pref-body">${renderExportContentOrMessages(rec.rejected, 'assistant')}</div>` +
+      `</div>` +
+    `</div>`;
+  }
+  // 3. KTO (label: true/false + prompt + completion)
+  else if (typeof rec.label === 'boolean' && rec.completion != null) {
+    headBadges.unshift(rec.label
+      ? `<span class="badge b-clean">✓ label: true</span>`
+      : `<span class="badge b-quarantined">✕ label: false</span>`
+    );
+    bodyHtml += renderCollapsibleSystemBlock(rec.system);
+    bodyHtml += `<div class="fmt-section-lbl" style="margin-top:0">Prompt</div>` +
+      `<div class="turn turn-role-box-user is-formatted">${renderExportContentOrMessages(rec.prompt, 'user')}</div>` +
+      `<div class="fmt-section-lbl">Completion</div>` +
+      `<div class="turn turn-role-box-assistant is-formatted" style="border-color:${rec.label ? 'rgba(63,185,80,0.45)' : 'rgba(248,81,73,0.45)'}">${renderExportContentOrMessages(rec.completion, 'assistant')}</div>`;
+  }
+  // 4. PRM (prompt + completions[] + labels[])
+  else if (Array.isArray(rec.completions) && Array.isArray(rec.labels)) {
+    bodyHtml += renderCollapsibleSystemBlock(rec.system);
+    if (rec.prompt != null) {
+      bodyHtml += `<div class="fmt-section-lbl" style="margin-top:0">Prompt</div>` +
+        `<div class="turn turn-role-box-user is-formatted">${renderExportContentOrMessages(rec.prompt, 'user')}</div>`;
+    }
+    bodyHtml += `<div class="fmt-section-lbl">Process Steps (${fmtNum(rec.completions.length)})</div>`;
+    bodyHtml += rec.completions.map((step, si) => {
+      const lbl = rec.labels[si];
+      const isGood = lbl === true || (typeof lbl === 'number' && lbl > 0);
+      const badge = isGood
+        ? `<span class="badge b-clean">✓ Step #${si + 1} (${escHtml(lbl)})</span>`
+        : `<span class="badge b-quarantined">✕ Step #${si + 1} (${escHtml(lbl)})</span>`;
+      return `<div class="ei-step-card ${isGood ? 'step-good' : 'step-bad'}">` +
+        `<div style="margin-bottom:6px">${badge}</div>` +
+        `${renderExportContentOrMessages(step, 'assistant')}` +
+      `</div>`;
+    }).join('');
+  }
+  // 5. LLaMA-Factory / NeMo SteerLM (conversations[])
+  else if (Array.isArray(rec.conversations)) {
+    bodyHtml += renderCollapsibleSystemBlock(rec.system);
+    bodyHtml += renderCollapsibleToolsSchema(rec.tools);
+    if (rec.mask) {
+      headBadges.push(`<span class="fmt-kv-pill"><span class="fmt-kv-k">mask:</span><span class="fmt-kv-v">${escHtml(rec.mask)}</span></span>`);
+    }
+    if (rec.attributes && typeof rec.attributes === 'object') {
+      const attrPairs = Object.entries(rec.attributes).map(([k, v]) => [k, v]);
+      bodyHtml += renderKeyValuePills(attrPairs);
+    }
+    bodyHtml += rec.conversations.map((c, ci) => {
+      const from = String(c.from || c.role || 'turn').toLowerCase();
+      const val = c.value != null ? c.value : (c.content != null ? c.content : '');
+      let roleCls = 'role-assistant';
+      let boxRole = 'assistant';
+      if (from === 'human' || from === 'user') { roleCls = 'role-user'; boxRole = 'user'; }
+      else if (from === 'observation' || from === 'tool') { roleCls = 'role-tool'; boxRole = 'tool'; }
+      else if (from === 'system') { roleCls = 'role-system'; boxRole = 'system'; }
+      let labelHtml = '';
+      if (c.label) {
+        if (typeof c.label === 'string') {
+          labelHtml = `<span class="badge b-claude" style="text-transform:none;letter-spacing:normal">${escHtml(c.label)}</span>`;
+        } else if (typeof c.label === 'object') {
+          labelHtml = Object.entries(c.label).map(([k, v]) =>
+            `<span class="badge b-claude" style="text-transform:none;letter-spacing:normal">${escHtml(k)}:${escHtml(v)}</span>`
+          ).join(' ');
+        }
+      }
+      let turnInner = '';
+      if (from === 'function_call') {
+        const pj = tryParseJson(val);
+        if (pj.ok && pj.value && typeof pj.value === 'object') {
+          turnInner = renderFormattedToolCall({
+            function: {
+              name: pj.value.name || 'function_call',
+              arguments: typeof pj.value.arguments === 'string' ? pj.value.arguments : JSON.stringify(pj.value.arguments != null ? pj.value.arguments : pj.value),
+            },
+          });
+        } else {
+          turnInner = renderFormattedRichMessageContent(String(val), from);
+        }
+      } else if (from === 'observation' || from === 'tool') {
+        turnInner = renderFormattedToolResult(val, null);
+      } else {
+        turnInner = renderFormattedRichMessageContent(String(val), from);
+      }
+      return `<div class="turn turn-role-box-${boxRole} is-formatted">` +
+        `<div class="turn-head"><div class="turn-role ${roleCls}"><span>#${ci + 1} ${escHtml(from)}</span>${labelHtml}</div></div>` +
+        `${turnInner}</div>`;
+    }).join('');
+  }
+  // 6. GRPO / veRL / Online RL (prompt + optional answer/ground_truth + verification_commands)
+  else if (fmt === 'grpo' || fmt === 'verl' || fmt === 'online_rl' || rec.prompt != null) {
+    if (rec.type) headBadges.push(`<span class="badge b-codex">${escHtml(rec.type)}</span>`);
+    if (rec.data_source) headBadges.push(`<span class="fmt-kv-pill"><span class="fmt-kv-k">source:</span><span class="fmt-kv-v">${escHtml(rec.data_source)}</span></span>`);
+    if (rec.ability) headBadges.push(`<span class="badge b-scrubbed">${escHtml(rec.ability)}</span>`);
+    bodyHtml += renderCollapsibleSystemBlock(rec.system);
+    if (rec.prompt != null) {
+      bodyHtml += `<div class="fmt-section-lbl" style="margin-top:0">Prompt</div>` +
+        `<div class="turn turn-role-box-user is-formatted">${renderExportContentOrMessages(rec.prompt, 'user')}</div>`;
+    }
+    const groundTruth = rec.answer != null
+      ? rec.answer
+      : ((rec.reward_model && rec.reward_model.ground_truth != null) ? rec.reward_model.ground_truth : null);
+    if (groundTruth != null && groundTruth !== '') {
+      bodyHtml += `<div class="fmt-section-lbl">Reference Answer / Ground Truth</div>` +
+        `<div class="turn turn-role-box-assistant is-formatted">${renderExportContentOrMessages(groundTruth, 'assistant')}</div>`;
+    }
+    const verifCmds = rec.verification_commands ||
+      (rec.extra_info && rec.extra_info.verification_commands) ||
+      (rec.reward_model && rec.reward_model.verification_commands) ||
+      meta.verification_commands ||
+      [];
+    if (Array.isArray(verifCmds) && verifCmds.length) {
+      bodyHtml += `<div class="fmt-section-lbl">Verification Commands (${fmtNum(verifCmds.length)})</div>` +
+        `<div class="fmt-kv-row">${verifCmds.map(cmd =>
+          `<span class="fmt-kv-pill" style="border-color:rgba(63,185,80,0.45)"><span style="color:var(--green)">$</span><span class="fmt-kv-v">${escHtml(cmd)}</span></span>`
+        ).join('')}</div>`;
+    }
+    if (!bodyHtml) {
+      bodyHtml = renderJsonCard(rec, `Record #${recNum}`);
+    }
+  }
+  // 7. Generic fallback
+  else {
+    bodyHtml = renderJsonCard(rec, `Record #${recNum}`);
+  }
+
+  return `<div class="ei-rec-card">` +
+    `<div class="ei-rec-head">` +
+      `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">` +
+        `<strong class="mono" style="font-size:12.5px">Record #${recNum}</strong>` +
+        `${headBadges.join('')}` +
+      `</div>` +
+    `</div>` +
+    `<div class="ei-rec-body">${bodyHtml}</div>` +
+  `</div>`;
+}
+
+function renderExportInspectorBody(data) {
+  const run = data.export_run || {};
+  const rep = data.report || run.report || {};
+  const opts = run.options || {};
+  const fmt = rep.dataset_format || opts.dataset_format || 'sft';
+  const filesStatus = data.files_status || {};
+  const split = data.file || activeExportSplit;
+  const offset = Number(data.offset || 0);
+  const records = Array.isArray(data.records) ? data.records : [];
+
+  document.getElementById('eiTitle').textContent = run.name ? `${run.name} (#${run.id})` : `Export #${run.id || activeExportRunId}`;
+  const fmtBadge = document.getElementById('eiFormatBadge');
+  if (fmtBadge) fmtBadge.outerHTML = formatDatasetBadge(fmt).replace('<span ', '<span id="eiFormatBadge" ');
+  const createdStr = (run.created_at || '').slice(0, 19).replace('T', ' ');
+  document.getElementById('eiMeta').innerHTML =
+    `Created <span class="mono">${escHtml(createdStr || '—')}</span> • tools=<span class="mono">${escHtml(rep.tool_mode || opts.tool_mode || 'native')}</span> • reasoning=<span class="mono">${escHtml(rep.reasoning_mode || opts.reasoning_mode || 'drop')}</span>`;
+
+  const hasTest = Boolean(
+    (rep.test_records && Number(rep.test_records) > 0) ||
+    (filesStatus.test && filesStatus.test.exists) ||
+    ((rep.files || {}).test)
+  );
+  const testBtn = document.getElementById('eiTestSplitBtn');
+  if (testBtn) testBtn.classList.toggle('hidden', !hasTest);
+  updateExportInspectorControls();
+
+  const splitTotalMap = {
+    train: rep.train_records != null ? Number(rep.train_records) : (run.train_records != null ? Number(run.train_records) : null),
+    valid: rep.valid_records != null ? Number(rep.valid_records) : (run.valid_records != null ? Number(run.valid_records) : null),
+    test: rep.test_records != null ? Number(rep.test_records) : null,
+  };
+  const splitTotal = splitTotalMap[split];
+  const splitFileInfo = filesStatus[split] || {};
+  const splitExists = splitFileInfo.exists !== false;
+
+  const canPrev = offset > 0;
+  const canNext = splitExists && records.length >= EXPORT_SAMPLE_LIMIT && (splitTotal == null || offset + records.length < splitTotal);
+
+  let samplesHtml = '';
+  if (!splitExists) {
+    samplesHtml = `<div class="card" style="background:#0d121a;border-color:rgba(210,153,34,0.45)">` +
+      `<div style="font-weight:650;color:var(--yellow);margin-bottom:4px">Split file <code>${escHtml(split)}.jsonl</code> is not on disk</div>` +
+      `<div style="font-size:12.5px;color:var(--muted)">The JSONL export files in <code>./exports/${escHtml(run.name || '')}/</code> were moved or deleted from disk. Full <code>report.json</code> quality metrics and token distributions above remain archived in PostgreSQL.</div>` +
+    `</div>`;
+  } else if (!records.length) {
+    samplesHtml = `<div class="card" style="background:#0d121a;color:var(--muted)">` +
+      `No sample records in <code>${escHtml(split)}.jsonl</code>${offset > 0 ? ` at offset ${fmtNum(offset)}` : ''}.` +
+    `</div>`;
+  } else {
+    samplesHtml = records.map((rec, i) => renderExportSampleRecordHtml(rec, offset + i + 1, fmt)).join('');
+  }
+
+  const pagerHtml = `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">` +
+    `<div style="font-size:12.5px;color:var(--muted)">` +
+      `<strong style="color:var(--text)" class="mono">${escHtml(split)}.jsonl</strong>` +
+      `${splitFileInfo.size_bytes != null && splitExists ? ` (${fmtBytes(splitFileInfo.size_bytes)})` : ''}` +
+      `${records.length ? ` • Showing records <strong style="color:var(--text)">${fmtNum(offset + 1)}–${fmtNum(offset + records.length)}</strong>${splitTotal != null ? ` of <strong style="color:var(--text)">${fmtNum(splitTotal)}</strong>` : ''}` : ''}` +
+    `</div>` +
+    `<div style="display:inline-flex;gap:8px">` +
+      `<button type="button" onclick="pageExportInspector(-1)" ${canPrev ? '' : 'disabled'}>Prev ${EXPORT_SAMPLE_LIMIT}</button>` +
+      `<button type="button" onclick="pageExportInspector(1)" ${canNext ? '' : 'disabled'}>Next ${EXPORT_SAMPLE_LIMIT}</button>` +
+    `</div>` +
+  `</div>`;
+
+  document.getElementById('eiBody').innerHTML =
+    `${renderExportInspectorSummaryHtml(data)}` +
+    `<div id="eiSamplesHost">${pagerHtml}${samplesHtml}${records.length ? pagerHtml : ''}</div>`;
 }
 
 // Close touch-opened queue popover when tapping outside

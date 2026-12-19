@@ -34,6 +34,254 @@ IMPORTANT_LINE_RE = re.compile(
     r"(?i)(?:\berror\b|\bfail(?:ed|ure)?\b|\bexception\b|\btraceback\b|\bwarning\b|^\s*File \"|exit code)"
 )
 THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>\s*")
+SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>[\s\S]*?</system-reminder>\s*", re.IGNORECASE)
+TOOLS_USED_SUMMARY_RE = re.compile(r"<tools-used-before-summary>[\s\S]*?</tools-used-before-summary>\s*", re.IGNORECASE)
+PERSISTED_OUTPUT_RE = re.compile(
+    r"<persisted-output>\s*Output too large \([^)]+\)\.\s*Full output saved to:[^\n]+\s*(?:Preview \([^)]+\):\r?\n)?([\s\S]*?)</persisted-output>",
+    re.IGNORECASE,
+)
+CODEX_TOOLS_CALL_RE = re.compile(r"\btools\.([A-Za-z0-9_]+)\s*\(")
+CODEX_SCRIPT_HEADER_RE = re.compile(
+    r"^Script completed\r?\nWall time\s+[^\r\n]+\r?\nOutput:\r?\n?",
+    re.IGNORECASE,
+)
+HARNESS_META_TOOLS = frozenset({"toolsearch", "exitplanmode", "enterplanmode"})
+
+
+def _fast_msg_chars(m: Dict[str, Any]) -> int:
+    """Fast O(1)-per-message character estimator (avoids repeated `json.dumps` in inner loops)."""
+    total = 36 + len(str(m.get("role") or ""))
+    c = m.get("content")
+    if isinstance(c, str):
+        total += len(c)
+    rc = m.get("reasoning_content")
+    if isinstance(rc, str):
+        total += len(rc)
+    tcid = m.get("tool_call_id")
+    if isinstance(tcid, str):
+        total += len(tcid) + 18
+    tcs = m.get("tool_calls")
+    if tcs:
+        total += 20
+        for tc in tcs:
+            fn = tc.get("function") or {}
+            total += 48 + len(str(tc.get("id") or "")) + len(str(fn.get("name") or ""))
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                total += len(args)
+    return total
+
+
+def _fast_msgs_chars(ms: Sequence[Dict[str, Any]]) -> int:
+    return sum(_fast_msg_chars(m) for m in ms)
+
+
+def _clone_messages_shallow(raw_messages: Any) -> List[Dict[str, Any]]:
+    """Copy message dicts and nested tool_calls/function dicts without mutating source rows or JSON round-trips."""
+    out: List[Dict[str, Any]] = []
+    for m in (raw_messages or ()):
+        if not isinstance(m, dict):
+            continue
+        mc = dict(m)
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            mc["tool_calls"] = [
+                {**tc, "function": dict(tc["function"])}
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict)
+                else (dict(tc) if isinstance(tc, dict) else tc)
+                for tc in tcs
+            ]
+        out.append(mc)
+    return out
+
+
+def _strict_smart_truncate(text: str, budget: int, stats: Optional[Counter] = None) -> str:
+    """Smart-truncate `text` guaranteeing `len(result) <= budget`."""
+    if len(text) <= budget:
+        return text
+    res = smart_truncate(text, max(120, budget - 80), stats)
+    if len(res) > budget:
+        res = res[:budget]
+    return res
+
+
+def _extract_js_string_prop(text: str, key_names: Sequence[str]) -> Optional[str]:
+    """Extract a string (or string-array) property value from a JS object literal like `{cmd:\"ls\", workdir:\"/w\"}`."""
+    key_alt = "|".join(re.escape(k) for k in key_names)
+    pat = re.compile(rf"(?:^|[\{{\s,])(?:\"|')?(?:{key_alt})(?:\"|')?\s*:\s*")
+    m = pat.search(text)
+    if not m:
+        return None
+    pos = m.end()
+    n = len(text)
+    if pos >= n:
+        return None
+    ch = text[pos]
+    if ch in ('"', "'", "`"):
+        quote = ch
+        i = pos + 1
+        while i < n:
+            c = text[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                raw_inner = text[pos + 1 : i]
+                if quote == '"':
+                    try:
+                        val = json.loads(text[pos : i + 1])
+                        return str(val) if isinstance(val, str) else None
+                    except Exception:
+                        pass
+                elif quote == "`":
+                    if "${" in raw_inner:
+                        return None
+                    return raw_inner.replace("\\`", "`").replace("\\\\", "\\")
+                # Single-quoted JS string (or double-quote fallback)
+                out_chars: List[str] = []
+                j = 0
+                rlen = len(raw_inner)
+                esc_map = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"', "/": "/"}
+                while j < rlen:
+                    if raw_inner[j] == "\\" and j + 1 < rlen:
+                        nxt = raw_inner[j + 1]
+                        if nxt == "u" and j + 5 < rlen:
+                            try:
+                                out_chars.append(chr(int(raw_inner[j + 2 : j + 6], 16)))
+                                j += 6
+                                continue
+                            except ValueError:
+                                pass
+                        out_chars.append(esc_map.get(nxt, nxt))
+                        j += 2
+                    else:
+                        out_chars.append(raw_inner[j])
+                        j += 1
+                return "".join(out_chars)
+            i += 1
+        return None
+    if ch == "[":
+        depth = 0
+        in_q: Optional[str] = None
+        i = pos
+        while i < n:
+            c = text[i]
+            if in_q:
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == in_q:
+                    in_q = None
+            else:
+                if c in ('"', "'"):
+                    in_q = c
+                elif c == "[":
+                    depth += 1
+                elif c == "]":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            arr = json.loads(text[pos : i + 1])
+                            if isinstance(arr, list) and all(isinstance(x, str) for x in arr):
+                                return " ".join(arr)
+                        except Exception:
+                            return None
+                        return None
+            i += 1
+    return None
+
+
+def _unwrap_codex_exec_input(raw_input: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Unwrap Codex JS-REPL `exec` inputs.
+    Returns:
+      - `("bash", cmd_str, workdir_str)` for `tools.exec_command(...)` / `tools.shell(...)` or plain shell commands.
+      - `("keep_exec", None, None)` for non-shell `tools.<other>(...)` calls or unparseable multi-call JS scripts."""
+    if not isinstance(raw_input, str):
+        return (None, None, None)
+    tool_matches = CODEX_TOOLS_CALL_RE.findall(raw_input)
+    if not tool_matches:
+        return ("bash", raw_input, None)
+    shell_tools = {"exec_command", "shell", "shell_command"}
+    if any(t.lower() not in shell_tools for t in tool_matches):
+        return ("keep_exec", None, None)
+    if len(tool_matches) > 1:
+        return ("keep_exec", None, None)
+    m = CODEX_TOOLS_CALL_RE.search(raw_input)
+    call_body = raw_input[m.end() :] if m else raw_input
+    cmd_str = _extract_js_string_prop(call_body, ("cmd", "command"))
+    if cmd_str is None:
+        return ("keep_exec", None, None)
+    workdir_str = _extract_js_string_prop(call_body, ("workdir", "cwd"))
+    return ("bash", cmd_str, workdir_str)
+
+
+def strip_harness_scaffolding_from_messages(
+    messages: List[Dict[str, Any]],
+    stats: Optional[Counter] = None,
+) -> List[Dict[str, Any]]:
+    """Strip internal harness reminders, dead persisted-output wrappers, and meta-tool calls before pairing."""
+    dropped_call_ids: set = set()
+    out: List[Dict[str, Any]] = []
+    for raw in messages:
+        if not isinstance(raw, dict):
+            continue
+        m = dict(raw)
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            kept_tcs = []
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                tname = str(fn.get("name") or "").strip().lower()
+                if tname in HARNESS_META_TOOLS:
+                    cid = str(tc.get("id") or "")
+                    if cid:
+                        dropped_call_ids.add(cid)
+                    if stats is not None:
+                        stats["harness_meta_tools_dropped"] += 1
+                    continue
+                kept_tcs.append(tc)
+            if kept_tcs:
+                m["tool_calls"] = kept_tcs
+            else:
+                m.pop("tool_calls", None)
+                if not str(m.get("content") or "").strip() and not str(m.get("reasoning_content") or "").strip():
+                    continue
+            out.append(m)
+        elif role in ("user", "tool"):
+            content = m.get("content")
+            if isinstance(content, str):
+                changed = False
+                low = content.lower()
+                if "<system-reminder" in low:
+                    content, n1 = SYSTEM_REMINDER_RE.subn("", content)
+                    if n1:
+                        changed = True
+                        if stats is not None:
+                            stats["harness_reminders_stripped"] += n1
+                if "<tools-used-before-summary" in low:
+                    content, n2 = TOOLS_USED_SUMMARY_RE.subn("", content)
+                    if n2:
+                        changed = True
+                        if stats is not None:
+                            stats["harness_reminders_stripped"] += n2
+                if "<persisted-output" in low:
+                    content, n3 = PERSISTED_OUTPUT_RE.subn(r"[Large output preview]\n\1", content)
+                    if n3:
+                        changed = True
+                        if stats is not None:
+                            stats["persisted_outputs_cleaned"] += n3
+                if changed:
+                    m["content"] = content.strip()
+            out.append(m)
+        else:
+            out.append(m)
+    if dropped_call_ids:
+        out = [
+            m
+            for m in out
+            if not (m.get("role") == "tool" and str(m.get("tool_call_id") or "") in dropped_call_ids)
+        ]
+    return out
 
 
 @dataclass
@@ -318,6 +566,13 @@ def _remap_unified_args(canonical_name: str, raw_args: Dict[str, Any]) -> Dict[s
         for k in ("command", "cmd", "CommandLine", "script", "input"):
             if k in args and args[k] is not None:
                 val = args.pop(k)
+                if k == "input" and isinstance(val, str):
+                    kind, unwrapped_cmd, unwrapped_wd = _unwrap_codex_exec_input(val)
+                    if kind == "bash" and unwrapped_cmd is not None:
+                        out["command"] = unwrapped_cmd
+                        if unwrapped_wd and "workdir" not in out:
+                            out["workdir"] = unwrapped_wd
+                        break
                 out["command"] = " ".join(str(x) for x in val) if isinstance(val, list) else str(val)
                 break
         for k in ("workdir", "cwd", "Cwd", "directory"):
@@ -439,13 +694,17 @@ def _remap_unified_args(canonical_name: str, raw_args: Dict[str, Any]) -> Dict[s
 
 def unify_tool_vocabulary(messages: List[Dict[str, Any]], stats: Optional[Counter] = None) -> List[Dict[str, Any]]:
     """Map divergent per-agent tool names and argument keys onto a single canonical toolset."""
+    unwrap_output_ids: set = set()
+    codex_exec_ids: set = set()
     for msg in messages:
         if msg.get("role") != "assistant" or not msg.get("tool_calls"):
             continue
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
             orig_name = str(fn.get("name") or "").strip()
-            canonical = _UNIFIED_NAME_MAP.get(orig_name.lower())
+            cid = str(tc.get("id") or "")
+            orig_low = orig_name.lower()
+            canonical = _UNIFIED_NAME_MAP.get(orig_low)
             if not canonical:
                 continue
             try:
@@ -454,11 +713,61 @@ def unify_tool_vocabulary(messages: List[Dict[str, Any]], stats: Optional[Counte
                     parsed_args = {"value": parsed_args}
             except Exception:
                 parsed_args = {}
+            if orig_low == "exec" and isinstance(parsed_args.get("input"), str):
+                if cid:
+                    codex_exec_ids.add(cid)
+                    unwrap_output_ids.add(cid)
+                kind, unwrapped_cmd, _ = _unwrap_codex_exec_input(parsed_args["input"])
+                if kind == "keep_exec":
+                    continue
+                if unwrapped_cmd is not None and unwrapped_cmd != parsed_args["input"] and stats is not None:
+                    stats["codex_exec_unwrapped"] += 1
+            elif orig_low == "exec" and cid:
+                codex_exec_ids.add(cid)
+                unwrap_output_ids.add(cid)
             remapped_args = _remap_unified_args(canonical, parsed_args)
             if orig_name != canonical and stats is not None:
                 stats["tool_calls_unified"] += 1
             fn["name"] = canonical
             fn["arguments"] = json.dumps(remapped_args, ensure_ascii=False)
+            if cid:
+                unwrap_output_ids.add(cid)
+
+    if unwrap_output_ids:
+        for msg in messages:
+            if msg.get("role") != "tool":
+                continue
+            cid = str(msg.get("tool_call_id") or "")
+            if cid not in unwrap_output_ids:
+                continue
+            content = msg.get("content")
+            if not isinstance(content, str) or not content:
+                continue
+            stripped = content.strip()
+            unwrapped: Optional[str] = None
+            if stripped.startswith("[") and stripped.endswith("]"):
+                try:
+                    arr = json.loads(stripped)
+                except Exception:
+                    arr = None
+                if (
+                    isinstance(arr, list)
+                    and arr
+                    and all(
+                        isinstance(it, dict)
+                        and it.get("type") in ("input_text", "output_text", "text")
+                        and isinstance(it.get("text"), str)
+                        for it in arr
+                    )
+                ):
+                    joined = "\n".join(it["text"] for it in arr)
+                    unwrapped = CODEX_SCRIPT_HEADER_RE.sub("", joined, count=1)
+            elif cid in codex_exec_ids and CODEX_SCRIPT_HEADER_RE.match(content):
+                unwrapped = CODEX_SCRIPT_HEADER_RE.sub("", content, count=1)
+            if unwrapped is not None:
+                msg["content"] = unwrapped
+                if stats is not None:
+                    stats["codex_outputs_unwrapped"] += 1
     return messages
 
 
@@ -650,24 +959,30 @@ def prepare_portable_record(
     tool_mode: str = "native",
     stats: Optional[Counter] = None,
     fast_preview: bool = False,
+    trust_pre_scrubbed: bool = False,
+    strip_harness_scaffolding: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Convert one stored PostgreSQL session row into a validated `opencode-sft/v2` record.
     Returns (record_or_None, error_reasons)."""
     stats = stats if stats is not None else Counter()
     limits = ExportLimits(student_context=student_context)
 
-    if fast_preview:
+    skip_scrub = bool(fast_preview or trust_pre_scrubbed)
+    if skip_scrub:
         # `session_row` loaded from PostgreSQL was already scrubbed by `SessionPrivacyFirewall`
-        # prior to storage; avoid redundant deep JSON round-trips and regex/Faker passes for UI previews.
+        # prior to storage; avoid redundant deep JSON round-trips and regex/Faker passes.
         fw = None
-        raw_messages = [dict(m) for m in (session_row.get("messages") or []) if isinstance(m, dict)]
+        raw_messages = _clone_messages_shallow(session_row.get("messages"))
     else:
         # Extra defense-in-depth scrub pass during export
         fw = SessionPrivacyFirewall(
             session_id=str(session_row.get("id") or ""),
             cwd=session_row.get("cwd"),
         )
-        raw_messages = json.loads(json.dumps(session_row.get("messages") or []))
+        raw_messages = _clone_messages_shallow(session_row.get("messages"))
+
+    if strip_harness_scaffolding:
+        raw_messages = strip_harness_scaffolding_from_messages(raw_messages, stats=stats)
 
     messages, outcomes = normalize_call_result_pairing(raw_messages)
     if tool_mode == "unified":
@@ -698,13 +1013,10 @@ def prepare_portable_record(
     ).hexdigest()
 
     if fast_preview:
-        msg_chars = 0
-        for m in messages:
-            msg_chars += len(m.get("content") or "") + len(m.get("reasoning_content") or "") + 32
-            for tc in m.get("tool_calls") or ():
-                fn = tc.get("function") or {}
-                msg_chars += len(fn.get("name") or "") + len(fn.get("arguments") or "") + 40
-        payload_chars = msg_chars + len(json.dumps(tools, ensure_ascii=False))
+        payload_chars = _fast_msgs_chars(messages) + len(json.dumps(tools, ensure_ascii=False))
+        safe_project = str(session_row.get("project") or "")[:80]
+    elif trust_pre_scrubbed:
+        payload_chars = len(json.dumps(messages, ensure_ascii=False)) + len(json.dumps(tools, ensure_ascii=False))
         safe_project = str(session_row.get("project") or "")[:80]
     else:
         payload_chars = len(json.dumps(messages, ensure_ascii=False)) + len(json.dumps(tools, ensure_ascii=False))
@@ -743,7 +1055,7 @@ def prepare_portable_record(
     }
 
     errors = validate_record(record)
-    if not fast_preview:
+    if not skip_scrub:
         serialized = json.dumps(record, ensure_ascii=False)
         leaks = verify_zero_leaks(serialized)
         if leaks:
@@ -790,31 +1102,100 @@ def _strip_think_for_summary(text: str) -> str:
     return cleaned[:340]
 
 
+def _tighten_window_messages_to_budget(
+    full_msgs: List[Dict[str, Any]],
+    tools_json_len: int,
+    student_context: int,
+    stats: Optional[Counter] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Proportionally tighten `tool` (and then `user`) contents so `payload_chars // 4 <= student_context`."""
+    max_payload_chars = student_context * 4
+    msgs = list(full_msgs)
+    payload_chars = len(json.dumps(msgs, ensure_ascii=False)) + tools_json_len
+    if payload_chars // 4 <= student_context:
+        return msgs, payload_chars
+
+    def _tighten_role(target_role: str, floor_chars: int) -> None:
+        nonlocal msgs, payload_chars
+        if payload_chars // 4 <= student_context:
+            return
+        idxs = [
+            i for i, m in enumerate(msgs)
+            if m.get("role") == target_role and len(str(m.get("content") or "")) > floor_chars
+        ]
+        if not idxs:
+            return
+        reducible = sum(len(str(msgs[i].get("content") or "")) - floor_chars for i in idxs)
+        if reducible <= 0:
+            return
+        excess = int((payload_chars - (max_payload_chars - 128)) * 1.12)
+        if excess >= reducible:
+            for i in idxs:
+                c = str(msgs[i].get("content") or "")
+                msgs[i] = {**msgs[i], "content": _strict_smart_truncate(c, floor_chars, stats)}
+        else:
+            cut_ratio = excess / reducible
+            for i in idxs:
+                c = str(msgs[i].get("content") or "")
+                extra = len(c) - floor_chars
+                new_budget = max(floor_chars, len(c) - max(1, int(extra * cut_ratio)))
+                if new_budget < len(c):
+                    msgs[i] = {**msgs[i], "content": _strict_smart_truncate(c, new_budget, stats)}
+        payload_chars = len(json.dumps(msgs, ensure_ascii=False)) + tools_json_len
+        if payload_chars // 4 > student_context:
+            for i in idxs:
+                c = str(msgs[i].get("content") or "")
+                if len(c) > floor_chars:
+                    msgs[i] = {**msgs[i], "content": _strict_smart_truncate(c, floor_chars, stats)}
+            payload_chars = len(json.dumps(msgs, ensure_ascii=False)) + tools_json_len
+
+    _tighten_role("tool", 320)
+    if payload_chars // 4 > student_context:
+        _tighten_role("user", 320)
+    return msgs, payload_chars
+
+
 def split_record_into_context_windows(
     record: Dict[str, Any],
     session_row: Dict[str, Any],
     student_context: int = 32768,
     tool_mode: str = "native",
     stats: Optional[Counter] = None,
+    skip_leak_check: bool = False,
 ) -> List[Dict[str, Any]]:
     """Split an oversized `opencode-sft/v2` record (`payload_tokens > student_context`) into
     self-contained `<= student_context` sub-trajectories aligned on user-turn boundaries
-    (and safe assistant+tool step boundaries when a single turn exceeds `student_context`)."""
+    (and safe assistant+tool step boundaries when a single turn exceeds `student_context`).
+    Drops truly indivisible windows that still exceed `student_context` after proportional tightening."""
     meta = record.get("metadata") or {}
     payload_tokens = int(((meta.get("token_estimate") or {}).get("payload_tokens")) or 0)
-    if payload_tokens <= student_context:
+    messages = record.get("messages") or []
+    base_tools = record.get("tools") or []
+
+    if payload_tokens <= int(student_context * 0.85):
         return [record]
 
-    messages = record.get("messages") or []
-    if len(messages) < 4 or messages[0].get("role") != "system":
+    tools_chars = len(json.dumps(base_tools, ensure_ascii=False))
+    exact_payload_chars = len(json.dumps(messages, ensure_ascii=False)) + tools_chars
+    exact_payload_tokens = exact_payload_chars // 4
+    if exact_payload_tokens <= student_context:
+        if isinstance(meta.get("token_estimate"), dict):
+            meta["token_estimate"]["payload_tokens"] = exact_payload_tokens
         return [record]
+
+    if len(messages) < 3 or messages[0].get("role") != "system":
+        if stats is not None:
+            stats["oversized_indivisible_windows_dropped"] += 1
+        return []
 
     sys_msg = messages[0]
-    base_tools = record.get("tools") or []
-    tools_chars = len(json.dumps(base_tools, ensure_ascii=False))
     sys_chars = len(json.dumps(sys_msg, ensure_ascii=False))
     # Target ~88% of student_context in chars//4 so chat-template special tokens + tool defs fit cleanly
-    window_char_budget = max(12000, int(student_context * 4 * 0.88) - sys_chars - tools_chars)
+    min_floor_budget = min(12000, max(2000, int(student_context * 4 * 0.75)))
+    window_char_budget = max(min_floor_budget, int(student_context * 4 * 0.88) - sys_chars - tools_chars)
+    user_char_cap = max(800, int(window_char_budget * 0.55))
+    step_char_budget = max(1200, int(window_char_budget * 0.85))
+    max_turn_body_chars = max(1200, int(student_context * 4 * 0.96) - sys_chars - tools_chars)
 
     # 1. Group messages[1:] into atomic units: either a [user] unit or an [assistant + paired tools] step
     units: List[Tuple[str, List[Dict[str, Any]]]] = []
@@ -837,13 +1218,13 @@ def split_record_into_context_windows(
             idx += 1
 
     # 2. Group atomic units into user-turn episodes: (user_msg_dict, [step_1, step_2, ...])
-    episodes: List[Tuple[Dict[str, Any], List[List[Dict[str, Any]]]]] = []
+    raw_episodes: List[Tuple[Dict[str, Any], List[List[Dict[str, Any]]]]] = []
     cur_user: Optional[Dict[str, Any]] = None
     cur_steps: List[List[Dict[str, Any]]] = []
     for kind, u_msgs in units:
         if kind == "user":
             if cur_user is not None and cur_steps:
-                episodes.append((cur_user, cur_steps))
+                raw_episodes.append((cur_user, cur_steps))
                 cur_steps = []
             if cur_user is not None and not cur_steps:
                 # Merge consecutive user prompts before any assistant step
@@ -856,13 +1237,118 @@ def split_record_into_context_windows(
                 cur_user = {"role": "user", "content": "Continue the task."}
             cur_steps.append(u_msgs)
     if cur_user is not None and cur_steps:
-        episodes.append((cur_user, cur_steps))
+        raw_episodes.append((cur_user, cur_steps))
 
-    if not episodes:
-        return [record]
+    if not raw_episodes:
+        if stats is not None:
+            stats["oversized_indivisible_windows_dropped"] += 1
+        return []
 
-    def _msgs_chars(ms: Sequence[Dict[str, Any]]) -> int:
-        return sum(len(json.dumps(x, ensure_ascii=False)) for x in ms)
+    # 2b. Pre-normalize oversized user prompts and parallel/single tool steps before window packing
+    episodes: List[Tuple[Dict[str, Any], List[List[Dict[str, Any]]]]] = []
+    for u_msg, ep_steps in raw_episodes:
+        u_content = str(u_msg.get("content") or "")
+        if len(u_content) > user_char_cap:
+            u_msg = {**u_msg, "content": _strict_smart_truncate(u_content, user_char_cap, stats)}
+        u_chars_est = _fast_msg_chars(u_msg)
+
+        norm_steps: List[List[Dict[str, Any]]] = []
+        for st in ep_steps:
+            asst_msg = st[0]
+            tool_msgs = list(st[1:])
+            tcs = list(asst_msg.get("tool_calls") or [])
+            st_cur = [asst_msg] + tool_msgs
+            st_chars = _fast_msgs_chars(st_cur)
+
+            # (a) Parallel tool calls exceeding step_char_budget: proportionally tighten tool outputs first (floor 600)
+            if st_chars > step_char_budget and len(tool_msgs) >= 2 and len(tcs) >= 2:
+                asst_c = _fast_msg_chars(asst_msg)
+                t_overhead = sum(_fast_msg_chars({**tm, "content": ""}) for tm in tool_msgs)
+                avail_t = max(0, step_char_budget - asst_c - t_overhead)
+                cur_t = sum(len(str(tm.get("content") or "")) for tm in tool_msgs)
+                if cur_t > 0 and avail_t < cur_t:
+                    ratio = avail_t / cur_t
+                    tightened_tools: List[Dict[str, Any]] = []
+                    for tm in tool_msgs:
+                        tc_txt = str(tm.get("content") or "")
+                        tgt = max(600, int(len(tc_txt) * ratio))
+                        if len(tc_txt) > tgt:
+                            tightened_tools.append({**tm, "content": _strict_smart_truncate(tc_txt, tgt, stats)})
+                        else:
+                            tightened_tools.append(tm)
+                    tool_msgs = tightened_tools
+                    st_cur = [asst_msg] + tool_msgs
+                    st_chars = _fast_msgs_chars(st_cur)
+
+            # (b) Still exceeds step_char_budget with >=2 parallel tool calls -> split into sequential paired sub-steps
+            sub_steps: List[List[Dict[str, Any]]]
+            if st_chars > step_char_budget and len(tcs) >= 2:
+                tool_by_id = {str(tm.get("tool_call_id") or ""): tm for tm in tool_msgs}
+                paired_items: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+                for tc in tcs:
+                    cid = str(tc.get("id") or "")
+                    tm = tool_by_id.get(cid)
+                    if tm is not None:
+                        paired_items.append((tc, tm))
+
+                if len(paired_items) >= 2:
+                    asst_head_only = {k: v for k, v in asst_msg.items() if k != "tool_calls"}
+                    first_base_c = _fast_msg_chars(asst_head_only) + 20
+                    cont_base_c = _fast_msg_chars({"role": "assistant", "content": ""}) + 20
+
+                    batches: List[List[Tuple[Dict[str, Any], Dict[str, Any]]]] = []
+                    cur_batch: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+                    cur_b_chars = first_base_c
+                    for tc, tm in paired_items:
+                        fn = tc.get("function") or {}
+                        pair_c = (
+                            48
+                            + len(str(tc.get("id") or ""))
+                            + len(str(fn.get("name") or ""))
+                            + len(str(fn.get("arguments") or ""))
+                            + _fast_msg_chars(tm)
+                        )
+                        if cur_batch and (cur_b_chars + pair_c > step_char_budget):
+                            batches.append(cur_batch)
+                            cur_batch = [(tc, tm)]
+                            cur_b_chars = cont_base_c + pair_c
+                        else:
+                            cur_batch.append((tc, tm))
+                            cur_b_chars += pair_c
+                    if cur_batch:
+                        batches.append(cur_batch)
+
+                    sub_steps = []
+                    for b_idx, batch in enumerate(batches):
+                        b_tcs = [tc for tc, _ in batch]
+                        b_tools = [tm for _, tm in batch]
+                        if b_idx == 0:
+                            sub_asst = {**asst_msg, "tool_calls": b_tcs}
+                        else:
+                            sub_asst = {"role": "assistant", "content": "", "tool_calls": b_tcs}
+                        sub_steps.append([sub_asst] + b_tools)
+                    if len(sub_steps) > 1 and stats is not None:
+                        stats["parallel_steps_split"] += 1
+                else:
+                    sub_steps = [st_cur]
+            else:
+                sub_steps = [st_cur]
+
+            # (c) Single-call step tightening (k == 1) so sys + tools + u + step fits 96% of student_context*4
+            for sub_st in sub_steps:
+                if len(sub_st) == 2 and sub_st[1].get("role") == "tool":
+                    sub_c = _fast_msgs_chars(sub_st)
+                    if u_chars_est + sub_c > max_turn_body_chars or sub_c > step_char_budget:
+                        allowed_step = min(step_char_budget, max(1200, max_turn_body_chars - u_chars_est))
+                        asst_c = _fast_msg_chars(sub_st[0])
+                        tm_over = _fast_msg_chars({**sub_st[1], "content": ""})
+                        avail_c = max(400, allowed_step - asst_c - tm_over)
+                        tc_txt = str(sub_st[1].get("content") or "")
+                        if len(tc_txt) > avail_c:
+                            sub_st = [sub_st[0], {**sub_st[1], "content": _strict_smart_truncate(tc_txt, avail_c, stats)}]
+                norm_steps.append(sub_st)
+
+        episodes.append((u_msg, norm_steps))
 
     def _build_handoff_prefix(
         prior_goals: Sequence[str],
@@ -903,7 +1389,7 @@ def split_record_into_context_windows(
         orig_u_text = str(u_msg.get("content") or "").strip()
         goal_one_line = re.sub(r"\s+", " ", orig_u_text)[:130]
         ep_flat = [u_msg] + [m for st in ep_steps for m in st]
-        ep_chars = _msgs_chars(ep_flat)
+        ep_chars = _fast_msgs_chars(ep_flat)
 
         # Does the whole episode fit into the active window?
         if cur_win and (cur_chars + ep_chars <= window_char_budget):
@@ -927,13 +1413,22 @@ def split_record_into_context_windows(
         else:
             ep_user_for_win = u_msg
 
-        u_chars = _msgs_chars([ep_user_for_win])
-        steps_chars = sum(_msgs_chars(st) for st in ep_steps)
+        u_chars = _fast_msg_chars(ep_user_for_win)
+        steps_chars = sum(_fast_msgs_chars(st) for st in ep_steps)
 
         # Whole episode fits in its own fresh window!
-        if u_chars + steps_chars <= window_char_budget or len(ep_steps) <= 1:
+        if u_chars + steps_chars <= window_char_budget:
             cur_win = [ep_user_for_win] + [m for st in ep_steps for m in st]
             cur_chars = u_chars + steps_chars
+            for st in ep_steps:
+                _record_step_history(st)
+            prior_goals.append(goal_one_line)
+            continue
+
+        # Oversized single-step episode cannot be split further at step boundary; emit as its own window
+        # so Step 3 applies exact proportional tightening or drops it if truly indivisible.
+        if len(ep_steps) <= 1:
+            raw_windows.append([ep_user_for_win] + [m for st in ep_steps for m in st])
             for st in ep_steps:
                 _record_step_history(st)
             prior_goals.append(goal_one_line)
@@ -945,7 +1440,7 @@ def split_record_into_context_windows(
         active_c_chars = u_chars
         cont_overhead = 1400
         for st in ep_steps:
-            st_c = _msgs_chars(st)
+            st_c = _fast_msgs_chars(st)
             if active_chunk and (active_c_chars + st_c > window_char_budget):
                 step_chunks.append(active_chunk)
                 active_chunk = [st]
@@ -956,10 +1451,11 @@ def split_record_into_context_windows(
         if active_chunk:
             step_chunks.append(active_chunk)
 
-        # Rebalance a tiny 1-step tail chunk if previous chunk has >= 4 steps
+        # Rebalance a tiny 1-step tail chunk if previous chunk has >= 4 steps and tail still fits budget
         if len(step_chunks) >= 2 and len(step_chunks[-1]) == 1 and len(step_chunks[-2]) >= 4:
-            moved = step_chunks[-2].pop()
-            step_chunks[-1].insert(0, moved)
+            cand_moved = step_chunks[-2][-1]
+            if cont_overhead + _fast_msgs_chars(cand_moved) + _fast_msgs_chars(step_chunks[-1][0]) <= window_char_budget:
+                step_chunks[-1].insert(0, step_chunks[-2].pop())
 
         capped_goal = orig_u_text if len(orig_u_text) <= 1800 else (orig_u_text[:1800] + "\n...[truncated]...")
         for c_idx, chunk in enumerate(step_chunks):
@@ -983,13 +1479,16 @@ def split_record_into_context_windows(
     if cur_win:
         raw_windows.append(cur_win)
 
-    if len(raw_windows) <= 1:
-        return [record]
+    if not raw_windows:
+        if stats is not None:
+            stats["oversized_indivisible_windows_dropped"] += 1
+        return []
 
-    # 3. Materialize & validate each sub-trajectory window as a first-class `opencode-sft/v2` record
+    # 3. Materialize, strictly budget-enforce, & validate each sub-trajectory window
     base_conv_id = str(meta.get("conversation_id") or "")
     all_outcomes = dict(meta.get("tool_outcomes") or {})
     built_windows: List[Dict[str, Any]] = []
+    was_multi_window = len(raw_windows) > 1
 
     for w_idx, body_msgs in enumerate(raw_windows):
         full_msgs = [dict(sys_msg)] + body_msgs
@@ -998,9 +1497,22 @@ def split_record_into_context_windows(
             session_row.get("tool_definitions") or [],
             tool_mode=tool_mode,
         )
+        w_tools_len = len(json.dumps(w_tools, ensure_ascii=False))
+        full_msgs, w_payload_chars = _tighten_window_messages_to_budget(
+            full_msgs,
+            w_tools_len,
+            student_context,
+            stats=stats,
+        )
+        w_payload_tokens = w_payload_chars // 4
+        if w_payload_tokens > student_context:
+            if stats is not None:
+                stats["oversized_indivisible_windows_dropped"] += 1
+            continue
+
         w_outcomes: Dict[str, str] = {}
         w_tool_chars = 0
-        for m in body_msgs:
+        for m in full_msgs[1:]:
             if m.get("role") == "assistant":
                 for tc in m.get("tool_calls") or []:
                     cid = str(tc.get("id") or "")
@@ -1009,12 +1521,12 @@ def split_record_into_context_windows(
             elif m.get("role") == "tool":
                 w_tool_chars += len(str(m.get("content") or ""))
 
-        w_payload_chars = len(json.dumps(full_msgs, ensure_ascii=False)) + len(json.dumps(w_tools, ensure_ascii=False))
         w_meta = json.loads(json.dumps(meta))
-        w_meta["parent_conversation_id"] = base_conv_id
-        w_meta["conversation_id"] = f"{base_conv_id}:w{w_idx + 1}"
-        w_meta["window_index"] = w_idx + 1
-        w_meta["window_count"] = len(raw_windows)
+        if was_multi_window:
+            w_meta["parent_conversation_id"] = base_conv_id
+            w_meta["conversation_id"] = f"{base_conv_id}:w{w_idx + 1}"
+            w_meta["window_index"] = w_idx + 1
+            w_meta["window_count"] = len(raw_windows)
         w_meta["message_count"] = len(full_msgs)
         w_meta["tool_call_count"] = len(w_outcomes)
         w_meta["tool_success_count"] = sum(1 for v in w_outcomes.values() if v == "completed")
@@ -1023,7 +1535,7 @@ def split_record_into_context_windows(
         w_meta["total_tool_tokens"] = w_tool_chars // 4
         w_meta["token_estimate"] = {
             "method": "characters_div_4",
-            "payload_tokens": w_payload_chars // 4,
+            "payload_tokens": w_payload_tokens,
             "tool_tokens": w_tool_chars // 4,
         }
         w_rec = {
@@ -1032,15 +1544,25 @@ def split_record_into_context_windows(
             "tools": w_tools,
             "metadata": w_meta,
         }
-        if not validate_record(w_rec) and not verify_zero_leaks(json.dumps(w_rec, ensure_ascii=False)):
-            built_windows.append(w_rec)
+        if not validate_record(w_rec):
+            if skip_leak_check or not verify_zero_leaks(json.dumps(w_rec, ensure_ascii=False)):
+                built_windows.append(w_rec)
 
-    if len(built_windows) <= 1:
-        return [record]
+    if not built_windows:
+        return []
 
-    if stats is not None:
-        stats["oversized_sessions_split"] += 1
-        stats["context_windows_emitted"] += len(built_windows)
+    if was_multi_window:
+        total_w = len(built_windows)
+        for idx_w, wr in enumerate(built_windows):
+            wm = wr["metadata"]
+            wm["parent_conversation_id"] = base_conv_id
+            wm["conversation_id"] = f"{base_conv_id}:w{idx_w + 1}"
+            wm["window_index"] = idx_w + 1
+            wm["window_count"] = total_w
+        if total_w > 1 and stats is not None:
+            stats["oversized_sessions_split"] += 1
+            stats["context_windows_emitted"] += total_w
+
     return built_windows
 
 
@@ -1201,6 +1723,7 @@ def _extract_final_reference_answer(messages: Sequence[Dict[str, Any]], max_char
 def build_grpo_record(
     sft_rec: Dict[str, Any],
     session_row: Dict[str, Any],
+    skip_leak_check: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Build a verifiable RL prompt+answer record compatible with `mlx-lm-lora` (`grpo`, `gspo`, `dr_grpo`, `dapo`, `klpo`)
     and NVIDIA TRL `GRPOTrainer`."""
@@ -1224,15 +1747,17 @@ def build_grpo_record(
         "type": task_type,
         "metadata": meta,
     }
-    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
-    if leaks:
-        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    if not skip_leak_check:
+        leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+        if leaks:
+            return None, [f"privacy_leak:{lk}" for lk in leaks]
     return out, []
 
 
 def build_online_rl_record(
     sft_rec: Dict[str, Any],
     session_row: Dict[str, Any],
+    skip_leak_check: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Build an online rollout prompt record compatible with `mlx-lm-lora` (`online_dpo`, `xpo`, `rlhf_reinforce`, `ppo`)
     and NVIDIA TRL (`OnlineDPOTrainer`, `XPOTrainer`, `PPOTrainer`)."""
@@ -1255,9 +1780,10 @@ def build_online_rl_record(
         ],
         "metadata": meta,
     }
-    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
-    if leaks:
-        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    if not skip_leak_check:
+        leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+        if leaks:
+            return None, [f"privacy_leak:{lk}" for lk in leaks]
     return out, []
 
 
@@ -1269,6 +1795,9 @@ def extract_preference_pairs(
     system_prompt: Optional[str] = None,
     tool_mode: str = "native",
     stats: Optional[Counter] = None,
+    trust_pre_scrubbed: bool = False,
+    strip_harness_scaffolding: bool = False,
+    skip_leak_check: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Mine authentic `(system, prompt, chosen, rejected, preference_score)` pairs from archived traces without
     fabricating synthetic text. Compatible with `mlx-lm-lora` (`dpo`, `cpo`, `orpo`, `dsla`, `train_judge`) and TRL (`DPOTrainer`, `ORPOTrainer`, `CPOTrainer`).
@@ -1393,10 +1922,11 @@ def extract_preference_pairs(
                     "labels": meta_base.get("labels") or {},
                 },
             }
-            leaks = verify_zero_leaks(json.dumps(pair_rec, ensure_ascii=False))
-            if leaks:
-                rejected_log.append({"id": row.get("id"), "errors": [f"privacy_leak:{lk}" for lk in leaks]})
-                continue
+            if not skip_leak_check:
+                leaks = verify_zero_leaks(json.dumps(pair_rec, ensure_ascii=False))
+                if leaks:
+                    rejected_log.append({"id": row.get("id"), "errors": [f"privacy_leak:{lk}" for lk in leaks]})
+                    continue
             stats["preference_error_recovery_pairs"] += 1
             pairs.append(pair_rec)
 
@@ -1431,6 +1961,8 @@ def extract_preference_pairs(
                 student_context=student_context,
                 system_prompt=system_prompt,
                 tool_mode=tool_mode,
+                trust_pre_scrubbed=trust_pre_scrubbed,
+                strip_harness_scaffolding=strip_harness_scaffolding,
             )
             if not neg_sft:
                 continue
@@ -1471,8 +2003,7 @@ def extract_preference_pairs(
                     "labels": p_meta.get("labels") or {},
                 },
             }
-            leaks = verify_zero_leaks(json.dumps(pair_rec, ensure_ascii=False))
-            if not leaks:
+            if skip_leak_check or not verify_zero_leaks(json.dumps(pair_rec, ensure_ascii=False)):
                 stats["preference_retried_prompt_pairs"] += 1
                 pairs.append(pair_rec)
 
@@ -1487,6 +2018,9 @@ def extract_kto_records(
     system_prompt: Optional[str] = None,
     tool_mode: str = "native",
     stats: Optional[Counter] = None,
+    trust_pre_scrubbed: bool = False,
+    strip_harness_scaffolding: bool = False,
+    skip_leak_check: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Build unpaired binary-feedback records (`{prompt, completion, label}`) for NVIDIA TRL `KTOTrainer`,
     Unsloth KTO, and LLaMA-Factory KTO — allowing 100% of high-score (`label: true`) AND low-score/errored
@@ -1526,10 +2060,11 @@ def extract_kto_records(
                 "labels": meta_base.get("labels") or {},
             },
         }
-        leaks = verify_zero_leaks(json.dumps(rec, ensure_ascii=False))
-        if leaks:
-            rejected_log.append({"id": row_id, "errors": [f"privacy_leak:{lk}" for lk in leaks]})
-            return
+        if not skip_leak_check:
+            leaks = verify_zero_leaks(json.dumps(rec, ensure_ascii=False))
+            if leaks:
+                rejected_log.append({"id": row_id, "errors": [f"privacy_leak:{lk}" for lk in leaks]})
+                return
         stats["kto_positive" if label else "kto_negative"] += 1
         out.append(rec)
 
@@ -1579,6 +2114,8 @@ def extract_kto_records(
             student_context=student_context,
             system_prompt=system_prompt,
             tool_mode=tool_mode,
+            trust_pre_scrubbed=trust_pre_scrubbed,
+            strip_harness_scaffolding=strip_harness_scaffolding,
         )
         if not neg_sft:
             continue
@@ -1596,6 +2133,7 @@ def extract_kto_records(
 def build_verl_record(
     sft_rec: Dict[str, Any],
     session_row: Dict[str, Any],
+    skip_leak_check: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Build an NVIDIA `veRL` (`volcengine/verl`) / `OpenRLHF` / `SkyRL` RLVR record with extracted
     executable verification commands (`pytest`, `cargo test`, `go test`, etc.) in `extra_info`."""
@@ -1636,15 +2174,17 @@ def build_verl_record(
         },
         "metadata": meta,
     }
-    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
-    if leaks:
-        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    if not skip_leak_check:
+        leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+        if leaks:
+            return None, [f"privacy_leak:{lk}" for lk in leaks]
     return out, []
 
 
 def build_llama_factory_record(
     sft_rec: Dict[str, Any],
     session_row: Dict[str, Any],
+    skip_leak_check: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Convert an `opencode-sft/v2` trajectory into LLaMA-Factory's native ShareGPT multi-turn agent schema
     (`human` / `gpt` / `function_call` / `observation` with strict even/odd turn alternation and stringified `tools`)."""
@@ -1730,15 +2270,17 @@ def build_llama_factory_record(
         "conversations": conversations,
         "metadata": meta,
     }
-    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
-    if leaks:
-        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    if not skip_leak_check:
+        leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+        if leaks:
+            return None, [f"privacy_leak:{lk}" for lk in leaks]
     return out, []
 
 
 def build_prm_record(
     sft_rec: Dict[str, Any],
     session_row: Dict[str, Any],
+    skip_leak_check: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Build a step-level Process Reward Model record (`{prompt, completions, labels}`) for NVIDIA TRL `PRMTrainer`."""
     msgs = sft_rec.get("messages") or []
@@ -1796,15 +2338,17 @@ def build_prm_record(
         "labels": labels,
         "metadata": meta,
     }
-    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
-    if leaks:
-        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    if not skip_leak_check:
+        leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+        if leaks:
+            return None, [f"privacy_leak:{lk}" for lk in leaks]
     return out, []
 
 
 def build_nemo_steerlm_record(
     sft_rec: Dict[str, Any],
     session_row: Dict[str, Any],
+    skip_leak_check: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Build an NVIDIA NeMo-Aligner / SteerLM attribute-conditioned multi-turn JSONL record."""
     msgs = sft_rec.get("messages") or []
@@ -1861,9 +2405,10 @@ def build_nemo_steerlm_record(
         "conversations": conversations,
         "metadata": meta,
     }
-    leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
-    if leaks:
-        return None, [f"privacy_leak:{lk}" for lk in leaks]
+    if not skip_leak_check:
+        leaks = verify_zero_leaks(json.dumps(out, ensure_ascii=False))
+        if leaks:
+            return None, [f"privacy_leak:{lk}" for lk in leaks]
     return out, []
 
 
@@ -1997,6 +2542,231 @@ def split_train_valid(
     return shuffled[target_valid:], shuffled[:target_valid], "random"
 
 
+def _assign_three_way_buckets(
+    buckets: Dict[str, List[Dict[str, Any]]],
+    valid_ratio: float,
+    test_ratio: float,
+    rng: random.Random,
+    prefer_named_projects: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Assign disjoint whole buckets into (train, valid, test), guaranteeing non-empty train and
+    at least 1 bucket each for valid & test whenever `len(buckets) >= 3`."""
+    keys = list(buckets.keys())
+    rng.shuffle(keys)
+    total = sum(len(v) for v in buckets.values())
+    if len(keys) <= 1 or total <= 1:
+        return [r for k in keys for r in buckets[k]], [], []
+    if len(keys) == 2:
+        # Never split a conversation/project bucket: keep larger in train, smaller in the higher-ratio holdout
+        k_big, k_small = sorted(keys, key=lambda k: len(buckets[k]), reverse=True)
+        if test_ratio > valid_ratio:
+            return list(buckets[k_big]), [], list(buckets[k_small])
+        return list(buckets[k_big]), list(buckets[k_small]), []
+
+    target_valid = max(1, round(total * valid_ratio))
+    target_test = max(1, round(total * test_ratio))
+    if target_valid + target_test >= total:
+        target_valid = max(1, min(target_valid, max(1, (total - 1) // 2)))
+        target_test = max(1, min(target_test, total - 1 - target_valid))
+
+    max_valid = max(1, min(total - 2, max(target_valid + 1, round(total * max(valid_ratio * 2.2, 0.25)))))
+    max_test = max(1, min(total - 2, max(target_test + 1, round(total * max(test_ratio * 2.2, 0.25)))))
+    ordered_keys = (
+        [k for k in keys if k.startswith("proj:")] + [k for k in keys if not k.startswith("proj:")]
+        if prefer_named_projects
+        else list(keys)
+    )
+
+    valid_keys: set = set()
+    valid_count = 0
+    for k in ordered_keys:
+        if len(ordered_keys) - len(valid_keys) <= 2:
+            break
+        b_len = len(buckets[k])
+        if valid_count < target_valid and (valid_count + b_len <= max_valid):
+            valid_keys.add(k)
+            valid_count += b_len
+        if valid_count >= target_valid:
+            break
+
+    test_keys: set = set()
+    test_count = 0
+    for k in ordered_keys:
+        if k in valid_keys:
+            continue
+        if len(ordered_keys) - len(valid_keys) - len(test_keys) <= 1:
+            break
+        b_len = len(buckets[k])
+        if test_count < target_test and (test_count + b_len <= max_test):
+            test_keys.add(k)
+            test_count += b_len
+        if test_count >= target_test:
+            break
+
+    if not valid_keys:
+        unused = [k for k in ordered_keys if k not in test_keys]
+        min_keep = 2 if not test_keys else 1
+        if len(unused) > min_keep:
+            pick = min(
+                unused,
+                key=lambda k: (0 if (prefer_named_projects and k.startswith("proj:")) else 1, len(buckets[k])),
+            )
+            valid_keys.add(pick)
+
+    if not test_keys:
+        unused = [k for k in ordered_keys if k not in valid_keys]
+        if len(unused) > 1:
+            pick = min(
+                unused,
+                key=lambda k: (0 if (prefer_named_projects and k.startswith("proj:")) else 1, len(buckets[k])),
+            )
+            test_keys.add(pick)
+
+    train_out: List[Dict[str, Any]] = []
+    valid_out: List[Dict[str, Any]] = []
+    test_out: List[Dict[str, Any]] = []
+    for k in keys:
+        if k in valid_keys:
+            valid_out.extend(buckets[k])
+        elif k in test_keys:
+            test_out.extend(buckets[k])
+        else:
+            train_out.extend(buckets[k])
+    return train_out, valid_out, test_out
+
+
+def split_train_valid_test(
+    records: Sequence[Dict[str, Any]],
+    valid_ratio: float = 0.05,
+    test_ratio: float = 0.0,
+    seed: int = 42,
+    split_strategy: str = "repo_grouped",
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    """Leak-free 2-way or 3-way split into `(train_records, valid_records, test_records, effective_strategy)`.
+    Whole project buckets (or whole conversation buckets) are assigned disjointly across all splits so
+    sibling context windows `:w1..:wN` and same-repo trajectories never leak between train, valid, and test."""
+    v_ratio = max(0.0, min(0.5, float(valid_ratio or 0.0)))
+    t_ratio = max(0.0, min(0.5, float(test_ratio or 0.0)))
+    if t_ratio <= 0.0:
+        tr, va, eff = split_train_valid(records, valid_ratio=v_ratio, seed=seed, split_strategy=split_strategy)
+        return tr, va, [], eff
+
+    total = len(records)
+    if total <= 1:
+        return list(records), [], [], "none"
+
+    if v_ratio <= 0.0:
+        tr, te, eff = split_train_valid(records, valid_ratio=t_ratio, seed=seed, split_strategy=split_strategy)
+        return tr, [], te, eff
+
+    rng = random.Random(seed)
+    if split_strategy == "repo_grouped":
+        generic_labels = {"", "unknown", "workspace", "home", "src"}
+        buckets: Dict[str, List[Dict[str, Any]]] = {}
+        for idx, rec in enumerate(records):
+            meta = rec.get("metadata") or {}
+            proj = str(meta.get("project") or "").strip().lower()
+            parent_cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or f"idx_{idx}")
+            key = f"__conv_{parent_cid}" if proj in generic_labels else f"proj:{proj}"
+            buckets.setdefault(key, []).append(rec)
+
+        named_project_count = sum(1 for k in buckets if k.startswith("proj:"))
+        if len(buckets) >= 3 and named_project_count >= 3:
+            tr, va, te = _assign_three_way_buckets(
+                buckets,
+                valid_ratio=v_ratio,
+                test_ratio=t_ratio,
+                rng=rng,
+                prefer_named_projects=True,
+            )
+            if tr and va and te:
+                return tr, va, te, "repo_grouped"
+
+    conv_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for idx, rec in enumerate(records):
+        meta = rec.get("metadata") or {}
+        cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or f"idx_{idx}")
+        conv_buckets.setdefault(cid, []).append(rec)
+
+    if len(conv_buckets) >= 2:
+        tr, va, te = _assign_three_way_buckets(
+            conv_buckets,
+            valid_ratio=v_ratio,
+            test_ratio=t_ratio,
+            rng=rng,
+            prefer_named_projects=False,
+        )
+        return tr, va, te, "random"
+
+    return list(records), [], [], "none"
+
+
+def _compute_holdout_leak_check(
+    train_records: Sequence[Dict[str, Any]],
+    valid_records: Sequence[Dict[str, Any]],
+    test_records: Sequence[Dict[str, Any]],
+    effective_split: str,
+) -> Dict[str, bool]:
+    """Verify zero parent_conversation_id overlap (and zero named project overlap for `repo_grouped`) across splits."""
+    generic_labels = {"", "unknown", "workspace", "home", "src"}
+    splits = [s for s in (train_records, valid_records, test_records) if s]
+    conv_sets: List[set] = []
+    repo_sets: List[set] = []
+    for sp in splits:
+        c_set: set = set()
+        r_set: set = set()
+        for rec in sp:
+            meta = rec.get("metadata") or {}
+            cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or "").strip()
+            if cid:
+                c_set.add(cid)
+            proj = str(meta.get("project") or "").strip().lower()
+            if proj and proj not in generic_labels:
+                r_set.add(proj)
+        conv_sets.append(c_set)
+        repo_sets.append(r_set)
+
+    zero_conv = True
+    zero_repo = True
+    for i in range(len(splits)):
+        for j in range(i + 1, len(splits)):
+            if conv_sets[i] & conv_sets[j]:
+                zero_conv = False
+            if repo_sets[i] & repo_sets[j]:
+                zero_repo = False
+    return {
+        "zero_conversation_overlap": zero_conv,
+        "zero_repo_overlap": zero_repo if effective_split == "repo_grouped" else zero_repo,
+    }
+
+
+def _deep_scrub_record(rec: Dict[str, Any], fw: SessionPrivacyFirewall) -> Dict[str, Any]:
+    """Fallback defense-in-depth scrub of a finalized export record if `verify_zero_leaks` flags a leak."""
+    def _walk(obj: Any, parent_key: str = "") -> Any:
+        if isinstance(obj, str):
+            return fw.scrub_text(obj)
+        if isinstance(obj, list):
+            return [_walk(item, parent_key) for item in obj]
+        if isinstance(obj, dict):
+            out_d: Dict[str, Any] = {}
+            for k, v in obj.items():
+                if k == "messages" and isinstance(v, list):
+                    out_d[k] = fw.scrub_messages(_clone_messages_shallow(v))
+                elif k == "metadata" and isinstance(v, dict):
+                    meta_copy = dict(v)
+                    if isinstance(meta_copy.get("project"), str):
+                        meta_copy["project"] = fw.scrub_text(meta_copy["project"])[:80]
+                    out_d[k] = meta_copy
+                elif k in ("schema_version", "dataset_format", "conversation_id", "parent_conversation_id", "type", "ability", "mask", "style", "role", "from", "tool_call_id", "id"):
+                    out_d[k] = v
+                else:
+                    out_d[k] = _walk(v, k)
+            return out_d
+        return obj
+
+    return _walk(rec)
+
+
 def export_sft_dataset(
     session_rows: Sequence[Dict[str, Any]],
     output_dir: Path,
@@ -2012,6 +2782,8 @@ def export_sft_dataset(
     negative_rows: Sequence[Dict[str, Any]] = (),
     test_ratio: float = 0.0,
     split_long_sessions: bool = True,
+    trust_pre_scrubbed: bool = False,
+    strip_harness_scaffolding: bool = False,
 ) -> Dict[str, Any]:
     """Prepare, validate, deduplicate, split into train.jsonl + valid.jsonl (+ optional test.jsonl), and write report.json.
     Never modifies the stored PostgreSQL archive; derives trainer-ready views non-destructively."""
@@ -2034,6 +2806,8 @@ def export_sft_dataset(
             system_prompt=system_prompt,
             tool_mode=tool_mode,
             stats=stats,
+            trust_pre_scrubbed=trust_pre_scrubbed,
+            strip_harness_scaffolding=strip_harness_scaffolding,
         )
         if rec is not None:
             sft_with_rows.append((rec, row))
@@ -2052,15 +2826,27 @@ def export_sft_dataset(
     if split_long_sessions and dataset_format not in ("grpo", "online_rl", "verl"):
         windowed_sft: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
         for rec, row in sft_with_rows:
-            for w_rec in split_record_into_context_windows(
+            wins = split_record_into_context_windows(
                 rec,
                 row,
                 student_context=student_context,
                 tool_mode=tool_mode,
                 stats=stats,
-            ):
+                skip_leak_check=True,
+            )
+            if not wins:
+                rejected.append({"id": row.get("id"), "errors": ["exceeds_student_context_indivisible"]})
+                continue
+            for w_rec in wins:
                 windowed_sft.append((w_rec, row))
         sft_with_rows = windowed_sft
+
+    row_by_conv: Dict[str, Dict[str, Any]] = {}
+    for rec, row in sft_with_rows:
+        rm = rec.get("metadata") or {}
+        for ck in (rm.get("conversation_id"), rm.get("parent_conversation_id")):
+            if ck:
+                row_by_conv[str(ck)] = row
 
     prepared: List[Dict[str, Any]] = []
     if dataset_format == "sft":
@@ -2074,13 +2860,16 @@ def export_sft_dataset(
             system_prompt=system_prompt,
             tool_mode=tool_mode,
             stats=stats,
+            trust_pre_scrubbed=trust_pre_scrubbed,
+            strip_harness_scaffolding=strip_harness_scaffolding,
+            skip_leak_check=True,
         )
         prepared = pref_pairs
         rejected.extend(pref_rej)
     elif dataset_format == "grpo":
         seen_prompts: set = set()
         for rec, row in sft_with_rows:
-            g_rec, g_errs = build_grpo_record(rec, row)
+            g_rec, g_errs = build_grpo_record(rec, row, skip_leak_check=True)
             if g_rec is None:
                 rejected.append({"id": row.get("id"), "errors": g_errs})
                 continue
@@ -2093,7 +2882,7 @@ def export_sft_dataset(
     elif dataset_format == "online_rl":
         seen_prompts = set()
         for rec, row in sft_with_rows:
-            o_rec, o_errs = build_online_rl_record(rec, row)
+            o_rec, o_errs = build_online_rl_record(rec, row, skip_leak_check=True)
             if o_rec is None:
                 rejected.append({"id": row.get("id"), "errors": o_errs})
                 continue
@@ -2113,13 +2902,16 @@ def export_sft_dataset(
             system_prompt=system_prompt,
             tool_mode=tool_mode,
             stats=stats,
+            trust_pre_scrubbed=trust_pre_scrubbed,
+            strip_harness_scaffolding=strip_harness_scaffolding,
+            skip_leak_check=True,
         )
         prepared = kto_rows
         rejected.extend(kto_rej)
     elif dataset_format == "verl":
         seen_prompts = set()
         for rec, row in sft_with_rows:
-            v_rec, v_errs = build_verl_record(rec, row)
+            v_rec, v_errs = build_verl_record(rec, row, skip_leak_check=True)
             if v_rec is None:
                 rejected.append({"id": row.get("id"), "errors": v_errs})
                 continue
@@ -2132,46 +2924,72 @@ def export_sft_dataset(
             prepared.append(v_rec)
     elif dataset_format == "llama_factory":
         for rec, row in sft_with_rows:
-            lf_rec, lf_errs = build_llama_factory_record(rec, row)
+            lf_rec, lf_errs = build_llama_factory_record(rec, row, skip_leak_check=True)
             if lf_rec is None:
                 rejected.append({"id": row.get("id"), "errors": lf_errs})
                 continue
             prepared.append(lf_rec)
     elif dataset_format == "prm":
         for rec, row in sft_with_rows:
-            prm_rec, prm_errs = build_prm_record(rec, row)
+            prm_rec, prm_errs = build_prm_record(rec, row, skip_leak_check=True)
             if prm_rec is None:
                 rejected.append({"id": row.get("id"), "errors": prm_errs})
                 continue
             prepared.append(prm_rec)
     elif dataset_format == "nemo_steerlm":
         for rec, row in sft_with_rows:
-            nm_rec, nm_errs = build_nemo_steerlm_record(rec, row)
+            nm_rec, nm_errs = build_nemo_steerlm_record(rec, row, skip_leak_check=True)
             if nm_rec is None:
                 rejected.append({"id": row.get("id"), "errors": nm_errs})
                 continue
             prepared.append(nm_rec)
 
-    total_holdout = max(0.0, min(0.5, float(valid_ratio or 0.0) + float(test_ratio or 0.0)))
-    train_records, holdout_records, effective_split = split_train_valid(
+    # Single authoritative JSON serialization + zero-leak verification pass across ALL emitted records
+    verified_prepared: List[Dict[str, Any]] = []
+    serialized_by_id: Dict[int, str] = {}
+    for rec in prepared:
+        line = json.dumps(rec, ensure_ascii=False)
+        leaks = verify_zero_leaks(line)
+        if not leaks:
+            verified_prepared.append(rec)
+            serialized_by_id[id(rec)] = line
+            continue
+
+        rec_meta = rec.get("metadata") or {}
+        cid = str(rec_meta.get("parent_conversation_id") or rec_meta.get("conversation_id") or "")
+        src_row = row_by_conv.get(cid)
+        if trust_pre_scrubbed:
+            fw = SessionPrivacyFirewall(
+                session_id=str((src_row or {}).get("id") or cid),
+                cwd=(src_row or {}).get("cwd") if src_row else None,
+            )
+            scrubbed_rec = _deep_scrub_record(rec, fw)
+            scrubbed_line = json.dumps(scrubbed_rec, ensure_ascii=False)
+            if not verify_zero_leaks(scrubbed_line) and (dataset_format != "sft" or not validate_record(scrubbed_rec)):
+                stats["fallback_rescrubbed_records"] += 1
+                verified_prepared.append(scrubbed_rec)
+                serialized_by_id[id(scrubbed_rec)] = scrubbed_line
+                continue
+
+        rejected.append({
+            "id": (src_row or {}).get("id") or cid,
+            "errors": [f"privacy_leak:{lk}" for lk in leaks],
+        })
+    prepared = verified_prepared
+
+    train_records, valid_records, test_records, effective_split = split_train_valid_test(
         prepared,
-        valid_ratio=total_holdout,
+        valid_ratio=float(valid_ratio or 0.0),
+        test_ratio=float(test_ratio or 0.0),
         seed=seed,
         split_strategy=split_strategy,
     )
-
-    test_records: List[Dict[str, Any]] = []
-    valid_records: List[Dict[str, Any]] = []
-    if holdout_records:
-        if test_ratio > 0 and len(holdout_records) >= 2:
-            test_share = float(test_ratio) / max(1e-6, total_holdout)
-            n_test = max(1, min(len(holdout_records) - (1 if valid_ratio > 0 else 0), round(len(holdout_records) * test_share)))
-            test_records = holdout_records[:n_test]
-            valid_records = holdout_records[n_test:]
-        elif test_ratio > 0 and valid_ratio <= 0:
-            test_records = holdout_records
-        else:
-            valid_records = holdout_records
+    holdout_leak_check = _compute_holdout_leak_check(
+        train_records,
+        valid_records,
+        test_records,
+        effective_split,
+    )
 
     if dataset_format == "verl":
         for split_label, split_list in (("train", train_records), ("valid", valid_records), ("test", test_records)):
@@ -2179,6 +2997,7 @@ def export_sft_dataset(
                 if isinstance(r.get("extra_info"), dict):
                     r["extra_info"]["split"] = split_label
                     r["extra_info"]["index"] = idx
+                serialized_by_id[id(r)] = json.dumps(r, ensure_ascii=False)
 
     train_path = output_dir / "train.jsonl"
     valid_path = output_dir / "valid.jsonl"
@@ -2188,16 +3007,16 @@ def export_sft_dataset(
 
     with train_path.open("w", encoding="utf-8") as fh:
         for r in train_records:
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+            fh.write(serialized_by_id.get(id(r), json.dumps(r, ensure_ascii=False)) + "\n")
 
     with valid_path.open("w", encoding="utf-8") as fh:
         for r in valid_records:
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+            fh.write(serialized_by_id.get(id(r), json.dumps(r, ensure_ascii=False)) + "\n")
 
     if test_records or test_ratio > 0:
         with test_path.open("w", encoding="utf-8") as fh:
             for r in test_records:
-                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+                fh.write(serialized_by_id.get(id(r), json.dumps(r, ensure_ascii=False)) + "\n")
 
     if dataset_format == "llama_factory":
         ds_base = output_dir.name
@@ -2249,9 +3068,11 @@ def export_sft_dataset(
         "tool_mode": tool_mode,
         "split_strategy": split_strategy,
         "effective_split_strategy": effective_split,
+        "holdout_leak_check": holdout_leak_check,
         "deduplicate_prefixes": deduplicate_prefixes,
         "prefix_duplicates_dropped": dedup_dropped,
         "split_long_sessions": split_long_sessions,
+        "strip_harness_scaffolding": strip_harness_scaffolding,
         "oversized_sessions_split": int(stats.get("oversized_sessions_split", 0)),
         "student_context": student_context,
         "split_seed": seed,
@@ -2268,7 +3089,8 @@ def export_sft_dataset(
         "estimated_tokens": {
             "total": sum(token_estimates),
             "median": token_estimates_sorted[len(token_estimates_sorted) // 2] if token_estimates_sorted else 0,
-            "p95": token_estimates_sorted[int(len(token_estimates_sorted) * 0.95)] if token_estimates_sorted else 0,
+            "p95": token_estimates_sorted[min(len(token_estimates_sorted) - 1, int(len(token_estimates_sorted) * 0.95))] if token_estimates_sorted else 0,
+            "max": token_estimates_sorted[-1] if token_estimates_sorted else 0,
         },
         "transform_counts": dict(stats),
         "validation": {"errors": 0, "zero_leak_verified": True},

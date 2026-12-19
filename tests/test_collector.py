@@ -2480,6 +2480,248 @@ class CollectorTestSuite(unittest.TestCase):
             proc2 = subprocess.run([node_bin, "-e", js_prog], capture_output=True, text=True, timeout=10)
             self.assertEqual(proc2.returncode, 0, msg=proc2.stderr or proc2.stdout)
 
+    def test_dataset_builder_context_budget_3way_split_hygiene_and_preview_api(self) -> None:
+        import socket
+        import threading
+        from src.db import PostgresTraceStore
+        from src.server import DualProtocolHTTPServer, create_handler
+        from src.sft_pipeline import validate_record
+
+        # 1. Parallel fan-out tool turn (14 parallel Write calls, ~140k chars total) + harness scaffolding + Codex JS exec
+        parallel_calls = []
+        parallel_results = []
+        for k in range(14):
+            cid = f"pw_{k}"
+            blob = f"// module_{k}\n" + ("export const val_" + str(k) + " = 12345;\n") * 320
+            parallel_calls.append({
+                "id": cid,
+                "type": "function",
+                "function": {
+                    "name": "Write",
+                    "arguments": json.dumps({"file_path": f"/workspace/project/src/mod_{k}.ts", "content": blob}),
+                },
+            })
+            parallel_results.append({
+                "role": "tool",
+                "tool_call_id": cid,
+                "content": f"Wrote mod_{k}.ts\n<system-reminder>Internal reminder {k}</system-reminder>",
+            })
+
+        def _make_repo_session(idx: int, repo_name: str, big: bool = False) -> dict:
+            msgs = [
+                {
+                    "role": "user",
+                    "content": f"<system-reminder>Stale memory</system-reminder>\nImplement feature {idx} in {repo_name}",
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": f"ts_{idx}", "type": "function", "function": {"name": "ToolSearch", "arguments": '{"query":"mcp"}'}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": f"ts_{idx}", "content": "Loaded MCP schema"},
+            ]
+            if big:
+                msgs.append({"role": "assistant", "reasoning_content": "Writing modules.", "content": "", "tool_calls": parallel_calls})
+                msgs.extend(parallel_results)
+            msgs.extend([
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"cx_{idx}",
+                            "type": "function",
+                            "function": {
+                                "name": "exec",
+                                "arguments": json.dumps({
+                                    "input": 'text(await tools.exec_command({cmd: "pytest -q", workdir: "/workspace/project"}))'
+                                }),
+                            },
+                        },
+                        {
+                            "id": f"wb_{idx}",
+                            "type": "function",
+                            "function": {
+                                "name": "exec",
+                                "arguments": json.dumps({
+                                    "input": 'text(await tools.web__run({open: [{ref_id: "https://example.com"}]}))'
+                                }),
+                            },
+                        },
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": f"cx_{idx}",
+                    "content": json.dumps([{"type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n12 passed in 0.08s"}]),
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": f"wb_{idx}",
+                    "content": "<persisted-output>\nOutput too large (40KB). Full output saved to: /workspace/.claude/tool-results/tmp1.txt\n\nPreview (first 2KB):\nExample Domain Docs</persisted-output>",
+                },
+                {"role": "assistant", "content": f"Feature {idx} completed and verified."},
+            ])
+            return {
+                "id": f"codex:builder-{idx}",
+                "agent": "codex",
+                "raw_session_id": f"builder-{idx}",
+                "project": repo_name,
+                "cwd": "/workspace/project",
+                "primary_model": "gpt-5.6-sol",
+                "has_verification": True,
+                "outcome": "success",
+                "effective_score": 5,
+                "messages": msgs,
+            }
+
+        sessions = [
+            _make_repo_session(1, "repo-alpha", big=True),
+            _make_repo_session(2, "repo-beta", big=True),
+            _make_repo_session(3, "repo-gamma", big=False),
+            _make_repo_session(4, "repo-delta", big=False),
+            _make_repo_session(5, "repo-epsilon", big=False),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            out_dir = Path(tmpd) / "builder_v2"
+            rep = export_sft_dataset(
+                sessions,
+                output_dir=out_dir,
+                reasoning_mode="inline",
+                student_context=16384,
+                valid_ratio=0.20,
+                test_ratio=0.20,
+                split_strategy="repo_grouped",
+                tool_mode="unified",
+                split_long_sessions=True,
+                strip_harness_scaffolding=True,
+                trust_pre_scrubbed=True,
+            )
+            # Every single emitted window must fit <= 16384 student_context!
+            self.assertLessEqual(rep["estimated_tokens"]["max"], 16384)
+            self.assertTrue(rep["holdout_leak_check"]["zero_conversation_overlap"])
+            self.assertTrue(rep["holdout_leak_check"]["zero_repo_overlap"])
+            self.assertGreater(rep["transform_counts"].get("harness_reminders_stripped", 0), 0)
+            self.assertGreater(rep["transform_counts"].get("harness_meta_tools_dropped", 0), 0)
+            self.assertGreater(rep["transform_counts"].get("persisted_outputs_cleaned", 0), 0)
+            self.assertGreater(rep["transform_counts"].get("codex_outputs_unwrapped", 0), 0)
+
+            train_r = [json.loads(l) for l in (out_dir / "train.jsonl").read_text("utf-8").splitlines() if l.strip()]
+            valid_r = [json.loads(l) for l in (out_dir / "valid.jsonl").read_text("utf-8").splitlines() if l.strip()]
+            test_r = [json.loads(l) for l in (out_dir / "test.jsonl").read_text("utf-8").splitlines() if l.strip()]
+            self.assertGreater(len(train_r), 0)
+            self.assertGreater(len(valid_r), 0)
+            self.assertGreater(len(test_r), 0)
+
+            all_emitted = train_r + valid_r + test_r
+            dumped_all = json.dumps(all_emitted)
+            self.assertNotIn("<system-reminder>", dumped_all)
+            self.assertNotIn("ToolSearch", dumped_all)
+            self.assertNotIn("/.claude/tool-results/", dumped_all)
+            self.assertNotIn("tools.exec_command", dumped_all)
+            for rec in all_emitted:
+                self.assertEqual(validate_record(rec), [])
+                self.assertLessEqual(rec["metadata"]["token_estimate"]["payload_tokens"], 16384)
+
+            # Verify non-shell Codex JS call `tools.web__run` stayed `exec` while shell call became `bash` (`pytest -q`)
+            used_tool_names = {
+                tc["function"]["name"]
+                for r in all_emitted
+                for m in r["messages"]
+                for tc in (m.get("tool_calls") or [])
+            }
+            self.assertIn("bash", used_tool_names)
+            self.assertIn("exec", used_tool_names)
+
+            # 2. Verify DB SQL filters (`max_score`, `exclude_failed_outcomes`, comma-separated `task_type`)
+            ps = PostgresTraceStore.__new__(PostgresTraceStore)
+            w_sql, w_params = ps._build_session_where({
+                "min_score": 1,
+                "max_score": 2,
+                "exclude_failed_outcomes": True,
+                "task_type": "bugfix,feature",
+            })
+            self.assertIn("effective_score <= %s", w_sql)
+            self.assertIn("COALESCE(outcome, '') <> 'failure'", w_sql)
+            self.assertIn("task_type = ANY(%s)", w_sql)
+            self.assertIn(["bugfix", "feature"], w_params)
+
+            # 3. Verify `/api/exports/<id>/preview` and `/api/exports/<id>/delete`
+            runs_mem = {
+                7: {
+                    "id": 7,
+                    "name": "builder_v2",
+                    "output_dir": str(out_dir),
+                    "report": rep,
+                    "train_records": len(train_r),
+                    "valid_records": len(valid_r),
+                }
+            }
+
+            class _PreviewStore:
+                def get_export_run(self, rid: int) -> Any:
+                    return runs_mem.get(rid)
+
+                def delete_export_run(self, rid: int) -> Any:
+                    return runs_mem.pop(rid, None)
+
+            class _NoBindSrv(DualProtocolHTTPServer):
+                def server_bind(self) -> None:
+                    self.server_name = "localhost"
+                    self.server_port = 8430
+
+                def server_activate(self) -> None:
+                    pass
+
+            h_cls = create_handler(_PreviewStore())  # type: ignore[arg-type]
+            h_cls.log_message = lambda self, fmt, *a: None  # type: ignore[assignment]
+            srv = _NoBindSrv(("127.0.0.1", 8430), h_cls, ssl_context=None)
+            try:
+                c1, s1 = socket.socketpair()
+                t1 = threading.Thread(target=srv.process_request_thread, args=(s1, ("127.0.0.1", 52001)))
+                t1.start()
+                c1.sendall(b"GET /api/exports/7/preview?file=train&limit=2&offset=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                raw1 = b""
+                while True:
+                    ch = c1.recv(65536)
+                    if not ch:
+                        break
+                    raw1 += ch
+                c1.close()
+                t1.join(timeout=5)
+                prev_json = json.loads(raw1.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+                self.assertEqual(len(prev_json["records"]), min(2, len(train_r)))
+                self.assertTrue(prev_json["files_status"]["train"]["exists"])
+
+                c2, s2 = socket.socketpair()
+                t2 = threading.Thread(target=srv.process_request_thread, args=(s2, ("127.0.0.1", 52002)))
+                t2.start()
+                body_del = b'{"delete_files": false}'
+                req_del = (
+                    b"POST /api/exports/7/delete HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Content-Type: application/json\r\nContent-Length: "
+                    + str(len(body_del)).encode()
+                    + b"\r\nConnection: close\r\n\r\n"
+                    + body_del
+                )
+                c2.sendall(req_del)
+                raw2 = b""
+                while True:
+                    ch = c2.recv(65536)
+                    if not ch:
+                        break
+                    raw2 += ch
+                c2.close()
+                t2.join(timeout=5)
+                del_json = json.loads(raw2.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+                self.assertTrue(del_json["ok"])
+                self.assertNotIn(7, runs_mem)
+            finally:
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -722,15 +722,34 @@ class PostgresTraceStore:
             clauses.append("effective_score >= %s")
             params.append(int(min_score))
 
+        max_score = filters.get("max_score")
+        if max_score is not None and str(max_score) != "":
+            clauses.append("effective_score <= %s")
+            params.append(int(max_score))
+
         outcome = filters.get("outcome")
         if outcome and outcome != "all":
             clauses.append("outcome = %s")
             params.append(str(outcome))
 
-        task_type = filters.get("task_type")
-        if task_type and task_type != "all":
+        if filters.get("exclude_failed_outcomes"):
+            clauses.append("COALESCE(outcome, '') <> 'failure'")
+
+        raw_tt = filters.get("task_types")
+        if raw_tt is None or raw_tt == "" or raw_tt == []:
+            raw_tt = filters.get("task_type")
+        task_types_list: List[str] = []
+        if isinstance(raw_tt, (list, tuple, set)):
+            task_types_list = [str(t).strip() for t in raw_tt if str(t).strip() and str(t).strip() != "all"]
+        elif isinstance(raw_tt, str) and raw_tt.strip():
+            task_types_list = [t.strip() for t in raw_tt.split(",") if t.strip() and t.strip() != "all"]
+
+        if len(task_types_list) > 1:
+            clauses.append("task_type = ANY(%s)")
+            params.append(task_types_list)
+        elif len(task_types_list) == 1:
             clauses.append("task_type = %s")
-            params.append(str(task_type))
+            params.append(task_types_list[0])
         elif filters.get("exclude_non_coding", False):
             clauses.append("COALESCE(task_type, '') <> 'non_coding'")
 
@@ -832,6 +851,7 @@ class PostgresTraceStore:
                 SELECT
                     id, agent, raw_session_id, is_subagent, cwd, project, primary_model,
                     has_verification, outcome, heuristic_score, llm_score, effective_score,
+                    task_type, difficulty,
                     privacy_quarantine, privacy_approved,
                     tool_definitions, messages, metadata
                 FROM sessions
@@ -1422,6 +1442,15 @@ class PostgresTraceStore:
         with self.connect() as conn:
             return conn.execute("SELECT * FROM export_runs WHERE id = %s", (int(run_id),)).fetchone()
 
+    def delete_export_run(self, run_id: int) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "DELETE FROM export_runs WHERE id = %s RETURNING *",
+                (int(run_id),),
+            ).fetchone()
+            conn.commit()
+            return row
+
     def get_dashboard_stats(self) -> Dict[str, Any]:
         with self.connect() as conn:
             totals = conn.execute(
@@ -1504,7 +1533,8 @@ class PostgresTraceStore:
 
             exports = conn.execute(
                 """
-                SELECT id, name, created_at, filters, options, train_records, valid_records, rejected_records, output_dir
+                SELECT id, name, created_at, filters, options, train_records, valid_records, rejected_records, output_dir,
+                       (report - 'rejected_details') AS report
                 FROM export_runs
                 ORDER BY created_at DESC
                 LIMIT 15
