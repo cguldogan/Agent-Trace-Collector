@@ -2222,12 +2222,13 @@ class CollectorTestSuite(unittest.TestCase):
         self.assertFalse(up_to_date["update_available"])
         self.assertEqual(up_to_date["latest_version"], loc["version"])
 
+        future_ver = f"{parse_semver_tuple(loc['version'])[0] + 1}.0.0"
         newer_remote = {
-            "version": "1.10.0",
+            "version": future_ver,
             "released_at": "2026-12-30",
             "releases": [
                 {
-                    "version": "1.10.0",
+                    "version": future_ver,
                     "date": "2026-12-30",
                     "title": "Multi-node fleet sync",
                     "highlights": [{"tag": "Sync", "title": "Fleet mirror", "desc": "Sync across workstations."}],
@@ -2237,9 +2238,9 @@ class CollectorTestSuite(unittest.TestCase):
         }
         has_upd = build_version_payload(local_doc=loc, remote_doc=newer_remote)
         self.assertTrue(has_upd["update_available"])
-        self.assertEqual(has_upd["latest_version"], "1.10.0")
+        self.assertEqual(has_upd["latest_version"], future_ver)
         self.assertEqual(len(has_upd["upstream_releases"]), 1)
-        self.assertEqual(has_upd["upstream_releases"][0]["version"], "1.10.0")
+        self.assertEqual(has_upd["upstream_releases"][0]["version"], future_ver)
 
     def test_dashboard_turn_format_toggle_and_xss_safety(self) -> None:
         import shutil
@@ -3494,6 +3495,213 @@ class CollectorTestSuite(unittest.TestCase):
             """
             proc_js = subprocess.run([node_bin, "-e", js_test], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=15)
             self.assertEqual(proc_js.returncode, 0, msg=proc_js.stderr or proc_js.stdout)
+
+    def test_v1100_tech_stack_pins_apple_398d_tls_repair_and_mobileconfig(self) -> None:
+        import plistlib
+        import shutil
+        import subprocess
+        import threading
+        import urllib.request
+        from src.db import normalize_tech_tag
+        from src.server import (
+            DualProtocolHTTPServer,
+            build_apple_ca_mobileconfig,
+            create_handler,
+            ensure_ssl_context,
+            inspect_tls_certificate,
+        )
+
+        # 1. Tech tag normalization aliases (.NET / C# / Next.js / C++ / Tailwind CSS)
+        self.assertEqual(normalize_tech_tag(".NET"), "dotnet")
+        self.assertEqual(normalize_tech_tag("C#"), "dotnet")
+        self.assertEqual(normalize_tech_tag("Next.js"), "nextjs")
+        self.assertEqual(normalize_tech_tag("C++"), "cpp")
+        self.assertEqual(normalize_tech_tag("Tailwind CSS"), "tailwind")
+        self.assertEqual(normalize_tech_tag("SwiftUI"), "swiftui")
+        self.assertIsNone(normalize_tech_tag("   "))
+
+        # 2. Apple/Chrome 398-day TLS auto-repair preserving existing LAN + Tailscale SANs & identical Root CA
+        openssl_bin = shutil.which("openssl")
+        with tempfile.TemporaryDirectory() as tmpd:
+            cdir = Path(tmpd) / "certs"
+            cdir.mkdir(parents=True, exist_ok=True)
+            if openssl_bin:
+                # Mint a Local CA + oversized 825-day leaf cert with LAN & Tailscale SANs (simulating pre-v1.10.0)
+                ca_key = cdir / "ca.key"
+                ca_crt = cdir / "ca.crt"
+                leaf_key = cdir / "tls.key"
+                leaf_crt = cdir / "tls.crt"
+                csr = cdir / "tls.csr"
+                ext = cdir / "tls.ext"
+                subprocess.run([openssl_bin, "genrsa", "-out", str(ca_key), "2048"], check=True, capture_output=True)
+                subprocess.run(
+                    [
+                        openssl_bin, "req", "-x509", "-new", "-nodes", "-key", str(ca_key),
+                        "-sha256", "-days", "3650",
+                        "-subj", "/CN=Agent Trace Collector Local CA/O=Agent Trace Collector",
+                        "-addext", "basicConstraints=critical,CA:TRUE",
+                        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                        "-out", str(ca_crt),
+                    ],
+                    check=True, capture_output=True,
+                )
+                orig_ca_bytes = ca_crt.read_bytes()
+                ext.write_text(
+                    "basicConstraints=CA:FALSE\n"
+                    "subjectAltName=DNS:localhost,DNS:Mac-mini.local,DNS:mac-mini.billfish-mora.ts.net,IP:127.0.0.1,IP:192.168.68.76,IP:100.126.2.24\n"
+                    "extendedKeyUsage=serverAuth\n"
+                    "keyUsage=digitalSignature,keyEncipherment\n",
+                    encoding="utf-8",
+                )
+                subprocess.run([openssl_bin, "genrsa", "-out", str(leaf_key), "2048"], check=True, capture_output=True)
+                subprocess.run([openssl_bin, "req", "-new", "-key", str(leaf_key), "-subj", "/CN=Agent Trace Collector", "-out", str(csr)], check=True, capture_output=True)
+                subprocess.run(
+                    [openssl_bin, "x509", "-req", "-in", str(csr), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(leaf_crt), "-days", "825", "-sha256", "-extfile", str(ext)],
+                    check=True, capture_output=True,
+                )
+                before_info = inspect_tls_certificate(cdir)
+                self.assertFalse(before_info["apple_398d_compliant"])
+                self.assertGreater(before_info["validity_days"], 800)
+
+                # Calling ensure_ssl_context must auto-reissue to <=397 days while preserving Root CA & all SANs!
+                ctx = ensure_ssl_context(cdir)
+                self.assertIsNotNone(ctx)
+                self.assertEqual(ca_crt.read_bytes(), orig_ca_bytes)
+                after_info = inspect_tls_certificate(cdir)
+                self.assertTrue(after_info["apple_398d_compliant"])
+                self.assertLessEqual(after_info["validity_days"], 397)
+                self.assertIn("DNS:Mac-mini.local", after_info["sans"])
+                self.assertIn("DNS:mac-mini.billfish-mora.ts.net", after_info["sans"])
+                self.assertIn("IP:192.168.68.76", after_info["sans"])
+                self.assertIn("IP:100.126.2.24", after_info["sans"])
+
+                # 3. Validate Apple .mobileconfig profile XML & HTTP endpoints (/api/tls/status, /api/tls/ca.crt, /api/tls/ca.mobileconfig, POST /tech-tags)
+                mc_bytes = build_apple_ca_mobileconfig(ca_crt.read_bytes())
+                plist_doc = plistlib.loads(mc_bytes)
+                self.assertEqual(plist_doc["PayloadType"], "Configuration")
+                self.assertEqual(plist_doc["PayloadContent"][0]["PayloadType"], "com.apple.security.root")
+
+                class _PinMockStore:
+                    def __init__(self) -> None:
+                        self.tags = ["python", "docker"]
+                        self.pinned: list[str] = []
+
+                    def get_dashboard_stats(self) -> dict:
+                        return {
+                            "totals": {"total_sessions": 1},
+                            "by_agent": [], "by_model": [], "by_signal": {},
+                            "by_tech": [{"tech": "dotnet", "tag": "dotnet", "sessions": 4, "top_level": 4, "high_quality": 3, "sft_tokens": 50000, "cost_usd": 1.25}],
+                        }
+
+                    def update_session_tech_tags(self, session_id: str, add_tags=None, remove_tags=None):
+                        if session_id != "codex:pin-1":
+                            return None
+                        for t in (add_tags or []):
+                            nt = normalize_tech_tag(t)
+                            if nt and nt not in self.tags:
+                                self.tags.append(nt)
+                            if nt and nt not in self.pinned:
+                                self.pinned.append(nt)
+                        for t in (remove_tags or []):
+                            nt = normalize_tech_tag(t)
+                            if nt in self.tags:
+                                self.tags.remove(nt)
+                            if nt in self.pinned:
+                                self.pinned.remove(nt)
+                        return {"id": session_id, "tech_tags": sorted(self.tags), "pinned_tech_tags": sorted(self.pinned)}
+
+                import src.server as srv_mod
+                orig_certs_dir = srv_mod.CERTS_DIR
+                srv_mod.CERTS_DIR = cdir
+                httpd = DualProtocolHTTPServer(("127.0.0.1", 0), create_handler(_PinMockStore()), ssl_context=ctx, certs_dir=cdir)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tls/status", timeout=5) as r_tls:
+                        tls_json = json.loads(r_tls.read().decode("utf-8"))
+                        self.assertTrue(tls_json["apple_398d_compliant"])
+                        self.assertEqual(tls_json["ca_crt_url"], "/api/tls/ca.crt")
+                        self.assertEqual(tls_json["mobileconfig_url"], "/api/tls/ca.mobileconfig")
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tls/ca.crt", timeout=5) as r_ca:
+                        self.assertIn("application/x-x509-ca-cert", r_ca.headers.get("Content-Type", ""))
+                        self.assertIn(b"BEGIN CERTIFICATE", r_ca.read())
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tls/ca.mobileconfig", timeout=5) as r_mc:
+                        self.assertIn("application/x-apple-aspen-config", r_mc.headers.get("Content-Type", ""))
+                        self.assertEqual(plistlib.loads(r_mc.read())["PayloadType"], "Configuration")
+                    req_pin = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/sessions/codex%3Apin-1/tech-tags",
+                        data=json.dumps({"add": [".NET", "React"]}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_pin, timeout=5) as r_pin:
+                        pin_res = json.loads(r_pin.read().decode("utf-8"))
+                        self.assertTrue(pin_res["ok"])
+                        self.assertIn("dotnet", pin_res["tech_tags"])
+                        self.assertIn("react", pin_res["pinned_tech_tags"])
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    srv_mod.CERTS_DIR = orig_certs_dir
+
+        # 4. Frontend Tech Stack Pins + Phone CSS + HTTPS/Phone Modal checks
+        dash_html = (Path(__file__).resolve().parent.parent / "src" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("viewport-fit=cover", dash_html)
+        self.assertIn("100dvh", dash_html)
+        self.assertIn("touch-action: none", dash_html)
+        self.assertIn("explorerTechPinBar", dash_html)
+        self.assertIn("mobileFilterToggleBtn", dash_html)
+        self.assertIn("sslModal", dash_html)
+        self.assertIn("/api/tls/ca.mobileconfig", dash_html)
+        node_bin = shutil.which("node")
+        if node_bin:
+            js_pin_test = r"""
+            const fs = require('fs');
+            const vm = require('vm');
+            const html = fs.readFileSync('src/dashboard.html', 'utf8');
+            const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+            const els = {};
+            function mkEl() {
+              return {
+                style: {}, classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+                addEventListener(){}, removeEventListener(){}, querySelector(){ return mkEl(); },
+                querySelectorAll(){ return []; },
+                getContext(){ return { save(){}, scale(){}, restore(){}, clearRect(){}, fillRect(){}, strokeRect(){} }; },
+                getBoundingClientRect(){ return { width: 390, height: 44, top: 0, left: 0 }; },
+                scrollIntoView(){}, scrollTo(){}, setAttribute(){}, appendChild(){}, insertAdjacentHTML(){},
+                scrollTop: 0, offsetHeight: 80, offsetWidth: 390, clientWidth: 390, width: 390, height: 44,
+                innerHTML: '', textContent: '', value: '', options: [], dataset: {},
+              };
+            }
+            const sandbox = {
+              console, setTimeout: () => 1, clearTimeout(){}, setInterval: () => 1, clearInterval(){},
+              fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+              URLSearchParams, encodeURIComponent, decodeURIComponent, Math, Date, JSON, Number, String, Boolean, Array, Object, Set, Map, RegExp, Promise,
+              localStorage: { getItem: () => null, setItem(){} },
+              history: { replaceState(){} },
+              navigator: { clipboard: { writeText: () => Promise.resolve() } },
+              window: { innerWidth: 390, devicePixelRatio: 3, location: { search: '', hash: '', protocol: 'http:', host: '192.168.68.76:8430', pathname: '/', origin: 'http://192.168.68.76:8430' }, addEventListener(){} },
+              document: {
+                cookie: '', body: mkEl(), activeElement: null,
+                getElementById: id => (els[id] = els[id] || mkEl()),
+                querySelector: () => mkEl(),
+                querySelectorAll: () => [],
+                addEventListener(){},
+                createElement: () => mkEl(),
+              },
+            };
+            vm.createContext(sandbox);
+            vm.runInContext(script, sandbox);
+            const pinDotnet = sandbox.renderTechPin('dotnet');
+            const pinReact = sandbox.renderTechPin('react');
+            const pinXss = sandbox.renderTechPin('<img src=x onerror=1>');
+            if (!pinDotnet.includes('.NET')) throw new Error('Expected .NET label in ' + pinDotnet);
+            if (!pinReact.includes('React')) throw new Error('Expected React label in ' + pinReact);
+            if (pinXss.includes('<img')) throw new Error('Unescaped XSS in renderTechPin: ' + pinXss);
+            """
+            proc_pin = subprocess.run([node_bin, "-e", js_pin_test], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc_pin.returncode, 0, msg=proc_pin.stderr or proc_pin.stdout)
 
 
 if __name__ == "__main__":

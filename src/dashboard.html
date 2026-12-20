@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <meta name="theme-color" content="#131822" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -1333,6 +1333,7 @@
     display: block;
     width: 100%;
     height: 44px;
+    touch-action: none;
   }
   .d-minimap-legend {
     display: flex;
@@ -1395,83 +1396,481 @@
     pointer-events: none;
   }
 
+  .drawer-head-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 0;
+  }
+  .drawer-close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 34px;
+    min-height: 34px;
+    padding: 4px 10px;
+    font-size: 14px;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+  .drawer-body .turn,
+  .drawer-body .fmt-body,
+  .drawer-body .fmt-code-wrap,
+  .drawer-body .fmt-tc-card,
+  .drawer-body .fmt-xml-card,
+  .drawer-body .fmt-diff-box,
+  .drawer-body .fmt-table-wrap {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .drawer-body pre {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Tech Stack Pins (Overview, Quick-Pin Bar, Explorer Rows, Drawer Editor) */
+  .tech-pin-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 2px 2px 10px;
+    margin-bottom: 6px;
+  }
+  .tech-pin-bar::-webkit-scrollbar { display: none; }
+  .tech-pin-bar-lbl {
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+    margin-right: 2px;
+  }
+  .tech-pin-group {
+    display: inline-flex;
+    align-items: stretch;
+    border-radius: 999px;
+    border: 1px solid var(--tp-border, rgba(139, 150, 168, 0.34));
+    background: var(--tp-bg, rgba(139, 150, 168, 0.12));
+    color: var(--tp-color, var(--text));
+    overflow: hidden;
+    flex-shrink: 0;
+    max-width: 100%;
+    transition: border-color 0.14s ease, filter 0.14s ease, box-shadow 0.14s ease;
+  }
+  .tech-pin-group:hover { filter: brightness(1.14); }
+  .tech-pin-group.active {
+    border-color: var(--tp-color, var(--accent));
+    box-shadow: 0 0 0 1px var(--tp-color, var(--accent)), 0 2px 10px rgba(88, 166, 255, 0.22);
+    filter: brightness(1.18);
+  }
+  .tech-pin {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--tp-border, rgba(139, 150, 168, 0.34));
+    background: var(--tp-bg, rgba(139, 150, 168, 0.12));
+    color: var(--tp-color, var(--text));
+    font-size: 11.5px;
+    font-weight: 600;
+    font-family: var(--mono);
+    line-height: 1.25;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: border-color 0.14s ease, filter 0.14s ease, box-shadow 0.14s ease;
+  }
+  .tech-pin:hover { filter: brightness(1.16); border-color: var(--tp-color, var(--accent)); }
+  .tech-pin.active {
+    border-color: var(--tp-color, var(--accent));
+    box-shadow: 0 0 0 1px var(--tp-color, var(--accent)), 0 2px 10px rgba(88, 166, 255, 0.22);
+    filter: brightness(1.18);
+  }
+  .tech-pin-group > .tech-pin {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    filter: none;
+  }
+  .tech-pin-group > .tech-pin:hover { filter: none; }
+  .tech-pin-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--tp-color, var(--accent));
+    flex-shrink: 0;
+  }
+  .tech-pin-cnt {
+    font-size: 10.5px;
+    opacity: 0.78;
+    font-weight: 500;
+  }
+  .tech-pin-tok {
+    font-size: 10px;
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .tech-pin.compact {
+    padding: 1px 7px;
+    font-size: 10.5px;
+    gap: 4px;
+  }
+  .tech-pin.compact .tech-pin-dot { width: 5px; height: 5px; }
+  .tech-pin-aux {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-left: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 0;
+    background: transparent;
+    color: inherit;
+    padding: 2px 6px;
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.8;
+  }
+  .tech-pin-aux:hover { opacity: 1; background: rgba(255, 255, 255, 0.08); }
+  .tech-pin-aux.is-star { color: var(--yellow); opacity: 1; }
+  .tech-pin-aux.is-rm:hover { color: var(--red); background: rgba(248, 81, 73, 0.16); }
+  .row-tech-pins {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-top: 4px;
+  }
+  .tech-pin-more {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-family: var(--mono);
+    color: var(--muted);
+    background: rgba(139, 150, 168, 0.12);
+    border: 1px solid var(--border);
+  }
+  .overview-tech-cloud {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    align-items: center;
+  }
+  .drawer-tech-strip {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .drawer-tech-add-btn {
+    padding: 2px 9px;
+    font-size: 11.5px;
+    border-radius: 999px;
+    border: 1px dashed rgba(88, 166, 255, 0.52);
+    background: rgba(88, 166, 255, 0.08);
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .drawer-tech-add-btn:hover {
+    background: rgba(88, 166, 255, 0.18);
+    border-color: var(--accent);
+  }
+  .drawer-tech-add-form {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+  .drawer-tech-add-form input {
+    width: 175px;
+    max-width: 100%;
+    padding: 3px 8px;
+    font-size: 12px;
+    border-radius: 6px;
+    background: #090d14;
+  }
+
+  /* Collapsible Mobile Filter Controls (Desktop = inline flow via display:contents) */
+  .filters-primary,
+  .filters-secondary {
+    display: contents;
+  }
+  .mobile-filter-toggle {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .mobile-filter-toggle.has-active {
+    border-color: var(--accent);
+    background: rgba(88, 166, 255, 0.15);
+    color: var(--accent);
+  }
+
+  /* HTTPS / Phone Access Header Pill & Modal */
+  .ssl-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-family: var(--mono);
+    font-weight: 600;
+    border-radius: 999px;
+    background: rgba(88, 166, 255, 0.12);
+    border: 1px solid rgba(88, 166, 255, 0.36);
+    color: #9ecbff;
+    cursor: pointer;
+  }
+  .ssl-btn:hover {
+    border-color: var(--accent);
+    background: rgba(88, 166, 255, 0.22);
+  }
+  .ssl-btn.ssl-ok {
+    background: rgba(63, 185, 80, 0.14);
+    border-color: rgba(63, 185, 80, 0.48);
+    color: var(--green);
+  }
+  .ssl-btn.ssl-warn {
+    background: rgba(210, 153, 34, 0.18);
+    border-color: rgba(210, 153, 34, 0.52);
+    color: var(--yellow);
+  }
+  .ssl-status-box {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 12px 14px;
+    background: #0d121a;
+    margin-bottom: 12px;
+  }
+  .ssl-san-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .ssl-san-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: rgba(88, 166, 255, 0.10);
+    border: 1px solid rgba(88, 166, 255, 0.34);
+    color: #a5d6ff;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    cursor: pointer;
+    max-width: 100%;
+    word-break: break-all;
+  }
+  .ssl-san-pill:hover {
+    background: rgba(88, 166, 255, 0.22);
+    border-color: var(--accent);
+  }
+  .ssl-opt-card {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 13px 14px;
+    background: var(--panel-2);
+    margin-bottom: 12px;
+  }
+  .ssl-opt-card.opt-tailscale {
+    border-color: rgba(63, 185, 80, 0.42);
+    background: linear-gradient(180deg, rgba(63, 185, 80, 0.06), rgba(26, 33, 48, 0.96));
+  }
+  .ssl-dl-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 10px 0;
+  }
+  .ssl-dl-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 13px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 600;
+    text-decoration: none;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+  }
+  .ssl-dl-btn.primary-dl {
+    background: #1f6feb;
+    border-color: #388bfd;
+    color: #fff;
+  }
+  .ssl-dl-btn.primary-dl:hover { background: #388bfd; }
+  .ssl-dl-btn:hover { border-color: var(--accent); }
+  .ssl-steps {
+    margin: 8px 0 10px;
+    padding-left: 18px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .ssl-steps li { margin: 4px 0; }
+  .ssl-steps strong { color: var(--text); }
+  .ssl-cmd-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: #090c10;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    margin-top: 6px;
+  }
+  .ssl-cmd-code {
+    font-family: var(--mono);
+    font-size: 11.8px;
+    color: #a5d6ff;
+    overflow-x: auto;
+    white-space: nowrap;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
   /* Responsive Tablet & Mobile Layout */
   @media (max-width: 768px) {
     /* Prevent iOS Safari auto-zoom on form focus & improve touch targets */
-    button, select, input, textarea { font-size: 16px; min-height: 40px; }
-    .turn-fmt-btn { font-size: 11.5px; min-height: 26px; padding: 2px 9px; }
-    .fmt-copy-btn { font-size: 11px; min-height: 24px; padding: 2px 8px; }
-    .d-nav-icon-btn { font-size: 12.5px; min-height: 30px; padding: 3px 9px; }
+    input, select, textarea { font-size: 16px; min-height: 40px; }
+    button { font-size: 14px; min-height: 38px; }
+    .ver-btn, .ssl-btn { font-size: 11px; min-height: 28px; padding: 3px 9px; }
+    .tech-pin { font-size: 11.5px; min-height: 28px; padding: 3px 9px; }
+    .tech-pin.compact { font-size: 10.5px; min-height: 24px; padding: 2px 7px; }
+    .tech-pin-aux { min-height: 28px; min-width: 26px; padding: 2px 7px; }
+    .drawer-tech-add-btn { font-size: 12px; min-height: 30px; padding: 3px 10px; }
+    .drawer-tech-add-form input { font-size: 16px; min-height: 36px; width: 100%; }
+    .turn-fmt-btn { font-size: 11.5px; min-height: 28px; padding: 2px 9px; }
+    .fmt-copy-btn { font-size: 11px; min-height: 26px; padding: 2px 8px; }
+    .d-nav-icon-btn { font-size: 12.5px; min-height: 32px; padding: 3px 9px; }
     .d-nav-pill { font-size: 11.5px; min-height: 28px; padding: 3px 9px; }
     .sig-pill-btn { font-size: 11.5px; min-height: 28px; padding: 3px 9px; }
-    .lineage-pill { font-size: 12px; min-height: 30px; padding: 4px 10px; }
+    .lineage-pill { font-size: 12px; min-height: 32px; padding: 4px 10px; }
     #dTurnSearchInput { font-size: 16px; min-height: 34px; padding: 4px 9px; }
-    .pill select { min-height: 28px; font-size: 14px; }
+    .pill select { min-height: 28px; font-size: 16px; }
     .chk input[type="checkbox"] { width: 18px; height: 18px; min-height: 18px; flex-shrink: 0; }
     .form-grid { grid-template-columns: 1fr; gap: 12px; }
-  }
 
-  @media (max-width: 720px) {
-    header {
+    header, header.topbar {
       position: static;
-      padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
+      padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 10px max(12px, env(safe-area-inset-left, 0px));
       gap: 8px;
     }
     .brand { font-size: 15px; flex-wrap: wrap; gap: 6px; }
     .brand-sub { display: none; }
     .worker-bar { width: 100%; gap: 6px; justify-content: space-between; }
-    #workerPill { flex: 1 1 100%; justify-content: flex-start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .worker-bar > label.pill { flex: 1 1 auto; justify-content: space-between; }
-    #scanBtn { flex: 0 0 auto; min-height: 34px; padding: 5px 12px; font-size: 13px; }
+    .worker-pill-wrap { flex: 1 1 100%; min-width: 0; }
+    #workerPill { width: 100%; justify-content: flex-start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .worker-bar > label.pill { flex: 1 1 auto; justify-content: space-between; min-width: 0; }
+    #scanBtn { flex: 0 0 auto; min-height: 36px; padding: 5px 12px; font-size: 13px; }
 
     .hide-sm { display: none; }
     .tabs {
       position: sticky;
       top: 0;
       z-index: 25;
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 4px;
-      padding: 8px 10px 0;
+      display: flex;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+      white-space: nowrap;
+      gap: 6px;
+      padding: 8px max(10px, env(safe-area-inset-right, 0px)) 0 max(10px, env(safe-area-inset-left, 0px));
       background: rgba(11, 14, 20, 0.96);
       backdrop-filter: blur(8px);
       -webkit-backdrop-filter: blur(8px);
     }
+    .tabs::-webkit-scrollbar { display: none; }
     .tab {
-      padding: 9px 4px;
-      font-size: 12.5px;
-      min-height: 38px;
+      flex: 0 0 auto;
+      padding: 9px 14px;
+      font-size: 13px;
+      min-height: 40px;
       text-align: center;
       white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
     }
 
-    main { padding: 12px 12px 36px; }
+    main {
+      padding: 12px max(12px, env(safe-area-inset-right, 0px)) calc(36px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+    }
     .card { padding: 12px; }
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
-    .kpi { padding: 10px 12px; }
+    .kpi { padding: 10px 12px; min-width: 0; overflow: hidden; }
     .kpi:last-child:nth-child(odd) { grid-column: 1 / -1; }
-    .kpi-val { font-size: 20px; }
+    .kpi-val { font-size: 20px; word-break: break-word; }
+    .kpi-sub { font-size: 11px; overflow-wrap: anywhere; }
 
     /* Compact swipeable overview tables */
-    #agentTable th, #agentTable td, #modelTable th, #modelTable td {
+    #agentTable th, #agentTable td, #modelTable th, #modelTable td, #scoreTable th, #scoreTable td {
       padding: 7px 8px;
       white-space: nowrap;
       font-size: 12px;
     }
 
-    /* Touch-friendly Explorer filter grid */
+    /* Collapsible Mobile Filter Drawer in Trajectory Explorer */
     .filters {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+      padding: 10px;
+      margin-bottom: 8px;
+    }
+    .filters-primary {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+    }
+    .filters-primary > #fQuery {
+      flex: 1 1 0;
+      min-width: 0 !important;
+      width: 100%;
+    }
+    .mobile-filter-toggle {
+      display: inline-flex;
+      min-height: 40px;
+      padding: 6px 12px;
+      font-size: 13.5px;
+    }
+    .filters-secondary {
+      display: none;
+    }
+    .filters.filters-expanded .filters-secondary {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 8px;
-      padding: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
     }
-    .filters > #fQuery { grid-column: 1 / -1; min-width: 0 !important; width: 100%; }
-    .filters > select { width: 100%; min-width: 0; }
-    .filters > label.chk { font-size: 12.5px; min-height: 30px; }
-    .filters > button { width: 100%; height: 100%; font-size: 14px; }
+    .filters-secondary > select { width: 100%; min-width: 0; }
+    .filters-secondary > label.chk { font-size: 12.5px; min-height: 30px; }
+    .filters-secondary > button { width: 100%; font-size: 13.5px; }
+    .filters-secondary > button.primary { grid-column: 1 / -1; }
 
     /* Native Mobile Card Layout for Trajectory Explorer (#sessionsTable) */
     #sessionsTable, #sessionsTable tbody { display: block; width: 100%; }
@@ -1483,9 +1882,11 @@
       gap: 6px 8px;
       background: var(--panel-2);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
+      border-radius: 9px;
+      padding: 11px 12px;
       margin-bottom: 9px;
+      max-width: 100%;
+      overflow: hidden;
     }
     #sessionsTable tr.row-processing {
       border-color: rgba(188, 140, 255, 0.68);
@@ -1498,6 +1899,7 @@
       border: none;
       padding: 0;
       font-size: 12px;
+      min-width: 0;
     }
     #sessionsTable td[colspan] { width: 100%; padding: 8px 2px; }
     #sessionsTable td.sc-agent { order: 1; }
@@ -1513,13 +1915,15 @@
       margin: 2px 0;
       word-break: break-word;
     }
-    #sessionsTable td.sc-model  { order: 6; color: var(--text); font-weight: 500; }
-    #sessionsTable td.sc-proj   { order: 7; }
+    #sessionsTable td.sc-model  { order: 6; color: var(--text); font-weight: 500; word-break: break-word; }
+    #sessionsTable td.sc-proj   { order: 7; word-break: break-word; }
+    #sessionsTable td.sc-proj:empty { display: none; }
     #sessionsTable td.sc-proj:not(:empty)::before { content: "• "; color: var(--border); }
     #sessionsTable td.sc-counts { order: 8; color: var(--muted); }
     #sessionsTable td.sc-counts::before { content: "• "; color: var(--border); }
     #sessionsTable td.sc-tok    { order: 9; margin-left: auto; color: var(--accent); font-weight: 600; }
     #sessionsTable td.sc-act    { order: 10; }
+    #sessionsTable td.sc-act button { min-height: 28px; font-size: 11.5px; padding: 3px 9px; }
 
     /* Native Mobile Card Layout for Recent Exports (#exportsTable) */
     #exportsTable, #exportsTable tbody { display: block; width: 100%; }
@@ -1533,8 +1937,10 @@
       border-radius: 8px;
       padding: 10px 12px;
       margin-bottom: 9px;
+      max-width: 100%;
+      overflow: hidden;
     }
-    #exportsTable td { border: none; padding: 0; font-size: 12px; }
+    #exportsTable td { border: none; padding: 0; font-size: 12px; min-width: 0; }
     #exportsTable td[colspan] { width: 100%; padding: 8px 2px; }
     #exportsTable td.ec-id    { order: 1; color: var(--muted); }
     #exportsTable td.ec-name  { order: 2; font-size: 13.5px; }
@@ -1558,6 +1964,7 @@
     /* Full-screen Edge-to-Edge Mobile Trajectory Inspector Drawer */
     .drawer {
       width: 100vw;
+      max-width: 100vw;
       height: 100dvh;
       border-left: none;
       padding-bottom: env(safe-area-inset-bottom, 0px);
@@ -1565,16 +1972,50 @@
     .drawer-head {
       flex-direction: column;
       align-items: stretch;
-      padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 10px;
+      padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 10px max(12px, env(safe-area-inset-left, 0px));
       gap: 8px;
     }
+    .drawer-close-btn {
+      min-width: 40px;
+      min-height: 40px;
+      padding: 6px 10px;
+      font-size: 16px;
+    }
     .drawer-controls { width: 100%; flex-wrap: wrap; }
-    .drawer-controls select { flex: 1 1 180px; min-width: 0; font-size: 14px; min-height: 36px; }
-    .drawer-controls button { flex: 0 0 auto; min-height: 36px; font-size: 13.5px; padding: 6px 12px; }
-    .drawer-body { padding: 12px; }
-    .d-nav-toolbar { top: -12px; padding: 7px 8px; }
+    .drawer-controls select { flex: 1 1 160px; min-width: 0; font-size: 16px; min-height: 38px; }
+    .drawer-controls button { flex: 0 0 auto; min-height: 38px; font-size: 13.5px; padding: 6px 12px; }
+    .drawer-body {
+      padding: 10px max(10px, env(safe-area-inset-right, 0px)) calc(14px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+    }
+    .d-nav-toolbar { top: -10px; padding: 6px 8px; }
+    .d-nav-row-a { gap: 5px; margin-bottom: 5px; }
     .d-search-box { flex: 1 1 100%; }
+    .d-nav-pills-strip {
+      display: flex;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+      gap: 5px;
+      width: 100%;
+    }
+    .d-nav-pills-strip::-webkit-scrollbar { display: none; }
+    .d-minimap-wrap { height: 38px; }
+    #dMinimapCanvas { height: 38px; touch-action: none; }
+    .d-minimap-legend { margin-top: 3px; font-size: 10px; }
     pre { font-size: 11.5px; padding: 8px 10px; }
+
+    /* Modal sheets safe-area support */
+    .wn-backdrop {
+      padding: calc(10px + env(safe-area-inset-top, 0px)) max(10px, env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+    }
+    .wn-modal {
+      width: 100%;
+      max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    }
+    .wn-head { padding: 12px 14px; }
+    .wn-body { padding: 12px 14px; }
+    .wn-foot { padding: 10px 14px; }
 
     /* Bottom-sheet Toast Positioning for ? Tooltips on Mobile (never clips off-screen) */
     .tip { width: 18px; height: 18px; font-size: 11px; }
@@ -1601,16 +2042,27 @@
       z-index: 200;
     }
   }
+
+  @media (max-width: 480px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+    .kpi { padding: 9px 10px; }
+    .kpi-label { font-size: 11px; }
+    .kpi-val { font-size: 18px; }
+    .filters.filters-expanded .filters-secondary { grid-template-columns: 1fr; }
+    .d-minimap-legend-dots { display: none; }
+    .ssl-dl-btn { width: 100%; }
+  }
 </style>
 </head>
 <body>
 
-<header>
+<header class="topbar">
   <div>
     <div class="brand">
       <span>Agent Trace Collector</span>
       <span class="badge b-opencode">PostgreSQL 16 JSONB</span>
       <button type="button" id="whatsNewHeaderBtn" class="ver-btn" onclick="openWhatsNewModal()" title="View What's New &amp; check for updates">What's New</button>
+      <button type="button" id="sslModalBtn" class="ssl-btn" onclick="openSslModal()" title="Browser-trusted HTTPS &amp; iPhone/Mac Wi-Fi or Tailscale setup">🔒 HTTPS / Phone</button>
       <span id="sslHeaderBadge" style="display:inline-flex;align-items:center;gap:6px"></span>
     </div>
     <div class="brand-sub">Privacy-Safe Multi-Agent Trajectory Archive • SFT / DPO / ORPO / GRPO / RL Exporter (CUDA &amp; MLX-LM-LoRA)</div>
@@ -1687,6 +2139,13 @@
         <div id="corpusHealthBox" style="display:flex;flex-wrap:wrap;gap:6px"></div>
       </div>
     </div>
+    <div class="card" id="overviewTechCard" style="margin-bottom:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+        <h3 style="margin:0">Tech Stack Pins <span style="font-weight:400;font-size:11.5px;color:var(--muted)">(click any stack to filter in Trajectory Explorer)</span></h3>
+        <span id="overviewTechCount" class="mono" style="font-size:11px;color:var(--muted)"></span>
+      </div>
+      <div id="overviewTechCloud" class="overview-tech-cloud"></div>
+    </div>
     <div class="card">
       <h3>By Teacher Model (click a model to filter in Dataset Builder)</h3>
       <div class="table-wrap">
@@ -1713,47 +2172,53 @@
       </div>
     </details>
 
-    <div class="filters">
-      <input type="text" id="fQuery" placeholder="Search title, project, model..." style="min-width:200px" onkeydown="if(event.key==='Enter')loadSessions(0)" />
-      <select id="fAgent" onchange="loadSessions(0)"><option value="all">All Agents</option></select>
-      <select id="fModel" onchange="loadSessions(0)"><option value="all">All Models</option></select>
-      <select id="fScore" onchange="loadSessions(0)">
-        <option value="">Any Score</option>
-        <option value="4">Score ≥ 4 (High Quality)</option>
-        <option value="5">Score = 5 (Verified)</option>
-        <option value="3">Score ≥ 3</option>
-      </select>
-      <select id="fTaskType" onchange="loadSessions(0)">
-        <option value="all">All Task Types</option>
-        <option value="bugfix">bugfix</option>
-        <option value="feature">feature</option>
-        <option value="refactor">refactor</option>
-        <option value="devops">devops</option>
-        <option value="testing">testing</option>
-        <option value="research">research</option>
-        <option value="config">config</option>
-        <option value="non_coding">non_coding (Excluded from SFT)</option>
-        <option value="other">other</option>
-      </select>
-      <select id="fTechStack" onchange="loadSessions(0)"><option value="all">All Tech Stacks</option></select>
-      <select id="fSignal" onchange="loadSessions(0)">
-        <option value="all">All Signals</option>
-        <option value="any_issue">⚠ Any Anti-Pattern</option>
-        <option value="doom_loop">doom_loop</option>
-        <option value="tool_thrash">tool_thrash</option>
-        <option value="redundant_reads">redundant_reads</option>
-        <option value="edit_without_read">edit_without_read</option>
-        <option value="unverified_edits">unverified_edits</option>
-      </select>
-      <label class="chk"><input type="checkbox" id="fFrontierOnly" onchange="loadSessions(0)" /> Frontier Only <span class="tip" tabindex="0" data-tip="Hide local/quantized student runs (GLM, EXL3, 4-bit, LiteLLM) so you inspect only frontier teacher trajectories.">?</span></label>
-      <label class="chk"><input type="checkbox" id="fSub" onchange="loadSessions(0)" /> Include Subagents <span class="tip" tabindex="0" data-tip="Show child subagent transcripts alongside main user sessions.">?</span></label>
-      <label class="chk"><input type="checkbox" id="fVerif" onchange="loadSessions(0)" /> Verified Only <span class="tip" tabindex="0" data-tip="Only sessions where tests/builds/linters ran and passed.">?</span></label>
-      <label class="chk"><input type="checkbox" id="fRescued" onchange="loadSessions(0)" /> Rescued <span class="tip" tabindex="0" data-tip="Sessions whose source log file was deleted on disk by CLI cleanup.">?</span></label>
-      <label class="chk"><input type="checkbox" id="fQuarantined" onchange="loadSessions(0)" /> Quarantine Review <span class="tip" tabindex="0" data-tip="Inspect sessions held back from export due to credential file writes or semantic PII.">?</span></label>
-      <button class="primary" onclick="loadSessions(0)">Filter</button>
-      <button onclick="triggerAutoScrub(this)" style="border-color:var(--accent);color:var(--accent)" title="Use surrogate rules + Local LLM to scrub semantic PII and promote eligible Quarantined trajectories to Scrubbed">Auto-Scrub Quarantined</button>
-      <button onclick="triggerPartialRescan(this)" style="border-color:var(--purple);color:var(--purple)" title="Queue ONLY large coding conversations held in Quarantine due to the 32-chunk cap so the Local LLM finishes scanning all their chunks">Re-Judge Partial Large Sessions</button>
+    <div class="filters" id="explorerFiltersBar">
+      <div class="filters-primary">
+        <input type="text" id="fQuery" placeholder="Search title, project, model..." style="min-width:200px" onkeydown="if(event.key==='Enter')loadSessions(0)" />
+        <button type="button" id="mobileFilterToggleBtn" class="mobile-filter-toggle" aria-expanded="false" onclick="toggleMobileFilters()">Filters</button>
+      </div>
+      <div class="filters-secondary">
+        <select id="fAgent" onchange="updateMobileFilterCount();loadSessions(0)"><option value="all">All Agents</option></select>
+        <select id="fModel" onchange="updateMobileFilterCount();loadSessions(0)"><option value="all">All Models</option></select>
+        <select id="fScore" onchange="updateMobileFilterCount();loadSessions(0)">
+          <option value="">Any Score</option>
+          <option value="4">Score ≥ 4 (High Quality)</option>
+          <option value="5">Score = 5 (Verified)</option>
+          <option value="3">Score ≥ 3</option>
+        </select>
+        <select id="fTaskType" onchange="updateMobileFilterCount();loadSessions(0)">
+          <option value="all">All Task Types</option>
+          <option value="bugfix">bugfix</option>
+          <option value="feature">feature</option>
+          <option value="refactor">refactor</option>
+          <option value="devops">devops</option>
+          <option value="testing">testing</option>
+          <option value="research">research</option>
+          <option value="config">config</option>
+          <option value="non_coding">non_coding (Excluded from SFT)</option>
+          <option value="other">other</option>
+        </select>
+        <select id="fTechStack" onchange="updateMobileFilterCount();renderExplorerTechPinBar();loadSessions(0)"><option value="all">All Tech Stacks</option></select>
+        <select id="fSignal" onchange="updateMobileFilterCount();loadSessions(0)">
+          <option value="all">All Signals</option>
+          <option value="any_issue">⚠ Any Anti-Pattern</option>
+          <option value="doom_loop">doom_loop</option>
+          <option value="tool_thrash">tool_thrash</option>
+          <option value="redundant_reads">redundant_reads</option>
+          <option value="edit_without_read">edit_without_read</option>
+          <option value="unverified_edits">unverified_edits</option>
+        </select>
+        <label class="chk"><input type="checkbox" id="fFrontierOnly" onchange="updateMobileFilterCount();loadSessions(0)" /> Frontier Only <span class="tip" tabindex="0" data-tip="Hide local/quantized student runs (GLM, EXL3, 4-bit, LiteLLM) so you inspect only frontier teacher trajectories.">?</span></label>
+        <label class="chk"><input type="checkbox" id="fSub" onchange="updateMobileFilterCount();loadSessions(0)" /> Include Subagents <span class="tip" tabindex="0" data-tip="Show child subagent transcripts alongside main user sessions.">?</span></label>
+        <label class="chk"><input type="checkbox" id="fVerif" onchange="updateMobileFilterCount();loadSessions(0)" /> Verified Only <span class="tip" tabindex="0" data-tip="Only sessions where tests/builds/linters ran and passed.">?</span></label>
+        <label class="chk"><input type="checkbox" id="fRescued" onchange="updateMobileFilterCount();loadSessions(0)" /> Rescued <span class="tip" tabindex="0" data-tip="Sessions whose source log file was deleted on disk by CLI cleanup.">?</span></label>
+        <label class="chk"><input type="checkbox" id="fQuarantined" onchange="updateMobileFilterCount();loadSessions(0)" /> Quarantine Review <span class="tip" tabindex="0" data-tip="Inspect sessions held back from export due to credential file writes or semantic PII.">?</span></label>
+        <button class="primary" onclick="loadSessions(0)">Filter</button>
+        <button onclick="triggerAutoScrub(this)" style="border-color:var(--accent);color:var(--accent)" title="Use surrogate rules + Local LLM to scrub semantic PII and promote eligible Quarantined trajectories to Scrubbed">Auto-Scrub Quarantined</button>
+        <button onclick="triggerPartialRescan(this)" style="border-color:var(--purple);color:var(--purple)" title="Queue ONLY large coding conversations held in Quarantine due to the 32-chunk cap so the Local LLM finishes scanning all their chunks">Re-Judge Partial Large Sessions</button>
+      </div>
     </div>
+    <div id="explorerTechPinBar" class="tech-pin-bar" aria-label="Tech Stack Quick-Pins"></div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -2068,9 +2533,12 @@
 <div id="drawerBackdrop" class="modal-backdrop hidden" onclick="if(event.target===this)closeDrawer()">
   <div class="drawer">
     <div class="drawer-head">
-      <div style="min-width:0">
-        <div id="dTitle" style="font-weight:700;font-size:15px;word-break:break-word"></div>
-        <div id="dMeta" style="color:var(--muted);font-size:12px;margin-top:2px"></div>
+      <div class="drawer-head-top">
+        <div style="min-width:0;flex:1 1 0">
+          <div id="dTitle" style="font-weight:700;font-size:15px;word-break:break-word"></div>
+          <div id="dMeta" style="color:var(--muted);font-size:12px;margin-top:2px"></div>
+        </div>
+        <button type="button" id="dCloseBtn" class="drawer-close-btn" onclick="closeDrawer()" aria-label="Close trajectory inspector" title="Close (Esc)">✕</button>
       </div>
       <div class="drawer-controls">
         <select id="dMode" onchange="reloadDrawer()">
@@ -2080,7 +2548,6 @@
           <option value="drop">SFT Export Preview (reasoning dropped)</option>
         </select>
         <button type="button" id="dFormatAllBtn" onclick="toggleFormatAllTurns()" title="Toggle formatted Markdown, JSON, diff, and tool cards across all turns">Format All</button>
-        <button onclick="closeDrawer()">Close</button>
       </div>
     </div>
     <div class="drawer-body" id="dBody"></div>
@@ -2091,12 +2558,15 @@
 <div id="exportInspectorBackdrop" class="modal-backdrop hidden" onclick="if(event.target===this)closeExportInspector()">
   <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="eiTitle">
     <div class="drawer-head">
-      <div style="min-width:0">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span id="eiTitle" style="font-weight:700;font-size:15px;word-break:break-word">Dataset Export Inspector</span>
-          <span id="eiFormatBadge" class="badge b-opencode">sft</span>
+      <div class="drawer-head-top">
+        <div style="min-width:0;flex:1 1 0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span id="eiTitle" style="font-weight:700;font-size:15px;word-break:break-word">Dataset Export Inspector</span>
+            <span id="eiFormatBadge" class="badge b-opencode">sft</span>
+          </div>
+          <div id="eiMeta" style="color:var(--muted);font-size:12px;margin-top:2px"></div>
         </div>
-        <div id="eiMeta" style="color:var(--muted);font-size:12px;margin-top:2px"></div>
+        <button type="button" class="drawer-close-btn" onclick="closeExportInspector()" aria-label="Close export inspector" title="Close (Esc)">✕</button>
       </div>
       <div class="drawer-controls">
         <div class="ei-split-tabs" id="eiSplitTabs">
@@ -2105,7 +2575,6 @@
           <button type="button" class="ei-split-btn hidden" id="eiTestSplitBtn" data-split="test" onclick="switchExportInspectorSplit('test')">test.jsonl</button>
         </div>
         <button type="button" id="eiViewModeBtn" class="active" onclick="toggleExportInspectorViewMode()" title="Switch between Formatted view and Raw JSONL">Formatted</button>
-        <button type="button" onclick="closeExportInspector()">Close</button>
       </div>
     </div>
     <div class="drawer-body" id="eiBody"></div>
@@ -2136,6 +2605,30 @@
   </div>
 </div>
 
+<!-- HTTPS & PHONE ACCESS MODAL -->
+<div id="sslModalBackdrop" class="wn-backdrop hidden" onclick="if(event.target===this)closeSslModal()">
+  <div class="wn-modal" id="sslModal" role="dialog" aria-modal="true" aria-labelledby="sslModalTitle">
+    <div class="wn-head">
+      <div style="min-width:0">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span id="sslModalTitle" style="font-weight:700;font-size:15.5px">🔒 Browser-Trusted HTTPS &amp; Phone Access</span>
+          <span id="sslModalStatusBadge" class="badge b-scrubbed">Checking…</span>
+        </div>
+        <div style="color:var(--muted);font-size:12px;margin-top:2px">Trust HTTPS on iPhone, iPad, Mac &amp; Tailscale with zero browser warnings</div>
+      </div>
+      <button type="button" class="drawer-close-btn" onclick="closeSslModal()" aria-label="Close HTTPS modal" title="Close (Esc)">✕</button>
+    </div>
+    <div class="wn-body" id="sslModalBody">
+      <div style="color:var(--muted);padding:12px 2px"><span class="spin-ring"></span>Checking TLS certificate status…</div>
+    </div>
+    <div class="wn-foot">
+      <button type="button" onclick="loadSslModalData()" style="font-size:12px;padding:5px 10px">↻ Refresh TLS Status</button>
+      <button type="button" class="primary" onclick="closeSslModal()" style="padding:6px 16px">Done</button>
+    </div>
+  </div>
+</div>
+
+<datalist id="knownTechStacksList"></datalist>
 <div id="miniToast" class="mini-toast hidden" role="status" aria-live="polite"></div>
 
 <script>
@@ -2311,15 +2804,549 @@ function privacyBadge(row, activeItem) {
   return `<span class="badge b-clean">Clean</span>`;
 }
 
+// =========================================================================
+// TECH STACK PINS & MOBILE FILTER HELPERS
+// =========================================================================
+const TECH_PIN_META = {
+  dotnet:     { label: '.NET',         color: '#c9a0ff', bg: 'rgba(188,140,255,0.14)', border: 'rgba(188,140,255,0.40)' },
+  csharp:     { label: 'C#',           color: '#bc8cff', bg: 'rgba(188,140,255,0.14)', border: 'rgba(188,140,255,0.38)' },
+  fsharp:     { label: 'F#',           color: '#b891ff', bg: 'rgba(184,145,255,0.14)', border: 'rgba(184,145,255,0.38)' },
+  react:      { label: 'React',        color: '#61dafb', bg: 'rgba(97,218,251,0.12)',  border: 'rgba(97,218,251,0.38)' },
+  'react-native': { label: 'React Native', color: '#61dafb', bg: 'rgba(97,218,251,0.12)', border: 'rgba(97,218,251,0.38)' },
+  nextjs:     { label: 'Next.js',      color: '#e6edf3', bg: 'rgba(230,237,243,0.11)', border: 'rgba(230,237,243,0.32)' },
+  typescript: { label: 'TypeScript',   color: '#58a6ff', bg: 'rgba(88,166,255,0.14)',  border: 'rgba(88,166,255,0.40)' },
+  javascript: { label: 'JS',           color: '#f1c40f', bg: 'rgba(241,196,15,0.13)',  border: 'rgba(241,196,15,0.38)' },
+  nodejs:     { label: 'Node.js',      color: '#56d364', bg: 'rgba(86,211,100,0.13)',  border: 'rgba(86,211,100,0.38)' },
+  node:       { label: 'Node.js',      color: '#56d364', bg: 'rgba(86,211,100,0.13)',  border: 'rgba(86,211,100,0.38)' },
+  swift:      { label: 'Swift',        color: '#ff8c52', bg: 'rgba(255,140,82,0.14)',  border: 'rgba(255,140,82,0.42)' },
+  swiftui:    { label: 'SwiftUI',      color: '#ff9b5e', bg: 'rgba(255,155,94,0.14)',  border: 'rgba(255,155,94,0.42)' },
+  ios:        { label: 'iOS',          color: '#ffa06b', bg: 'rgba(255,160,107,0.13)', border: 'rgba(255,160,107,0.38)' },
+  xcode:      { label: 'Xcode',        color: '#58a6ff', bg: 'rgba(88,166,255,0.13)',  border: 'rgba(88,166,255,0.38)' },
+  python:     { label: 'Python',       color: '#79c0ff', bg: 'rgba(55,118,171,0.22)',  border: 'rgba(255,212,59,0.42)' },
+  pytorch:    { label: 'PyTorch',      color: '#ff7b54', bg: 'rgba(255,123,84,0.14)',  border: 'rgba(255,123,84,0.40)' },
+  mlx:        { label: 'MLX',          color: '#a5d6ff', bg: 'rgba(165,214,255,0.14)', border: 'rgba(165,214,255,0.40)' },
+  fastapi:    { label: 'FastAPI',      color: '#39d2c0', bg: 'rgba(57,210,192,0.13)',  border: 'rgba(57,210,192,0.38)' },
+  django:     { label: 'Django',       color: '#4ade80', bg: 'rgba(74,222,128,0.13)',  border: 'rgba(74,222,128,0.36)' },
+  flask:      { label: 'Flask',        color: '#cbd5e1', bg: 'rgba(203,213,225,0.12)', border: 'rgba(203,213,225,0.32)' },
+  rust:       { label: 'Rust',         color: '#f0883e', bg: 'rgba(240,136,62,0.15)',  border: 'rgba(240,136,62,0.42)' },
+  go:         { label: 'Go',           color: '#39c5cf', bg: 'rgba(57,197,207,0.14)',  border: 'rgba(57,197,207,0.40)' },
+  golang:     { label: 'Go',           color: '#39c5cf', bg: 'rgba(57,197,207,0.14)',  border: 'rgba(57,197,207,0.40)' },
+  docker:     { label: 'Docker',       color: '#4ea8de', bg: 'rgba(78,168,222,0.15)',  border: 'rgba(78,168,222,0.42)' },
+  kubernetes: { label: 'K8s',          color: '#58a6ff', bg: 'rgba(88,166,255,0.14)',  border: 'rgba(88,166,255,0.40)' },
+  k8s:        { label: 'K8s',          color: '#58a6ff', bg: 'rgba(88,166,255,0.14)',  border: 'rgba(88,166,255,0.40)' },
+  postgres:   { label: 'Postgres',     color: '#7aa2f7', bg: 'rgba(122,162,247,0.15)', border: 'rgba(122,162,247,0.42)' },
+  postgresql: { label: 'Postgres',     color: '#7aa2f7', bg: 'rgba(122,162,247,0.15)', border: 'rgba(122,162,247,0.42)' },
+  sql:        { label: 'SQL',          color: '#89b4fa', bg: 'rgba(137,180,250,0.14)', border: 'rgba(137,180,250,0.38)' },
+  sqlite:     { label: 'SQLite',       color: '#79c0ff', bg: 'rgba(121,192,255,0.13)', border: 'rgba(121,192,255,0.36)' },
+  redis:      { label: 'Redis',        color: '#ff7b72', bg: 'rgba(255,123,114,0.14)', border: 'rgba(255,123,114,0.38)' },
+  mongodb:    { label: 'MongoDB',      color: '#56d364', bg: 'rgba(86,211,100,0.13)',  border: 'rgba(86,211,100,0.36)' },
+  tailwind:   { label: 'Tailwind',     color: '#38bdf8', bg: 'rgba(56,189,248,0.14)',  border: 'rgba(56,189,248,0.40)' },
+  vue:        { label: 'Vue',          color: '#42d392', bg: 'rgba(66,211,146,0.14)',  border: 'rgba(66,211,146,0.40)' },
+  svelte:     { label: 'Svelte',       color: '#ff6b35', bg: 'rgba(255,107,53,0.14)',  border: 'rgba(255,107,53,0.40)' },
+  angular:    { label: 'Angular',      color: '#ff7b72', bg: 'rgba(255,123,114,0.14)', border: 'rgba(255,123,114,0.38)' },
+  kotlin:     { label: 'Kotlin',       color: '#b784ff', bg: 'rgba(183,132,255,0.14)', border: 'rgba(183,132,255,0.38)' },
+  java:       { label: 'Java',         color: '#e3b341', bg: 'rgba(227,179,65,0.14)',  border: 'rgba(227,179,65,0.38)' },
+  cpp:        { label: 'C++',          color: '#79c0ff', bg: 'rgba(121,192,255,0.14)', border: 'rgba(121,192,255,0.38)' },
+  'c++':      { label: 'C++',          color: '#79c0ff', bg: 'rgba(121,192,255,0.14)', border: 'rgba(121,192,255,0.38)' },
+  c:          { label: 'C',            color: '#9eb2cc', bg: 'rgba(158,178,204,0.13)', border: 'rgba(158,178,204,0.35)' },
+  ruby:       { label: 'Ruby',         color: '#f87171', bg: 'rgba(248,113,113,0.14)', border: 'rgba(248,113,113,0.38)' },
+  php:        { label: 'PHP',          color: '#a5b4fc', bg: 'rgba(165,180,252,0.14)', border: 'rgba(165,180,252,0.38)' },
+  graphql:    { label: 'GraphQL',      color: '#f472b6', bg: 'rgba(244,114,182,0.14)', border: 'rgba(244,114,182,0.38)' },
+  terraform:  { label: 'Terraform',    color: '#a78bfa', bg: 'rgba(167,139,250,0.14)', border: 'rgba(167,139,250,0.38)' },
+  aws:        { label: 'AWS',          color: '#f59e0b', bg: 'rgba(245,158,11,0.14)',  border: 'rgba(245,158,11,0.38)' },
+  gcp:        { label: 'GCP',          color: '#60a5fa', bg: 'rgba(96,165,250,0.14)',  border: 'rgba(96,165,250,0.38)' },
+  azure:      { label: 'Azure',        color: '#38bdf8', bg: 'rgba(56,189,248,0.14)',  border: 'rgba(56,189,248,0.38)' },
+  godot:      { label: 'Godot',        color: '#60a5fa', bg: 'rgba(96,165,250,0.14)',  border: 'rgba(96,165,250,0.38)' },
+  unity:      { label: 'Unity',        color: '#d0d7de', bg: 'rgba(208,215,222,0.12)', border: 'rgba(208,215,222,0.34)' },
+  shell:      { label: 'Shell',        color: '#7ee787', bg: 'rgba(126,231,135,0.13)', border: 'rgba(126,231,135,0.36)' },
+  bash:       { label: 'Bash',         color: '#7ee787', bg: 'rgba(126,231,135,0.13)', border: 'rgba(126,231,135,0.36)' },
+  prisma:     { label: 'Prisma',       color: '#2dd4bf', bg: 'rgba(45,212,191,0.13)',  border: 'rgba(45,212,191,0.36)' },
+  supabase:   { label: 'Supabase',     color: '#3ecf8e', bg: 'rgba(62,207,142,0.13)',  border: 'rgba(62,207,142,0.36)' },
+  vite:       { label: 'Vite',         color: '#c084fc', bg: 'rgba(192,132,252,0.14)', border: 'rgba(192,132,252,0.38)' },
+  trpc:       { label: 'tRPC',         color: '#38bdf8', bg: 'rgba(56,189,248,0.13)',  border: 'rgba(56,189,248,0.36)' },
+  'web-html-css':   { label: 'HTML/CSS',        color: '#38bdf8', bg: 'rgba(56,189,248,0.13)',  border: 'rgba(56,189,248,0.38)' },
+  'sql-db':         { label: 'SQL / DB',        color: '#7aa2f7', bg: 'rgba(122,162,247,0.15)', border: 'rgba(122,162,247,0.40)' },
+  'docker-devops':  { label: 'Docker / DevOps', color: '#4ea8de', bg: 'rgba(78,168,222,0.15)',  border: 'rgba(78,168,222,0.42)' },
+  'cpp-c':          { label: 'C / C++',         color: '#79c0ff', bg: 'rgba(121,192,255,0.14)', border: 'rgba(121,192,255,0.38)' },
+  'blender-3d':     { label: 'Blender 3D',      color: '#fb923c', bg: 'rgba(251,146,60,0.14)',  border: 'rgba(251,146,60,0.38)' },
+  'android-kotlin': { label: 'Android / Kotlin',color: '#b784ff', bg: 'rgba(183,132,255,0.14)', border: 'rgba(183,132,255,0.38)' },
+  'shaders-gpu':    { label: 'Shaders / GPU',   color: '#2dd4bf', bg: 'rgba(45,212,191,0.14)',  border: 'rgba(45,212,191,0.38)' },
+  'r-lang':         { label: 'R',               color: '#60a5fa', bg: 'rgba(96,165,250,0.14)',  border: 'rgba(96,165,250,0.38)' },
+  lua:              { label: 'Lua',             color: '#818cf8', bg: 'rgba(129,140,248,0.14)', border: 'rgba(129,140,248,0.38)' },
+  zig:              { label: 'Zig',             color: '#f59e0b', bg: 'rgba(245,158,11,0.14)',  border: 'rgba(245,158,11,0.38)' },
+  elixir:           { label: 'Elixir',          color: '#c084fc', bg: 'rgba(192,132,252,0.14)', border: 'rgba(192,132,252,0.38)' },
+  'terraform-iac':  { label: 'Terraform / IaC', color: '#a78bfa', bg: 'rgba(167,139,250,0.14)', border: 'rgba(167,139,250,0.38)' },
+};
+
+const PINNED_TECH_STORAGE_KEY = 'atc_pinned_tech_stacks';
+
+function normalizeTechSlug(raw) {
+  return String(raw == null ? '' : raw).trim().toLowerCase();
+}
+
+function getTechPinMeta(rawTag) {
+  const slug = normalizeTechSlug(rawTag);
+  if (TECH_PIN_META[slug]) return TECH_PIN_META[slug];
+  const fallbackLabel = slug.length <= 3
+    ? slug.toUpperCase()
+    : slug.split(/[-_\s]+/).filter(Boolean).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+  return {
+    label: fallbackLabel || String(rawTag || ''),
+    color: '#c9d1d9',
+    bg: 'rgba(139,150,168,0.14)',
+    border: 'rgba(139,150,168,0.36)',
+  };
+}
+
+function getPinnedFavoriteTechs() {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage || typeof localStorage.getItem !== 'function') return [];
+    const raw = localStorage.getItem(PINNED_TECH_STORAGE_KEY);
+    if (!raw || raw[0] !== '[') return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.map(normalizeTechSlug).filter(Boolean))];
+  } catch (_e) {
+    return [];
+  }
+}
+
+function savePinnedFavoriteTechs(list) {
+  const clean = [...new Set((list || []).map(normalizeTechSlug).filter(Boolean))];
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+      localStorage.setItem(PINNED_TECH_STORAGE_KEY, JSON.stringify(clean));
+    }
+  } catch (_e) {}
+  return clean;
+}
+
+function toggleFavoriteTechPin(tag, ev) {
+  if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+  const slug = normalizeTechSlug(tag);
+  if (!slug) return;
+  const cur = getPinnedFavoriteTechs();
+  const idx = cur.indexOf(slug);
+  if (idx >= 0) {
+    cur.splice(idx, 1);
+    savePinnedFavoriteTechs(cur);
+    showMiniToast(`Unpinned ${getTechPinMeta(slug).label}`);
+  } else {
+    cur.unshift(slug);
+    savePinnedFavoriteTechs(cur);
+    showMiniToast(`★ Pinned ${getTechPinMeta(slug).label} to Quick-Pins`);
+  }
+  renderExplorerTechPinBar();
+}
+
+function getCorpusTechStats(statsObj) {
+  const d = statsObj || statsCache || {};
+  const byTech = Array.isArray(d.by_tech) && d.by_tech.length ? d.by_tech : null;
+  const topTags = Array.isArray(d.top_tech_tags) ? d.top_tech_tags : [];
+  const merged = new Map();
+  if (byTech) {
+    byTech.forEach(item => {
+      const tech = normalizeTechSlug(item && (item.tech || item.tag));
+      if (!tech) return;
+      merged.set(tech, {
+        tech,
+        sessions: Number(item.sessions != null ? item.sessions : (item.session_count || 0)),
+        top_level: Number(item.top_level != null ? item.top_level : (item.sessions || item.session_count || 0)),
+        high_quality: Number(item.high_quality != null ? item.high_quality : (item.clean_high_score || 0)),
+        sft_tokens: Number(item.sft_tokens || 0),
+        cost_usd: Number(item.cost_usd || 0),
+      });
+    });
+  }
+  topTags.forEach(item => {
+    const tech = normalizeTechSlug(item && (item.tag || item.tech));
+    if (!tech) return;
+    if (!merged.has(tech)) {
+      merged.set(tech, {
+        tech,
+        sessions: Number(item.session_count != null ? item.session_count : (item.sessions || 0)),
+        top_level: Number(item.session_count != null ? item.session_count : (item.sessions || 0)),
+        high_quality: Number(item.clean_high_score != null ? item.clean_high_score : (item.high_quality || 0)),
+        sft_tokens: Number(item.sft_tokens || 0),
+        cost_usd: Number(item.cost_usd || 0),
+      });
+    }
+  });
+  return Array.from(merged.values()).sort((a, b) => (b.sessions - a.sessions) || a.tech.localeCompare(b.tech));
+}
+
+function syncKnownTechDatalist(techStats) {
+  const dl = typeof document !== 'undefined' && document.getElementById('knownTechStacksList');
+  if (!dl) return;
+  const seen = new Set();
+  const ordered = [];
+  (techStats || []).forEach(st => {
+    const s = normalizeTechSlug(st.tech);
+    if (s && !seen.has(s)) { seen.add(s); ordered.push(s); }
+  });
+  Object.keys(TECH_PIN_META).forEach(s => {
+    if (!seen.has(s)) { seen.add(s); ordered.push(s); }
+  });
+  dl.innerHTML = ordered.map(slug => {
+    const m = getTechPinMeta(slug);
+    return `<option value="${esc(slug)}">${esc(m.label)}</option>`;
+  }).join('');
+}
+
+function getTechFilterSelectEl() {
+  if (typeof document === 'undefined') return null;
+  return document.getElementById('fTechStack') || document.getElementById('fTech') || null;
+}
+
+function getActiveTechFilter() {
+  const sel = getTechFilterSelectEl();
+  if (!sel) return '';
+  const v = normalizeTechSlug(sel.value);
+  return (v && v !== 'all') ? v : '';
+}
+
+function renderTechPin(tag, opts) {
+  const o = opts || {};
+  const slug = normalizeTechSlug(tag);
+  if (!slug) return '';
+  const meta = getTechPinMeta(slug);
+  const active = Boolean(o.active);
+  const styleVar = `--tp-color:${meta.color};--tp-bg:${meta.bg};--tp-border:${meta.border}`;
+  const compactCls = o.compact ? ' compact' : '';
+  const activeCls = active ? ' active' : '';
+  const pinPrefix = o.manualPinned ? '<span title="Manually pinned stack" style="font-size:10px;line-height:1">📌</span>' : `<span class="tech-pin-dot"></span>`;
+  const cntHtml = o.count != null ? `<span class="tech-pin-cnt">${fmtNum(o.count)}</span>` : '';
+  const tokHtml = (o.tokens != null && Number(o.tokens) > 0) ? `<span class="tech-pin-tok">• ${fmtTokens(o.tokens)}</span>` : '';
+  const clickExpr = o.onclickOverride || `filterByTechPin('${escJsSingle(slug)}', event)`;
+  const tipTxt = o.title || (active ? `Showing ${meta.label} — click to show All Tech Stacks` : `Filter Trajectory Explorer by ${meta.label}`);
+
+  const hasAux = Boolean(o.showStarBtn || o.removable);
+  if (!hasAux) {
+    return `<button type="button" class="tech-pin${compactCls}${activeCls}" style="${styleVar}" onclick="${clickExpr}" title="${esc(tipTxt)}">${pinPrefix}<span>${esc(meta.label)}</span>${cntHtml}${tokHtml}</button>`;
+  }
+
+  let auxBtn = '';
+  if (o.showStarBtn) {
+    const starred = Boolean(o.starred);
+    auxBtn = `<button type="button" class="tech-pin-aux${starred ? ' is-star' : ''}" onclick="toggleFavoriteTechPin('${escJsSingle(slug)}', event)" title="${starred ? 'Remove from pinned Quick-Pins' : 'Pin ' + esc(meta.label) + ' to Quick-Pins'}">${starred ? '★' : '☆'}</button>`;
+  } else if (o.removable && o.sessionId) {
+    auxBtn = `<button type="button" class="tech-pin-aux is-rm" onclick="removeSessionTechTag('${escJsSingle(o.sessionId)}', '${escJsSingle(slug)}', event)" title="Unpin ${esc(meta.label)} from this trajectory">×</button>`;
+  }
+
+  return `<span class="tech-pin-group${activeCls}" style="${styleVar}">` +
+    `<button type="button" class="tech-pin${compactCls}" onclick="${clickExpr}" title="${esc(tipTxt)}">${pinPrefix}<span>${esc(meta.label)}</span>${cntHtml}${tokHtml}</button>` +
+    `${auxBtn}` +
+  `</span>`;
+}
+
+function filterByTechPin(tag, ev) {
+  if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+  const slug = normalizeTechSlug(tag);
+  const sel = getTechFilterSelectEl();
+  const cur = getActiveTechFilter();
+  const nextVal = (!slug || cur === slug) ? '' : slug;
+
+  if (sel) {
+    const defaultVal = [...(sel.options || [])].some(o => o.value === 'all') ? 'all' : '';
+    if (!nextVal) {
+      sel.value = defaultVal;
+    } else {
+      if (![...(sel.options || [])].some(o => normalizeTechSlug(o.value) === nextVal)) {
+        const meta = getTechPinMeta(nextVal);
+        if (typeof sel.add === 'function' && typeof Option === 'function') {
+          sel.add(new Option(meta.label, nextVal));
+        }
+      }
+      sel.value = nextVal;
+    }
+  }
+
+  // If currently open inside drawer, close drawer so user sees the filtered Explorer immediately
+  if (activeSessionId && ev && ev.target && typeof ev.target.closest === 'function' && ev.target.closest('#dTechPinsHost')) {
+    closeDrawer();
+  }
+
+  const explorerTab = typeof document !== 'undefined' && document.getElementById('tab-explorer');
+  if (explorerTab && explorerTab.classList && explorerTab.classList.contains('hidden')) {
+    const tabBtns = document.querySelectorAll('.tab');
+    if (tabBtns && tabBtns[1]) {
+      switchTab('explorer', tabBtns[1], true);
+    }
+  }
+
+  updateMobileFilterCount();
+  renderExplorerTechPinBar();
+  renderOverviewTechCard(getCorpusTechStats(statsCache));
+  loadSessions(0);
+}
+
+function renderExplorerTechPinBar() {
+  const bar = typeof document !== 'undefined' && document.getElementById('explorerTechPinBar');
+  if (!bar) return;
+  const active = getActiveTechFilter();
+  const pinnedFavs = getPinnedFavoriteTechs();
+  const corpus = getCorpusTechStats(statsCache);
+  const countMap = {};
+  corpus.forEach(st => { countMap[st.tech] = st.sessions; });
+
+  const parts = [];
+  parts.push(`<span class="tech-pin-bar-lbl">Stacks:</span>`);
+  const allActive = !active;
+  parts.push(
+    `<button type="button" class="tech-pin${allActive ? ' active' : ''}" style="--tp-color:var(--accent);--tp-bg:rgba(88,166,255,0.12);--tp-border:rgba(88,166,255,0.36)" onclick="filterByTechPin('', event)" title="Show trajectories across all tech stacks">All Stacks</button>`
+  );
+
+  const rendered = new Set();
+  // 1. User's starred favorite stacks first
+  pinnedFavs.forEach(slug => {
+    rendered.add(slug);
+    parts.push(renderTechPin(slug, {
+      active: active === slug,
+      count: countMap[slug] != null ? countMap[slug] : null,
+      showStarBtn: true,
+      starred: true,
+    }));
+  });
+
+  // 2. If active stack is not yet starred, show it right up front with a 1-tap ★ pin button
+  if (active && !rendered.has(active)) {
+    rendered.add(active);
+    parts.push(renderTechPin(active, {
+      active: true,
+      count: countMap[active] != null ? countMap[active] : null,
+      showStarBtn: true,
+      starred: false,
+    }));
+  }
+
+  // 3. Top corpus stacks
+  let addedCorpus = 0;
+  for (let i = 0; i < corpus.length && addedCorpus < 16; i++) {
+    const st = corpus[i];
+    if (rendered.has(st.tech)) continue;
+    rendered.add(st.tech);
+    addedCorpus++;
+    parts.push(renderTechPin(st.tech, {
+      active: active === st.tech,
+      count: st.sessions,
+      showStarBtn: true,
+      starred: false,
+    }));
+  }
+
+  bar.innerHTML = parts.join('');
+}
+
+function renderOverviewTechCard(techStats) {
+  const cloud = typeof document !== 'undefined' && document.getElementById('overviewTechCloud');
+  const cntEl = typeof document !== 'undefined' && document.getElementById('overviewTechCount');
+  if (!cloud) return;
+  const list = Array.isArray(techStats) ? techStats : getCorpusTechStats(statsCache);
+  const active = getActiveTechFilter();
+  if (cntEl) {
+    cntEl.textContent = list.length ? `${fmtNum(list.length)} stack${list.length === 1 ? '' : 's'} indexed` : '';
+  }
+  if (!list.length) {
+    cloud.innerHTML = '<span style="font-size:12px;color:var(--muted)">No tech stack tags indexed yet — click Scan Now or pin a stack inside any trajectory.</span>';
+    return;
+  }
+  cloud.innerHTML = list.slice(0, 28).map(st => {
+    const meta = getTechPinMeta(st.tech);
+    const tipParts = [`${meta.label}: ${fmtNum(st.sessions)} sessions`];
+    if (st.high_quality) tipParts.push(`${fmtNum(st.high_quality)} high-quality (≥4★)`);
+    if (st.sft_tokens) tipParts.push(`${fmtTokens(st.sft_tokens)} est. SFT tokens`);
+    if (st.cost_usd > 0) tipParts.push(`${fmtUsd(st.cost_usd)} API equiv`);
+    tipParts.push('Click to filter in Trajectory Explorer');
+    return renderTechPin(st.tech, {
+      active: active === st.tech,
+      count: st.sessions,
+      tokens: st.sft_tokens > 0 ? st.sft_tokens : null,
+      title: tipParts.join(' • '),
+    });
+  }).join('');
+}
+
+function renderDrawerTechPinsSection(s) {
+  const sess = s || activeDrawerSession || {};
+  const sid = String(sess.id || '');
+  const rawTags = Array.isArray(sess.tech_tags) ? sess.tech_tags : [];
+  const rawPinned = Array.isArray((sess.metadata || {}).pinned_tech_tags)
+    ? sess.metadata.pinned_tech_tags
+    : (Array.isArray(sess.pinned_tech_tags) ? sess.pinned_tech_tags : []);
+  const pinnedSet = new Set(rawPinned.map(normalizeTechSlug).filter(Boolean));
+  const allSlugs = [];
+  const seen = new Set();
+  rawPinned.forEach(t => {
+    const sl = normalizeTechSlug(t);
+    if (sl && !seen.has(sl)) { seen.add(sl); allSlugs.push(sl); }
+  });
+  rawTags.forEach(t => {
+    const sl = normalizeTechSlug(t);
+    if (sl && !seen.has(sl)) { seen.add(sl); allSlugs.push(sl); }
+  });
+
+  const active = getActiveTechFilter();
+  const pinsHtml = allSlugs.length
+    ? allSlugs.map(slug => {
+        const isManual = pinnedSet.has(slug);
+        return renderTechPin(slug, {
+          active: active === slug,
+          manualPinned: isManual,
+          removable: isManual,
+          sessionId: sid,
+          title: isManual
+            ? `Manually pinned ${getTechPinMeta(slug).label} — click to filter in Explorer, or × to unpin`
+            : `Auto-detected ${getTechPinMeta(slug).label} — click to filter in Explorer`,
+        });
+      }).join('')
+    : '<span style="font-size:11.5px;color:var(--muted)">None detected yet</span>';
+
+  return `<div class="drawer-tech-strip">` +
+    `<strong style="font-size:12px;color:var(--muted);white-space:nowrap">Tech Stack:</strong>` +
+    `${pinsHtml}` +
+    `<button type="button" id="dAddTechBtn" class="drawer-tech-add-btn" onclick="toggleDrawerAddTechForm(true)" title="Manually pin a tech stack tag onto this trajectory">+ Pin Stack</button>` +
+    `<span id="dAddTechForm" class="drawer-tech-add-form hidden">` +
+      `<input type="text" id="dAddTechInput" list="knownTechStacksList" placeholder="e.g. dotnet, react, swift" onkeydown="if(event.key==='Enter'){event.preventDefault();submitDrawerAddTechTag();}else if(event.key==='Escape'){event.stopPropagation();toggleDrawerAddTechForm(false);}" />` +
+      `<button type="button" class="primary" style="padding:3px 10px;font-size:11.5px" onclick="submitDrawerAddTechTag()">Add</button>` +
+      `<button type="button" style="padding:3px 8px;font-size:11.5px" onclick="toggleDrawerAddTechForm(false)">Cancel</button>` +
+    `</span>` +
+  `</div>`;
+}
+
+function toggleDrawerAddTechForm(show) {
+  const btn = document.getElementById('dAddTechBtn');
+  const form = document.getElementById('dAddTechForm');
+  const inp = document.getElementById('dAddTechInput');
+  if (!btn || !form) return;
+  const open = Boolean(show);
+  btn.classList.toggle('hidden', open);
+  form.classList.toggle('hidden', !open);
+  if (open && inp) {
+    inp.value = '';
+    if (typeof inp.focus === 'function') inp.focus();
+  }
+}
+
+function submitDrawerAddTechTag() {
+  const inp = document.getElementById('dAddTechInput');
+  if (!inp || !activeDrawerSession || !activeDrawerSession.id) return;
+  const raw = String(inp.value || '').trim();
+  if (!raw) return;
+  const tags = [...new Set(raw.split(',').map(normalizeTechSlug).filter(Boolean))];
+  if (!tags.length) return;
+  addSessionTechTag(activeDrawerSession.id, tags);
+}
+
+async function addSessionTechTag(sessionId, tagOrTags) {
+  const tags = Array.isArray(tagOrTags)
+    ? tagOrTags.map(normalizeTechSlug).filter(Boolean)
+    : [normalizeTechSlug(tagOrTags)].filter(Boolean);
+  if (!sessionId || !tags.length) return;
+  try {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/tech-tags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ add: tags, remove: [] }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    if (activeDrawerSession && String(activeDrawerSession.id) === String(sessionId)) {
+      activeDrawerSession.tech_tags = Array.isArray(d.tech_tags) ? d.tech_tags : activeDrawerSession.tech_tags;
+      activeDrawerSession.metadata = Object.assign({}, activeDrawerSession.metadata || {}, {
+        pinned_tech_tags: Array.isArray(d.pinned_tech_tags) ? d.pinned_tech_tags : tags,
+      });
+      const host = document.getElementById('dTechPinsHost');
+      if (host) host.innerHTML = renderDrawerTechPinsSection(activeDrawerSession);
+    }
+    showMiniToast(`📌 Pinned ${tags.map(t => getTechPinMeta(t).label).join(', ')}`);
+    loadStats().catch(() => {});
+    const expTab = document.getElementById('tab-explorer');
+    if (expTab && !expTab.classList.contains('hidden')) {
+      loadSessions(currentOffset).catch(() => {});
+    }
+  } catch (err) {
+    showMiniToast('Pin failed: ' + err.message);
+  }
+}
+
+async function removeSessionTechTag(sessionId, tag, ev) {
+  if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+  const slug = normalizeTechSlug(tag);
+  if (!sessionId || !slug) return;
+  try {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/tech-tags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ add: [], remove: [slug] }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    if (activeDrawerSession && String(activeDrawerSession.id) === String(sessionId)) {
+      activeDrawerSession.tech_tags = Array.isArray(d.tech_tags) ? d.tech_tags : (activeDrawerSession.tech_tags || []).filter(t => normalizeTechSlug(t) !== slug);
+      activeDrawerSession.metadata = Object.assign({}, activeDrawerSession.metadata || {}, {
+        pinned_tech_tags: Array.isArray(d.pinned_tech_tags) ? d.pinned_tech_tags : [],
+      });
+      const host = document.getElementById('dTechPinsHost');
+      if (host) host.innerHTML = renderDrawerTechPinsSection(activeDrawerSession);
+    }
+    showMiniToast(`Unpinned ${getTechPinMeta(slug).label}`);
+    loadStats().catch(() => {});
+    const expTab = document.getElementById('tab-explorer');
+    if (expTab && !expTab.classList.contains('hidden')) {
+      loadSessions(currentOffset).catch(() => {});
+    }
+  } catch (err) {
+    showMiniToast('Unpin failed: ' + err.message);
+  }
+}
+
+function toggleMobileFilters() {
+  const bar = typeof document !== 'undefined' && document.getElementById('explorerFiltersBar');
+  const btn = typeof document !== 'undefined' && document.getElementById('mobileFilterToggleBtn');
+  if (!bar) return;
+  const expanded = bar.classList.toggle('filters-expanded');
+  if (btn && typeof btn.setAttribute === 'function') {
+    btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  }
+}
+
+function updateMobileFilterCount() {
+  const btn = typeof document !== 'undefined' && document.getElementById('mobileFilterToggleBtn');
+  if (!btn) return;
+  let cnt = 0;
+  const checkSel = (id, defVal) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const v = String(el.value || '').trim();
+    if (v && v !== defVal) cnt++;
+  };
+  checkSel('fAgent', 'all');
+  checkSel('fModel', 'all');
+  checkSel('fScore', '');
+  checkSel('fTaskType', 'all');
+  checkSel('fTechStack', 'all');
+  checkSel('fSignal', 'all');
+  ['fFrontierOnly', 'fSub', 'fVerif', 'fRescued', 'fQuarantined'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.checked) cnt++;
+  });
+  btn.textContent = cnt > 0 ? `Filters (${cnt})` : 'Filters';
+  if (btn.classList) btn.classList.toggle('has-active', cnt > 0);
+}
+
 let llmFormLoaded = false;
 
-function switchTab(name, btn) {
+function switchTab(name, btn, skipLoad) {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-  btn.classList.add('active');
+  if (btn && btn.classList) btn.classList.add('active');
   ['overview', 'explorer', 'builder', 'llm'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
   });
-  if (name === 'explorer') loadSessions(0);
+  if (name === 'explorer') {
+    updateMobileFilterCount();
+    renderExplorerTechPinBar();
+    if (!skipLoad) loadSessions(0);
+  }
   if (name === 'builder') previewExportCount();
   if (name === 'llm') loadLlmConfig(true);
 }
@@ -2484,16 +3511,21 @@ async function loadStats() {
   });
   const fTechStack = document.getElementById('fTechStack');
   const exTechStackPick = document.getElementById('exTechStackPick');
-  (data.top_tech_tags || []).forEach(st => {
-    const tag = String(st.tag || '').trim();
+  const techStats = getCorpusTechStats(data);
+  techStats.forEach(st => {
+    const tag = st.tech;
     if (!tag) return;
+    const meta = getTechPinMeta(tag);
     if (fTechStack && ![...fTechStack.options].some(o => o.value === tag)) {
-      fTechStack.add(new Option(`${tag} (${fmtNum(st.session_count)})`, tag));
+      fTechStack.add(new Option(`${meta.label} (${fmtNum(st.sessions)})`, tag));
     }
     if (exTechStackPick && ![...exTechStackPick.options].some(o => o.value === tag)) {
-      exTechStackPick.add(new Option(`${tag} (${fmtNum(st.clean_high_score != null ? st.clean_high_score : st.session_count)})`, tag));
+      exTechStackPick.add(new Option(`${meta.label} (${fmtNum(st.high_quality || st.sessions)})`, tag));
     }
   });
+  syncKnownTechDatalist(techStats);
+  renderOverviewTechCard(techStats);
+  renderExplorerTechPinBar();
 
   // Score distribution
   const totTop = Math.max(1, Number(t.top_level_sessions || 1));
@@ -2510,11 +3542,11 @@ async function loadStats() {
     `<span class="pill mono" style="font-size:11px">${esc(x.tool_name)} <span style="color:var(--muted)">${fmtNum(x.session_count)}</span></span>`
   ).join('');
 
-  // Auto-discovered tech stacks
+  // Auto-discovered tech stacks (Dataset Builder slice shortcuts)
   const techStacksBox = document.getElementById('topTechStacksBox');
   if (techStacksBox) {
-    techStacksBox.innerHTML = (data.top_tech_tags || []).map(x =>
-      `<span class="pill mono" style="font-size:11px;cursor:pointer" title="Click to add '${esc(x.tag)}' to Dataset Builder Tech Stack filter (${fmtNum(x.clean_high_score || 0)} clean ≥4★ sessions)" onclick="jumpToBuilderTechStack('${escJsSingle(x.tag)}')">${esc(x.tag)} <span style="color:var(--green)">${fmtNum(x.clean_high_score != null ? x.clean_high_score : x.session_count)}</span><span style="color:var(--muted)">/${fmtNum(x.session_count)}</span></span>`
+    techStacksBox.innerHTML = techStats.slice(0, 20).map(x =>
+      `<span class="pill mono" style="font-size:11px;cursor:pointer" title="Click to add '${esc(x.tech)}' to Dataset Builder Tech Stack filter (${fmtNum(x.high_quality || 0)} clean ≥4★ sessions)" onclick="jumpToBuilderTechStack('${escJsSingle(x.tech)}')">${esc(getTechPinMeta(x.tech).label)} <span style="color:var(--green)">${fmtNum(x.high_quality || x.sessions)}</span><span style="color:var(--muted)">/${fmtNum(x.sessions)}</span></span>`
     ).join('') || '<span style="font-size:12px;color:var(--muted)">Indexing stacks…</span>';
   }
 
@@ -2791,6 +3823,9 @@ async function updateInterval(sec) {
 
 async function loadSessions(offset) {
   currentOffset = Math.max(0, offset);
+  updateMobileFilterCount();
+  renderExplorerTechPinBar();
+  const activeTechSlug = getActiveTechFilter();
   const p = new URLSearchParams({
     limit: PAGE_LIMIT,
     offset: currentOffset,
@@ -2798,7 +3833,7 @@ async function loadSessions(offset) {
     model: document.getElementById('fModel').value,
     min_score: document.getElementById('exScore') ? document.getElementById('exScore').value : document.getElementById('fScore').value,
     task_type: document.getElementById('fTaskType').value,
-    tech_stack: document.getElementById('fTechStack') ? document.getElementById('fTechStack').value : 'all',
+    tech_stack: activeTechSlug || 'all',
     signal: document.getElementById('fSignal') ? document.getElementById('fSignal').value : 'all',
     q: document.getElementById('fQuery').value.trim(),
     include_subagents: document.getElementById('fSub').checked ? '1' : '0',
@@ -2870,12 +3905,40 @@ async function loadSessions(offset) {
     const costSubHtml = rowCost > 0
       ? `<div style="font-size:10.5px;color:var(--muted)" title="API-equiv spend${rowSaved > 0 ? ' • saved ' + fmtUsd(rowSaved) + ' via cache' : ''}">${fmtUsd(rowCost)}</div>`
       : '';
+    const rowPinnedArr = Array.isArray((s.metadata || {}).pinned_tech_tags)
+      ? s.metadata.pinned_tech_tags
+      : (Array.isArray(s.pinned_tech_tags) ? s.pinned_tech_tags : []);
+    const rowPinnedSet = new Set(rowPinnedArr.map(normalizeTechSlug).filter(Boolean));
+    const rowTechOrdered = [];
+    const rowTechSeen = new Set();
+    rowPinnedArr.forEach(t => {
+      const sl = normalizeTechSlug(t);
+      if (sl && !rowTechSeen.has(sl)) { rowTechSeen.add(sl); rowTechOrdered.push(sl); }
+    });
+    (Array.isArray(s.tech_tags) ? s.tech_tags : []).forEach(t => {
+      const sl = normalizeTechSlug(t);
+      if (sl && !rowTechSeen.has(sl)) { rowTechSeen.add(sl); rowTechOrdered.push(sl); }
+    });
+    const visibleTechs = rowTechOrdered.slice(0, 4);
+    const extraTechs = rowTechOrdered.slice(4);
+    const rowTechHtml = visibleTechs.length
+      ? `<div class="row-tech-pins">` +
+          visibleTechs.map(sl => renderTechPin(sl, {
+            compact: true,
+            active: activeTechSlug === sl,
+            manualPinned: rowPinnedSet.has(sl),
+          })).join('') +
+          (extraTechs.length
+            ? `<span class="tech-pin-more" title="${esc(extraTechs.map(t => getTechPinMeta(t).label).join(', '))}">+${extraTechs.length}</span>`
+            : '') +
+        `</div>`
+      : '';
     return `
     <tr class="${rowCls}" onclick="openSession('${encodeURIComponent(s.id)}')">
       <td class="sc-agent">${agentBadge(s.agent)} ${s.is_subagent ? '<span class="badge" style="color:var(--muted)">sub</span>' : ''}</td>
       <td class="mono sc-model" style="font-size:12px">${esc(s.primary_model)}</td>
       <td class="mono sc-proj" style="font-size:12px;color:var(--muted)">${esc(s.project)}</td>
-      <td class="sc-title">${esc((s.title || '').slice(0, 78))} ${s.task_type ? `<span class="badge" style="background:rgba(88,166,255,0.12);color:var(--accent)">${esc(s.task_type)}</span>` : ''} ${s.source_deleted ? '<span class="badge b-rescued">Rescued</span>' : ''} ${rowWarnBadges.join(' ')}</td>
+      <td class="sc-title"><div>${esc((s.title || '').slice(0, 78))} ${s.task_type ? `<span class="badge" style="background:rgba(88,166,255,0.12);color:var(--accent)">${esc(s.task_type)}</span>` : ''} ${s.source_deleted ? '<span class="badge b-rescued">Rescued</span>' : ''} ${rowWarnBadges.join(' ')}</div>${rowTechHtml}</td>
       <td class="mono sc-counts">${s.message_count}m / ${s.tool_call_count}t</td>
       <td class="sc-score">${scoreBadge(s.effective_score)} ${s.llm_score != null ? '<span style="font-size:10px;color:var(--purple)" title="Scored by Local LLM">LLM</span>' : ''}</td>
       <td class="sc-priv">${privacyBadge(s, act)}</td>
@@ -2894,6 +3957,7 @@ function pageSessions(dir) { loadSessions(currentOffset + dir * PAGE_LIMIT); }
 
 const DRAWER_INITIAL_TURNS = 120;
 const DRAWER_BATCH_TURNS = 150;
+let activeDrawerSession = null;
 let activeDrawerMsgs = [];
 let activeToolCallById = {};
 let formattedTurnIndices = new Set();
@@ -2989,6 +4053,7 @@ function closeDrawer() {
   document.getElementById('drawerBackdrop').classList.add('hidden');
   if (!activeExportRunId) document.body.style.overflow = '';
   activeSessionId = null;
+  activeDrawerSession = null;
   activeDrawerMsgs = [];
   activeToolCallById = {};
   drawerTurnMeta = [];
@@ -3021,6 +4086,11 @@ document.addEventListener('keydown', e => {
       runDrawerTurnSearch('');
       return;
     }
+    const sslM = document.getElementById('sslModalBackdrop');
+    if (sslM && !sslM.classList.contains('hidden')) {
+      closeSslModal();
+      return;
+    }
     const wn = document.getElementById('whatsNewBackdrop');
     if (wn && !wn.classList.contains('hidden')) {
       dismissWhatsNew();
@@ -3036,8 +4106,10 @@ document.addEventListener('keydown', e => {
 });
 
 // Touch-friendly ? tooltip toggle & auto-collapse legend on compact phone viewports
-if (window.innerWidth <= 720) {
-  document.querySelectorAll('details.guide-box').forEach(d => d.removeAttribute('open'));
+if (typeof window !== 'undefined' && window.innerWidth <= 768) {
+  document.querySelectorAll('details.guide-box').forEach(d => {
+    if (d && typeof d.removeAttribute === 'function') d.removeAttribute('open');
+  });
 }
 document.addEventListener('click', e => {
   const tip = e.target.closest('.tip');
@@ -5363,7 +6435,7 @@ function renderDrawerNavToolbarHtml(total) {
         `<button type="button" id="dSearchPrevBtn" class="d-nav-icon-btn" onclick="stepDrawerSearch(-1)" title="Previous match (Shift+Enter)" disabled>↑</button>` +
         `<button type="button" id="dSearchNextBtn" class="d-nav-icon-btn" onclick="stepDrawerSearch(1)" title="Next match (Enter)" disabled>↓</button>` +
       `</div>` +
-      `<div style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap">` +
+      `<div class="d-nav-pills-strip" style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap">` +
         `<button type="button" class="d-nav-pill${errCnt ? ' pill-err' : ''}" onclick="cycleDrawerQuickJump('errors')" ${errCnt ? '' : 'disabled'} title="Cycle through error &amp; doom-loop turns">Errors (${fmtNum(errCnt)})</button>` +
         `<button type="button" class="d-nav-pill${editCnt ? ' pill-edit' : ''}" onclick="cycleDrawerQuickJump('edits')" ${editCnt ? '' : 'disabled'} title="Cycle through file edit/write turns">Edits (${fmtNum(editCnt)})</button>` +
         `<button type="button" class="d-nav-pill${userCnt ? ' pill-user' : ''}" onclick="cycleDrawerQuickJump('users')" ${userCnt ? '' : 'disabled'} title="Cycle through user prompt turns">User (${fmtNum(userCnt)})</button>` +
@@ -5503,6 +6575,7 @@ async function reloadDrawer() {
   drawerFetchController = null;
 
   const s = data.session || {};
+  activeDrawerSession = s;
   const estCost = Number(s.estimated_cost_usd || 0);
   const estSaved = Number(s.cache_savings_usd || 0);
   const costMetaHtml = estCost > 0
@@ -5573,6 +6646,7 @@ async function reloadDrawer() {
     </div>
     ${llmSpans.length ? `<div style="margin-top:6px;color:var(--accent);font-size:12px">✓ Auto-scrubbed by Local LLM: ${llmSpans.map(x => `<span class="mono">${esc(x.category)}→"${esc(x.surrogate)}" (${x.occurrences}x)</span>`).join(', ')}</div>` : ''}
     ${piiFindings.length ? `<div style="margin-top:6px;color:var(--red);font-size:12px">LLM PII Findings: ${esc(piiFindings.join(' • '))}</div>` : ''}
+    <div id="dTechPinsHost">${renderDrawerTechPinsSection(s)}</div>
     ${showJudgeBanner ? `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:12px;color:var(--muted)">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-bottom:${jv.reason ? '5px' : '0'}">
         <strong style="color:var(--purple)">Judge (${esc(s.judged_by_model || jv.method || 'heuristic')}):</strong>
@@ -6763,22 +7837,232 @@ async function checkRemoteUpdatesNow(btn) {
   } catch (_e) {}
 })();
 
+// =========================================================================
+// BROWSER-TRUSTED HTTPS & PHONE ACCESS MODAL
+// =========================================================================
+let tlsStatusCache = null;
+
+async function fetchTlsStatusSafe() {
+  try {
+    const r = await fetch('/api/tls/status');
+    if (r.ok) {
+      const d = await r.json();
+      if (d && typeof d === 'object' && ('present' in d || 'mode' in d || 'ca_present' in d)) {
+        tlsStatusCache = d;
+        return d;
+      }
+    }
+  } catch (_e) {}
+  // Graceful fallback to legacy /api/ssl/status
+  try {
+    const r2 = await fetch('/api/ssl/status');
+    if (r2.ok) {
+      const leg = await r2.json();
+      const mapped = {
+        present: Boolean(leg.https_available),
+        mode: leg.has_local_ca ? 'local_ca' : (leg.https_available ? 'external' : 'none'),
+        is_tls_request: Boolean(leg.is_tls_request),
+        ca_present: Boolean(leg.has_local_ca),
+        ca_crt_url: '/api/tls/ca.crt',
+        mobileconfig_url: '/api/tls/ca.mobileconfig',
+        apple_398d_compliant: leg.https_available ? true : null,
+        sans: [],
+        setup_commands: {
+          local_ca: './scripts/setup-trusted-ssl.sh --trust-macos',
+          tailscale: './scripts/setup-trusted-ssl.sh --tailscale',
+        },
+      };
+      tlsStatusCache = mapped;
+      return mapped;
+    }
+  } catch (_e) {}
+  return tlsStatusCache || {
+    present: false,
+    mode: 'none',
+    ca_present: false,
+    ca_crt_url: '/api/tls/ca.crt',
+    mobileconfig_url: '/api/tls/ca.mobileconfig',
+    sans: [],
+    setup_commands: {
+      local_ca: './scripts/setup-trusted-ssl.sh --trust-macos',
+      tailscale: './scripts/setup-trusted-ssl.sh --tailscale',
+    },
+  };
+}
+
+function updateSslHeaderControls(d) {
+  const btn = document.getElementById('sslModalBtn');
+  const box = document.getElementById('sslHeaderBadge');
+  const isHttpsPage = (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:') || Boolean(d && d.is_tls_request);
+  if (btn) {
+    if (d && d.present && d.apple_398d_compliant === false) {
+      btn.className = 'ssl-btn ssl-warn';
+      btn.textContent = '⚠ HTTPS / Phone';
+      btn.title = `Certificate validity (${d.validity_days || '?'}d) exceeds Apple/Chrome 398-day limit — click to upgrade`;
+    } else if (d && d.present && isHttpsPage) {
+      btn.className = 'ssl-btn ssl-ok';
+      btn.textContent = '🔒 HTTPS / Phone';
+      btn.title = 'HTTPS active — click for iPhone/Mac CA profile, LAN URLs & Tailscale setup';
+    } else {
+      btn.className = 'ssl-btn';
+      btn.textContent = '🔒 HTTPS / Phone';
+      btn.title = 'Browser-trusted HTTPS & iPhone/Mac Wi-Fi or Tailscale setup';
+    }
+  }
+  if (box && d && d.present && !isHttpsPage && typeof window !== 'undefined' && window.location && window.location.host) {
+    const httpsUrl = 'https://' + window.location.host + (window.location.pathname || '/') + (window.location.search || '');
+    box.innerHTML = `<a href="${esc(httpsUrl)}" class="badge" style="text-decoration:none;background:rgba(88,166,255,0.15);color:var(--accent)" title="Switch to encrypted TLS/HTTPS on this port">Use HTTPS</a>`;
+  } else if (box) {
+    box.innerHTML = '';
+  }
+}
+
+function copySslText(txt, btn) {
+  copyTextSafe(String(txt || '')).then(() => {
+    showMiniToast('Copied to clipboard');
+    if (btn) {
+      const orig = btn.textContent;
+      btn.textContent = 'Copied ✓';
+      setTimeout(() => { btn.textContent = orig; }, 1300);
+    }
+  });
+}
+
+function renderSslModalBody(d) {
+  const body = document.getElementById('sslModalBody');
+  const topBadge = document.getElementById('sslModalStatusBadge');
+  if (!body) return;
+  const data = d || {};
+  const mode = String(data.mode || 'none').toLowerCase();
+  const present = Boolean(data.present);
+  const compliant = data.apple_398d_compliant;
+  const valDays = data.validity_days != null ? Number(data.validity_days) : null;
+  const daysRem = data.days_remaining != null ? Number(data.days_remaining) : null;
+
+  let badgeCls = 'b-sig-muted';
+  let badgeTxt = 'HTTP Only';
+  if (present && (mode === 'tailscale' || mode === 'public' || mode === 'letsencrypt')) {
+    badgeCls = 'b-clean';
+    badgeTxt = '✓ Tailscale / Public CA';
+  } else if (present && compliant === false) {
+    badgeCls = 'b-quarantined';
+    badgeTxt = `⚠ ${valDays || '>397'}d Cert (Exceeds 398d Apple Limit)`;
+  } else if (present) {
+    badgeCls = 'b-clean';
+    badgeTxt = `✓ ${valDays || 365}-Day Apple/Chrome Compliant`;
+  }
+  if (topBadge) {
+    topBadge.className = `badge ${badgeCls}`;
+    topBadge.textContent = badgeTxt;
+  }
+
+  const port = (typeof window !== 'undefined' && window.location && window.location.port) ? window.location.port : '';
+  const portSuffix = (port && port !== '443' && port !== '80') ? `:${port}` : '';
+  const rawSans = Array.isArray(data.sans) ? data.sans : [];
+  const sanUrls = rawSans
+    .map(s => String(s || '').replace(/^(?:DNS|IP|IP Address):/i, '').trim())
+    .filter(s => s && s !== '::1' && !s.startsWith('*'))
+    .map(host => `https://${host.includes(':') ? '[' + host + ']' : host}${portSuffix}`);
+
+  const metaBits = [];
+  if (data.subject) metaBits.push(`Subject: <span class="mono" style="color:var(--text)">${esc(data.subject)}</span>`);
+  if (data.issuer) metaBits.push(`Issuer: <span class="mono" style="color:var(--text)">${esc(data.issuer)}</span>`);
+  if (data.not_after) metaBits.push(`Expires: <span class="mono" style="color:var(--text)">${esc(String(data.not_after).slice(0, 19).replace('T', ' '))}</span>${daysRem != null ? ` (${fmtNum(daysRem)}d left)` : ''}`);
+
+  const setupCmds = data.setup_commands || {};
+  const localCaCmd = setupCmds.local_ca || './scripts/setup-trusted-ssl.sh --trust-macos';
+  const tailscaleCmd = setupCmds.tailscale || './scripts/setup-trusted-ssl.sh --tailscale';
+  const mobileConfigUrl = data.mobileconfig_url || '/api/tls/ca.mobileconfig';
+  const caCrtUrl = data.ca_crt_url || '/api/tls/ca.crt';
+  const caPresent = data.ca_present !== false;
+
+  const statusHtml = `<div class="ssl-status-box">` +
+    `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">` +
+      `<strong style="font-size:13px">Live TLS Certificate Status</strong>` +
+      `<span class="badge ${badgeCls}">${esc(badgeTxt)}</span>` +
+    `</div>` +
+    (metaBits.length
+      ? `<div style="font-size:11.8px;color:var(--muted);margin-top:6px;line-height:1.5">${metaBits.join(' • ')}</div>`
+      : `<div style="font-size:12px;color:var(--muted);margin-top:6px">${present ? 'TLS certificate is active on this server.' : 'No TLS certificate loaded yet — run Option A or Option B below on your host.'}</div>`) +
+    (present && compliant === false
+      ? `<div style="margin-top:8px;padding:7px 10px;border-radius:6px;background:rgba(248,81,73,0.12);border:1px solid rgba(248,81,73,0.38);color:#ffa198;font-size:12px">` +
+          `iOS 13+ / macOS Safari &amp; Chrome reject leaf certificates valid for more than 398 days. Re-run <code>./scripts/setup-trusted-ssl.sh --force</code> to issue a compliant 365-day leaf cert.` +
+        `</div>`
+      : '') +
+    (sanUrls.length
+      ? `<div style="margin-top:8px"><div style="font-size:11px;color:var(--muted);margin-bottom:4px">Detected HTTPS URLs (tap to copy):</div>` +
+        `<div class="ssl-san-list">${sanUrls.map(u =>
+          `<button type="button" class="ssl-san-pill" onclick="copySslText('${escJsSingle(u)}', this)" title="Click to copy ${esc(u)}">📋 ${esc(u)}</button>`
+        ).join('')}</div></div>`
+      : '') +
+  `</div>`;
+
+  const optionAHtml = `<div class="ssl-opt-card">` +
+    `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">` +
+      `<strong style="font-size:13.5px;color:var(--text)">Option A — Local Network / Wi-Fi (<code>192.168.x.x</code> / <code>.local</code>)</strong>` +
+      `<span class="badge b-scrubbed">1-Tap iPhone Profile</span>` +
+    `</div>` +
+    `<div style="font-size:12px;color:var(--muted);margin-top:4px">Install the local Root CA once on your iPhone/Mac to unlock green-lock HTTPS across your entire home Wi-Fi network.</div>` +
+    `<div class="ssl-dl-row">` +
+      `<a href="${esc(mobileConfigUrl)}" class="ssl-dl-btn primary-dl" ${caPresent ? '' : 'style="opacity:0.65"'}>📱 Download iPhone / Mac Root CA Profile (.mobileconfig)</a>` +
+      `<a href="${esc(caCrtUrl)}" class="ssl-dl-btn" ${caPresent ? '' : 'style="opacity:0.65"'}>⬇ Download Root CA (.crt)</a>` +
+    `</div>` +
+    (!caPresent
+      ? `<div style="font-size:11.5px;color:var(--yellow);margin-bottom:6px">Local CA file is not generated yet — run the setup command below on your Mac/host first.</div>`
+      : '') +
+    `<ol class="ssl-steps">` +
+      `<li><strong>Tap Download over HTTP → Allow profile</strong> (Safari prompts to download the configuration profile).</li>` +
+      `<li><strong>Settings → Profile Downloaded → Install</strong> (enter your iPhone passcode to install the Root CA).</li>` +
+      `<li><strong>Settings → General → About → Certificate Trust Settings → Enable full trust for Agent Trace Collector Local CA</strong>.</li>` +
+    `</ol>` +
+    `<div style="font-size:11.5px;color:var(--muted)">macOS 1-command trust &amp; 365-day cert generator:</div>` +
+    `<div class="ssl-cmd-row">` +
+      `<code class="ssl-cmd-code">${esc(localCaCmd)}</code>` +
+      `<button type="button" class="fmt-copy-btn" onclick="copySslText('${escJsSingle(localCaCmd)}', this)">Copy</button>` +
+    `</div>` +
+  `</div>`;
+
+  const optionBHtml = `<div class="ssl-opt-card opt-tailscale">` +
+    `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">` +
+      `<strong style="font-size:13.5px;color:var(--text)">Option B — Tailscale Zero-Install Let's Encrypt (<code>*.ts.net</code>)</strong>` +
+      `<span class="badge b-clean">Zero Profile Needed</span>` +
+    `</div>` +
+    `<div style="font-size:12px;color:var(--muted);margin-top:4px">Provisions a real public Let's Encrypt TLS certificate via <code>tailscale cert</code> — trusted natively by every iPhone, Android, Mac, and desktop browser with zero profile installation.</div>` +
+    `<div class="ssl-cmd-row" style="margin-top:9px">` +
+      `<code class="ssl-cmd-code">${esc(tailscaleCmd)}</code>` +
+      `<button type="button" class="fmt-copy-btn" onclick="copySslText('${escJsSingle(tailscaleCmd)}', this)">Copy</button>` +
+    `</div>` +
+  `</div>`;
+
+  body.innerHTML = statusHtml + optionAHtml + optionBHtml;
+}
+
+async function loadSslModalData() {
+  const body = document.getElementById('sslModalBody');
+  if (body && !tlsStatusCache) {
+    body.innerHTML = `<div style="color:var(--muted);padding:12px 2px"><span class="spin-ring"></span>Checking TLS certificate status…</div>`;
+  }
+  const d = await fetchTlsStatusSafe();
+  updateSslHeaderControls(d);
+  renderSslModalBody(d);
+}
+
+function openSslModal() {
+  const bd = document.getElementById('sslModalBackdrop');
+  if (bd) bd.classList.remove('hidden');
+  if (tlsStatusCache) renderSslModalBody(tlsStatusCache);
+  loadSslModalData();
+}
+
+function closeSslModal() {
+  const bd = document.getElementById('sslModalBackdrop');
+  if (bd) bd.classList.add('hidden');
+}
+
 (async function initSslBadge() {
   try {
-    const r = await fetch('/api/ssl/status');
-    if (!r.ok) return;
-    const d = await r.json();
-    const box = document.getElementById('sslHeaderBadge');
-    if (!box || !d.https_available) return;
-    const caLink = d.has_local_ca
-      ? `<a href="/api/ssl/ca.crt" class="badge" style="text-decoration:none;color:var(--muted)" title="Download Root CA certificate to trust HTTPS on Mac, iPhone, or Tailscale devices without browser warnings">CA Cert</a>`
-      : '';
-    if (window.location.protocol === 'https:' || d.is_tls_request) {
-      box.innerHTML = `<span class="badge b-clean">HTTPS</span>${caLink}`;
-    } else {
-      const httpsUrl = 'https://' + window.location.host + window.location.pathname + window.location.search;
-      box.innerHTML = `<a href="${esc(httpsUrl)}" class="badge" style="text-decoration:none;background:rgba(88,166,255,0.15);color:var(--accent)" title="Switch to encrypted TLS/HTTPS on this port">Use HTTPS</a>${caLink}`;
-    }
+    const d = await fetchTlsStatusSafe();
+    updateSslHeaderControls(d);
   } catch (_e) {}
 })();
 let _autoPollInFlight = false;

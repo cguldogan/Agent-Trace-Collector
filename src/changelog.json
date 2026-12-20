@@ -1,7 +1,29 @@
 {
-  "version": "1.9.0",
+  "version": "1.10.0",
   "released_at": "2026-12-20",
   "releases": [
+    {
+      "version": "1.10.0",
+      "date": "2026-12-20",
+      "title": "Tech Stack Pins, Phone & Mobile Responsive Experience & Browser-Trusted HTTPS",
+      "highlights": [
+        {
+          "tag": "Analytics",
+          "title": "Tech Stack Pins & Corpus Breakdown (by_tech)",
+          "desc": "Adds per-stack corpus analytics (sessions, top-level, high-quality, SFT tokens, API cost) via by_tech plus manual Tech Stack Pinning (POST /api/sessions/<id>/tech-tags) with canonical slug normalization that persists pinned and hidden tags across future re-ingests."
+        },
+        {
+          "tag": "Mobile",
+          "title": "Phone & Mobile Responsive Experience",
+          "desc": "Refines touch-first card layouts, collapsible mobile filter panels, a full-screen 100dvh safe-area Trace Drawer, and direct touch scrubbing on the turn/error minimap for smooth inspection on iPhone and Android."
+        },
+        {
+          "tag": "Security",
+          "title": "Browser-Trusted HTTPS, Apple 398-Day Auto-Repair & One-Tap Phone Root CA / Tailscale SSL",
+          "desc": "Fixes Safari/iOS/Chrome ERR_CERT_VALIDITY_TOO_LONG by minting 365-day leaf certificates (auto-repairing existing 825-day certs while preserving all SANs), adds zero-restart TLS hot-reload, serves /api/tls/status, /api/tls/ca.crt, and one-tap iOS /api/tls/ca.mobileconfig profiles, and ships scripts/setup-trusted-ssl.sh (--local-ca, --trust-macos, --use-mkcert, --tailscale)."
+        }
+      ]
+    },
     {
       "version": "1.9.0",
       "date": "2026-12-20",

@@ -200,6 +200,50 @@ def detect_tech_tags(
             found.append(dt)
     return found
 
+
+_TECH_TAG_ALIASES: Dict[str, str] = {
+    ".net": "dotnet",
+    "dotnet": "dotnet",
+    "c#": "dotnet",
+    "csharp": "dotnet",
+    "f#": "dotnet",
+    "fsharp": "dotnet",
+    "asp.net": "dotnet",
+    "aspnet": "dotnet",
+    "next.js": "nextjs",
+    "nextjs": "nextjs",
+    "c++": "cpp",
+    "cpp": "cpp",
+    "tailwind css": "tailwind",
+    "tailwindcss": "tailwind",
+    "tailwind": "tailwind",
+    "node.js": "nodejs",
+    "nodejs": "nodejs",
+    "vue.js": "vue",
+    "react.js": "react",
+    "nuxt.js": "nuxt",
+    "three.js": "threejs",
+}
+_TECH_TAG_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,23}$")
+
+
+def normalize_tech_tag(raw: Any) -> Optional[str]:
+    """Normalize a user-supplied tech stack tag into a canonical slug matching collector conventions.
+    Returns `None` if the tag is empty or contains invalid characters."""
+    if not isinstance(raw, str):
+        return None
+    s = re.sub(r"\s+", " ", raw.strip().lower())
+    if not s:
+        return None
+    if s in _TECH_TAG_ALIASES:
+        return _TECH_TAG_ALIASES[s]
+    s = s.replace(" ", "-")
+    if s in _TECH_TAG_ALIASES:
+        return _TECH_TAG_ALIASES[s]
+    if _TECH_TAG_SLUG_RE.match(s):
+        return s
+    return None
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS worker_config (
     key TEXT PRIMARY KEY,
@@ -443,13 +487,24 @@ class PostgresTraceStore:
 
                         tags = r.get("tech_tags")
                         if tags is None:
-                            tags = detect_tech_tags(
+                            auto_tags = detect_tech_tags(
                                 msgs,
                                 project=str(r.get("project") or ""),
                                 title=str(r.get("title") or ""),
                                 cwd=str(r.get("cwd") or ""),
                                 topic=str(r.get("topic") or ""),
                             )
+                            pinned_t = [
+                                str(t).strip().lower()
+                                for t in (meta.get("pinned_tech_tags") or [])
+                                if isinstance(t, str) and t.strip()
+                            ]
+                            hidden_t = {
+                                str(t).strip().lower()
+                                for t in (meta.get("hidden_tech_tags") or [])
+                                if isinstance(t, str) and t.strip()
+                            }
+                            tags = sorted((set(auto_tags) | set(pinned_t)) - hidden_t)
 
                         sig_list = r.get("signals")
                         meta_changed = False
@@ -759,14 +814,39 @@ class PostgresTraceStore:
                                 messages = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)))) THEN EXCLUDED.messages ELSE sessions.messages END,
                                 tool_definitions = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tool_definitions ELSE sessions.tool_definitions END,
                                 tools_used = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tools_used ELSE sessions.tools_used END,
-                                tech_tags = CASE WHEN sessions.tech_tags IS NULL OR (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tech_tags ELSE sessions.tech_tags END,
+                                tech_tags = CASE
+                                    WHEN sessions.tech_tags IS NULL OR (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN
+                                        COALESCE(
+                                            (
+                                                SELECT jsonb_agg(DISTINCT t ORDER BY t)
+                                                FROM (
+                                                    SELECT jsonb_array_elements_text(COALESCE(EXCLUDED.tech_tags, '[]'::jsonb)) AS t
+                                                    UNION
+                                                    SELECT jsonb_array_elements_text(
+                                                        CASE
+                                                            WHEN jsonb_typeof(sessions.metadata->'pinned_tech_tags') = 'array' THEN sessions.metadata->'pinned_tech_tags'
+                                                            ELSE '[]'::jsonb
+                                                        END
+                                                    ) AS t
+                                                ) AS combined_tags
+                                                WHERE NOT (
+                                                    (CASE
+                                                        WHEN jsonb_typeof(sessions.metadata->'hidden_tech_tags') = 'array' THEN sessions.metadata->'hidden_tech_tags'
+                                                        ELSE '[]'::jsonb
+                                                    END) ? t
+                                                )
+                                            ),
+                                            '[]'::jsonb
+                                        )
+                                    ELSE sessions.tech_tags
+                                END,
                                 signals = CASE WHEN sessions.signals IS NULL OR (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.signals ELSE sessions.signals END,
                                 metadata = CASE
                                     WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)))) THEN
-                                        CASE
-                                            WHEN COALESCE((sessions.metadata->>'judge_skipped')::boolean, FALSE) THEN jsonb_set(EXCLUDED.metadata, '{judge_skipped}', 'true'::jsonb)
-                                            ELSE EXCLUDED.metadata
-                                        END
+                                        EXCLUDED.metadata
+                                        || CASE WHEN COALESCE((sessions.metadata->>'judge_skipped')::boolean, FALSE) THEN '{"judge_skipped": true}'::jsonb ELSE '{}'::jsonb END
+                                        || CASE WHEN jsonb_typeof(sessions.metadata->'pinned_tech_tags') = 'array' THEN jsonb_build_object('pinned_tech_tags', sessions.metadata->'pinned_tech_tags') ELSE '{}'::jsonb END
+                                        || CASE WHEN jsonb_typeof(sessions.metadata->'hidden_tech_tags') = 'array' THEN jsonb_build_object('hidden_tech_tags', sessions.metadata->'hidden_tech_tags') ELSE '{}'::jsonb END
                                     ELSE sessions.metadata
                                 END,
                                 message_count = GREATEST(sessions.message_count, EXCLUDED.message_count),
@@ -1206,6 +1286,7 @@ class PostgresTraceStore:
                     COALESCE(estimated_cost_usd, 0)::float AS estimated_cost_usd,
                     COALESCE(cache_savings_usd, 0)::float AS cache_savings_usd,
                     tools_used, COALESCE(tech_tags, '[]'::jsonb) AS tech_tags,
+                    COALESCE(metadata->'pinned_tech_tags', '[]'::jsonb) AS pinned_tech_tags,
                     COALESCE(signals, '[]'::jsonb) AS signals,
                     metadata->'privacy' AS privacy_audit,
                     COALESCE((metadata->>'judge_skipped')::boolean, FALSE) AS judge_skipped
@@ -1312,6 +1393,66 @@ class PostgresTraceStore:
             )
             conn.commit()
             return cur.rowcount > 0
+
+    def update_session_tech_tags(
+        self,
+        session_id: str,
+        add_tags: Optional[Sequence[str]] = None,
+        remove_tags: Optional[Sequence[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Manually pin (`add_tags`) or remove (`remove_tags`) tech stack tags on a session.
+        Persists `metadata.pinned_tech_tags` and `metadata.hidden_tech_tags` so manual pins
+        and removals survive future re-ingests."""
+        norm_add = sorted({t for raw in (add_tags or ()) if (t := normalize_tech_tag(raw))})
+        norm_remove = sorted({t for raw in (remove_tags or ()) if (t := normalize_tech_tag(raw))})
+        add_set = set(norm_add)
+        remove_set = set(norm_remove)
+
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT tech_tags, metadata FROM sessions WHERE id = %s",
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return None
+
+            current_tags = {
+                str(t).strip().lower()
+                for t in (row.get("tech_tags") or [])
+                if isinstance(t, str) and t.strip()
+            }
+            meta = dict(row.get("metadata") or {})
+            pinned = {
+                str(t).strip().lower()
+                for t in (meta.get("pinned_tech_tags") or [])
+                if isinstance(t, str) and t.strip()
+            }
+            hidden = {
+                str(t).strip().lower()
+                for t in (meta.get("hidden_tech_tags") or [])
+                if isinstance(t, str) and t.strip()
+            }
+
+            effective_add = add_set - remove_set
+            pinned = (pinned | effective_add) - remove_set
+            hidden = (hidden - effective_add) | remove_set
+            updated_tags = sorted((current_tags | effective_add) - remove_set)
+            pinned_list = sorted(pinned)
+            hidden_list = sorted(hidden)
+
+            meta["pinned_tech_tags"] = pinned_list
+            meta["hidden_tech_tags"] = hidden_list
+
+            conn.execute(
+                "UPDATE sessions SET tech_tags = %s, metadata = %s WHERE id = %s",
+                (self._Jsonb(updated_tags), self._Jsonb(meta), session_id),
+            )
+            conn.commit()
+            return {
+                "id": session_id,
+                "tech_tags": updated_tags,
+                "pinned_tech_tags": pinned_list,
+            }
 
     def set_session_judge_skip(self, session_id: str, skipped: bool) -> bool:
         """Mark or unmark a session as skipped from automatic Local LLM queue scanning (also aborts in-flight Pass-2 chunks)."""
@@ -1969,6 +2110,23 @@ class PostgresTraceStore:
                 """
             ).fetchall()
 
+            by_tech = conn.execute(
+                """
+                SELECT
+                    tag,
+                    tag AS tech,
+                    COUNT(*) AS sessions,
+                    COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level,
+                    COUNT(*) FILTER (WHERE COALESCE(llm_score, heuristic_score) >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
+                    COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0)::float AS cost_usd
+                FROM sessions, jsonb_array_elements_text(COALESCE(tech_tags, '[]'::jsonb)) AS tag
+                GROUP BY tag
+                ORDER BY sessions DESC, sft_tokens DESC
+                LIMIT 30
+                """
+            ).fetchall()
+
             by_score = conn.execute(
                 """
                 SELECT effective_score AS score, COUNT(*) AS count
@@ -2080,6 +2238,7 @@ class PostgresTraceStore:
             "by_model": by_model,
             "by_score": by_score,
             "by_signal": by_signal,
+            "by_tech": by_tech,
             "by_task_type": by_task,
             "top_tools": top_tools,
             "top_tech_tags": top_tech_tags,

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
+import hashlib
 import hmac
+import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -15,14 +19,15 @@ import subprocess
 import threading
 import time
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .curation import DEFAULT_BASE_URL, JudgeClient
-from .db import PostgresTraceStore
+from .db import PostgresTraceStore, normalize_tech_tag
 from .parsers import finalize_session
 from .sft_pipeline import SUPPORTED_DATASET_FORMATS, export_sft_dataset, prepare_portable_record
 
@@ -199,73 +204,459 @@ def build_version_payload(
     }
 
 
-def ensure_ssl_context(certs_dir: Path) -> Optional[ssl.SSLContext]:
-    """Load `tls.crt` + `tls.key` from `certs_dir` (auto-generating a fallback Local Root CA + SAN cert
-    via `openssl` if absent) and return a TLS 1.2+ server `SSLContext`."""
+_OPENSSL_MONTHS: Dict[str, int] = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_OPENSSL_DATE_RE = re.compile(
+    r"^([A-Za-z]{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})(?:\s+\S+)?$"
+)
+_SAN_DNS_VALID_RE = re.compile(
+    r"^(?:\*\.)?[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+_APPLE_MAX_LEAF_VALIDITY_DAYS = 397
+_DEFAULT_LEAF_VALIDITY_DAYS = 365
+
+
+def _parse_openssl_date(raw: str) -> Optional[datetime]:
+    s = re.sub(r"\s+", " ", (raw or "").strip())
+    m = _OPENSSL_DATE_RE.match(s)
+    if not m:
+        return None
+    mon = _OPENSSL_MONTHS.get(m.group(1).lower())
+    if not mon:
+        return None
+    try:
+        return datetime(
+            int(m.group(6)), mon, int(m.group(2)),
+            int(m.group(3)), int(m.group(4)), int(m.group(5)),
+            tzinfo=timezone.utc,
+        )
+    except ValueError:
+        return None
+
+
+def _normalize_dn(raw: str) -> str:
+    s = (raw or "").strip()
+    for prefix in ("subject=", "issuer="):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix) :].strip()
+    s = re.sub(r"\s*=\s*", "=", s)
+    s = re.sub(r"\s*,\s*", ", ", s)
+    return s
+
+
+def _normalize_san_entry(raw: str) -> Optional[str]:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low.startswith("ip address:"):
+        cand = s[len("ip address:") :].strip()
+        try:
+            return f"IP:{ipaddress.ip_address(cand)}"
+        except ValueError:
+            return None
+    if low.startswith("ip:"):
+        cand = s[3:].strip()
+        try:
+            return f"IP:{ipaddress.ip_address(cand)}"
+        except ValueError:
+            return None
+    if low.startswith("dns:"):
+        host = s[4:].strip().rstrip(".")
+        if host and _SAN_DNS_VALID_RE.match(host):
+            return f"DNS:{host}"
+        return None
+    # Bare IP or DNS hostname (e.g. from TLS_EXTRA_SANS)
+    try:
+        return f"IP:{ipaddress.ip_address(s)}"
+    except ValueError:
+        host = s.rstrip(".")
+        if host and _SAN_DNS_VALID_RE.match(host):
+            return f"DNS:{host}"
+        return None
+
+
+def _collect_san_list(
+    existing_sans: Sequence[str] = (),
+    extra_env: Optional[str] = None,
+) -> List[str]:
+    seen_keys: set[str] = set()
+    ordered: List[str] = []
+
+    def _add(entry: str) -> None:
+        norm = _normalize_san_entry(entry)
+        if not norm:
+            return
+        dedupe_key = norm.lower()
+        if dedupe_key not in seen_keys:
+            seen_keys.add(dedupe_key)
+            ordered.append(norm)
+
+    for base_entry in ("DNS:localhost", "IP:127.0.0.1", "IP:::1"):
+        _add(base_entry)
+    for ex in existing_sans:
+        _add(ex)
+    raw_extra = os.environ.get("TLS_EXTRA_SANS", "") if extra_env is None else extra_env
+    for part in (raw_extra or "").split(","):
+        if part.strip():
+            _add(part)
+    return ordered
+
+
+def _read_cert_subject_via_openssl(cert_path: Path, openssl_bin: str) -> str:
+    try:
+        r = subprocess.run(
+            [openssl_bin, "x509", "-in", str(cert_path), "-noout", "-subject"],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        for line in r.stdout.splitlines():
+            if line.strip().lower().startswith("subject="):
+                return _normalize_dn(line)
+    except Exception:
+        pass
+    return ""
+
+
+def inspect_tls_certificate(certs_dir: Path) -> Dict[str, Any]:
+    """Inspect `tls.crt` and `ca.crt` in `certs_dir` via `openssl x509` (with graceful fallback)
+    and report validity window, Apple/Chrome 398-day compliance, SANs, and trust mode."""
+    cert_path = certs_dir / "tls.crt"
+    key_path = certs_dir / "tls.key"
+    ca_path = certs_dir / "ca.crt"
+    present = cert_path.is_file() and key_path.is_file()
+    ca_present = ca_path.is_file()
+
+    result: Dict[str, Any] = {
+        "present": present,
+        "subject": "",
+        "issuer": "",
+        "not_before": "",
+        "not_after": "",
+        "validity_days": 0,
+        "days_remaining": 0,
+        "apple_398d_compliant": False,
+        "sans": [],
+        "ca_present": ca_present,
+        "mode": "none" if not present else ("local_ca" if ca_present else "public_ca"),
+    }
+    if not present:
+        return result
+
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        return result
+
+    stdout = ""
+    try:
+        r = subprocess.run(
+            [
+                openssl_bin, "x509", "-in", str(cert_path), "-noout",
+                "-subject", "-issuer", "-dates", "-ext", "subjectAltName",
+            ],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        stdout = r.stdout
+    except Exception:
+        try:
+            r = subprocess.run(
+                [
+                    openssl_bin, "x509", "-in", str(cert_path), "-noout",
+                    "-subject", "-issuer", "-dates", "-text",
+                ],
+                check=True, capture_output=True, text=True, timeout=5,
+            )
+            stdout = r.stdout
+        except Exception as exc:
+            log.warning("Failed to inspect TLS certificate %s: %s", cert_path, exc)
+            return result
+
+    nb_dt: Optional[datetime] = None
+    na_dt: Optional[datetime] = None
+    sans_out: List[str] = []
+    seen_sans: set[str] = set()
+    lines = stdout.splitlines()
+    in_san_block = False
+    for line in lines:
+        stripped = line.strip()
+        low = stripped.lower()
+        if low.startswith("subject=") and not result["subject"]:
+            result["subject"] = _normalize_dn(stripped)
+            in_san_block = False
+            continue
+        if low.startswith("issuer=") and not result["issuer"]:
+            result["issuer"] = _normalize_dn(stripped)
+            in_san_block = False
+            continue
+        if low.startswith("notbefore=") and not result["not_before"]:
+            raw_nb = stripped.split("=", 1)[1].strip()
+            nb_dt = _parse_openssl_date(raw_nb)
+            result["not_before"] = nb_dt.isoformat() if nb_dt else raw_nb
+            in_san_block = False
+            continue
+        if low.startswith("notafter=") and not result["not_after"]:
+            raw_na = stripped.split("=", 1)[1].strip()
+            na_dt = _parse_openssl_date(raw_na)
+            result["not_after"] = na_dt.isoformat() if na_dt else raw_na
+            in_san_block = False
+            continue
+        if "x509v3 subject alternative name" in low:
+            in_san_block = True
+            after_colon = stripped.split(":", 1)[1].strip() if ":" in stripped else ""
+            if after_colon:
+                for tok in after_colon.split(","):
+                    norm = _normalize_san_entry(tok)
+                    if norm and norm.lower() not in seen_sans:
+                        seen_sans.add(norm.lower())
+                        sans_out.append(norm)
+            continue
+        if in_san_block:
+            if stripped and (":" in stripped) and any(
+                p in low for p in ("dns:", "ip address:", "ip:")
+            ):
+                for tok in stripped.split(","):
+                    norm = _normalize_san_entry(tok)
+                    if norm and norm.lower() not in seen_sans:
+                        seen_sans.add(norm.lower())
+                        sans_out.append(norm)
+            else:
+                in_san_block = False
+
+    result["sans"] = sans_out
+    if nb_dt and na_dt:
+        span_sec = max(0.0, (na_dt - nb_dt).total_seconds())
+        validity_days = int(math.ceil(span_sec / 86400.0))
+        now_utc = datetime.now(timezone.utc)
+        days_rem = int((na_dt - now_utc).total_seconds() // 86400)
+        result["validity_days"] = validity_days
+        result["days_remaining"] = days_rem
+        result["apple_398d_compliant"] = 0 < validity_days <= _APPLE_MAX_LEAF_VALIDITY_DAYS
+
+    subj_norm = result["subject"]
+    iss_norm = result["issuer"]
+    iss_low = iss_norm.lower()
+    ca_subj = _read_cert_subject_via_openssl(ca_path, openssl_bin) if ca_present else ""
+    if subj_norm and iss_norm and subj_norm == iss_norm:
+        result["mode"] = "self_signed"
+    elif (
+        "agent trace collector local ca" in iss_low
+        or "mkcert" in iss_low
+        or (ca_present and ca_subj and ca_subj == iss_norm)
+    ):
+        result["mode"] = "local_ca"
+    else:
+        result["mode"] = "public_ca"
+
+    return result
+
+
+def build_apple_ca_mobileconfig(ca_pem_bytes: bytes) -> bytes:
+    """Build a valid Apple Configuration Profile (`.mobileconfig`) containing `com.apple.security.root`
+    for one-tap Local Root CA installation on iOS, iPadOS, and macOS."""
+    pem_text = ca_pem_bytes.decode("ascii", errors="ignore")
+    m = re.search(
+        r"-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----",
+        pem_text,
+    )
+    if not m:
+        raise ValueError("Invalid PEM certificate: missing CERTIFICATE block")
+    b64_compact = re.sub(r"\s+", "", m.group(1))
+    der_bytes = base64.b64decode(b64_compact, validate=True)
+    b64_clean = base64.b64encode(der_bytes).decode("ascii")
+    b64_lines = "\n".join(
+        f"        {b64_clean[i : i + 64]}" for i in range(0, len(b64_clean), 64)
+    )
+    cert_fp = hashlib.sha256(der_bytes).hexdigest()[:16]
+    profile_uuid = str(
+        uuid.uuid5(uuid.NAMESPACE_DNS, f"agent-trace-collector.profile.{cert_fp}")
+    ).upper()
+    cert_uuid = str(
+        uuid.uuid5(uuid.NAMESPACE_DNS, f"agent-trace-collector.root-ca.{cert_fp}")
+    ).upper()
+
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n'
+        "<dict>\n"
+        "  <key>PayloadContent</key>\n"
+        "  <array>\n"
+        "    <dict>\n"
+        "      <key>PayloadCertificateFileName</key>\n"
+        "      <string>agent-trace-collector-ca.cer</string>\n"
+        "      <key>PayloadContent</key>\n"
+        "      <data>\n"
+        f"{b64_lines}\n"
+        "      </data>\n"
+        "      <key>PayloadDescription</key>\n"
+        "      <string>Adds the Agent Trace Collector Local Root CA certificate for trusted HTTPS on LAN and Tailscale.</string>\n"
+        "      <key>PayloadDisplayName</key>\n"
+        "      <string>Agent Trace Collector Local CA</string>\n"
+        "      <key>PayloadIdentifier</key>\n"
+        "      <string>com.agent-trace-collector.root-ca</string>\n"
+        "      <key>PayloadType</key>\n"
+        "      <string>com.apple.security.root</string>\n"
+        "      <key>PayloadUUID</key>\n"
+        f"      <string>{cert_uuid}</string>\n"
+        "      <key>PayloadVersion</key>\n"
+        "      <integer>1</integer>\n"
+        "    </dict>\n"
+        "  </array>\n"
+        "  <key>PayloadDescription</key>\n"
+        "  <string>Installs the Agent Trace Collector Local Root CA so Safari and Chrome trust HTTPS connections to your collector dashboard.</string>\n"
+        "  <key>PayloadDisplayName</key>\n"
+        "  <string>Agent Trace Collector Local CA</string>\n"
+        "  <key>PayloadIdentifier</key>\n"
+        "  <string>com.agent-trace-collector.profile</string>\n"
+        "  <key>PayloadOrganization</key>\n"
+        "  <string>Agent Trace Collector</string>\n"
+        "  <key>PayloadRemovalDisallowed</key>\n"
+        "  <false/>\n"
+        "  <key>PayloadType</key>\n"
+        "  <string>Configuration</string>\n"
+        "  <key>PayloadUUID</key>\n"
+        f"  <string>{profile_uuid}</string>\n"
+        "  <key>PayloadVersion</key>\n"
+        "  <integer>1</integer>\n"
+        "</dict>\n"
+        "</plist>\n"
+    )
+    return xml.encode("utf-8")
+
+
+def _issue_local_ca_leaf_cert(
+    certs_dir: Path,
+    openssl_bin: str,
+    san_list: Sequence[str],
+    days: int = _DEFAULT_LEAF_VALIDITY_DAYS,
+) -> None:
+    """Create or reuse Local Root CA in `certs_dir` and atomically issue an Apple/Chrome-compliant
+    leaf certificate (default 365 days <= 398-day limit) covering `san_list`."""
+    certs_dir.mkdir(parents=True, exist_ok=True)
     cert_path = certs_dir / "tls.crt"
     key_path = certs_dir / "tls.key"
     ca_path = certs_dir / "ca.crt"
     ca_key_path = certs_dir / "ca.key"
 
+    if not (ca_path.is_file() and ca_key_path.is_file()):
+        subprocess.run(
+            [openssl_bin, "genrsa", "-out", str(ca_key_path), "2048"],
+            check=True, capture_output=True, timeout=10,
+        )
+        subprocess.run(
+            [
+                openssl_bin, "req", "-x509", "-new", "-nodes",
+                "-key", str(ca_key_path), "-sha256", "-days", "3650",
+                "-subj", "/CN=Agent Trace Collector Local CA/O=Agent Trace Collector",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-addext", "subjectKeyIdentifier=hash",
+                "-addext", "authorityKeyIdentifier=keyid:always,issuer",
+                "-out", str(ca_path),
+            ],
+            check=True, capture_output=True, timeout=10,
+        )
+
+    csr_path = certs_dir / "tls.csr"
+    ext_path = certs_dir / "tls.ext"
+    tmp_cert_path = certs_dir / "tls.crt.tmp"
+    san_csv = ",".join(san_list) if san_list else "DNS:localhost,IP:127.0.0.1,IP:::1"
+    try:
+        ext_path.write_text(
+            "basicConstraints=CA:FALSE\n"
+            "subjectKeyIdentifier=hash\n"
+            "authorityKeyIdentifier=keyid,issuer\n"
+            f"subjectAltName={san_csv}\n"
+            "extendedKeyUsage=serverAuth\n"
+            "keyUsage=digitalSignature,keyEncipherment\n",
+            encoding="utf-8",
+        )
+        if not key_path.is_file():
+            subprocess.run(
+                [openssl_bin, "genrsa", "-out", str(key_path), "2048"],
+                check=True, capture_output=True, timeout=10,
+            )
+        subprocess.run(
+            [
+                openssl_bin, "req", "-new", "-key", str(key_path),
+                "-subj", "/CN=Agent Trace Collector/O=Agent Trace Collector",
+                "-out", str(csr_path),
+            ],
+            check=True, capture_output=True, timeout=10,
+        )
+        subprocess.run(
+            [
+                openssl_bin, "x509", "-req", "-in", str(csr_path),
+                "-CA", str(ca_path), "-CAkey", str(ca_key_path), "-CAcreateserial",
+                "-out", str(tmp_cert_path), "-days", str(int(days)), "-sha256",
+                "-extfile", str(ext_path),
+            ],
+            check=True, capture_output=True, timeout=10,
+        )
+        os.replace(tmp_cert_path, cert_path)
+    finally:
+        for tmp_f in (csr_path, ext_path, tmp_cert_path, certs_dir / "ca.srl"):
+            if tmp_f.exists():
+                try:
+                    tmp_f.unlink()
+                except OSError:
+                    pass
+
+
+def ensure_ssl_context(certs_dir: Path) -> Optional[ssl.SSLContext]:
+    """Load `tls.crt` + `tls.key` from `certs_dir` (auto-generating a fallback Local Root CA + 365-day
+    SAN cert via `openssl` if absent, and auto-repairing Local CA leaf certs whose validity exceeds
+    Apple/Chrome's 398-day cap or expires within 14 days while preserving all existing SANs) and return
+    a TLS 1.2+ server `SSLContext`."""
+    cert_path = certs_dir / "tls.crt"
+    key_path = certs_dir / "tls.key"
+    ca_path = certs_dir / "ca.crt"
+    ca_key_path = certs_dir / "ca.key"
+    openssl_bin = shutil.which("openssl")
+
     if not (cert_path.is_file() and key_path.is_file()):
-        openssl_bin = shutil.which("openssl")
         if openssl_bin:
             try:
-                certs_dir.mkdir(parents=True, exist_ok=True)
-                if not (ca_path.is_file() and ca_key_path.is_file()):
-                    subprocess.run(
-                        [openssl_bin, "genrsa", "-out", str(ca_key_path), "2048"],
-                        check=True, capture_output=True, timeout=10,
-                    )
-                    subprocess.run(
-                        [
-                            openssl_bin, "req", "-x509", "-new", "-nodes",
-                            "-key", str(ca_key_path), "-sha256", "-days", "3650",
-                            "-subj", "/CN=Agent Trace Collector Local CA/O=Agent Trace Collector",
-                            "-addext", "basicConstraints=critical,CA:TRUE",
-                            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-                            "-addext", "subjectKeyIdentifier=hash",
-                            "-addext", "authorityKeyIdentifier=keyid:always,issuer",
-                            "-out", str(ca_path),
-                        ],
-                        check=True, capture_output=True, timeout=10,
-                    )
-                csr_path = certs_dir / "tls.csr"
-                ext_path = certs_dir / "tls.ext"
-                ext_path.write_text(
-                    "basicConstraints=CA:FALSE\n"
-                    "subjectKeyIdentifier=hash\n"
-                    "authorityKeyIdentifier=keyid,issuer\n"
-                    "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1\n"
-                    "extendedKeyUsage=serverAuth\n"
-                    "keyUsage=digitalSignature,keyEncipherment\n",
-                    encoding="utf-8",
+                san_list = _collect_san_list()
+                _issue_local_ca_leaf_cert(
+                    certs_dir, openssl_bin, san_list, days=_DEFAULT_LEAF_VALIDITY_DAYS
                 )
-                subprocess.run(
-                    [openssl_bin, "genrsa", "-out", str(key_path), "2048"],
-                    check=True, capture_output=True, timeout=10,
-                )
-                subprocess.run(
-                    [
-                        openssl_bin, "req", "-new", "-key", str(key_path),
-                        "-subj", "/CN=Agent Trace Collector/O=Agent Trace Collector",
-                        "-out", str(csr_path),
-                    ],
-                    check=True, capture_output=True, timeout=10,
-                )
-                subprocess.run(
-                    [
-                        openssl_bin, "x509", "-req", "-in", str(csr_path),
-                        "-CA", str(ca_path), "-CAkey", str(ca_key_path), "-CAcreateserial",
-                        "-out", str(cert_path), "-days", "825", "-sha256", "-extfile", str(ext_path),
-                    ],
-                    check=True, capture_output=True, timeout=10,
-                )
-                for tmp_f in (csr_path, ext_path, certs_dir / "ca.srl"):
-                    if tmp_f.exists():
-                        tmp_f.unlink()
             except Exception as exc:
                 log.warning("Auto-generation of fallback SSL cert failed: %s", exc)
+    elif ca_path.is_file() and ca_key_path.is_file() and openssl_bin:
+        try:
+            info = inspect_tls_certificate(certs_dir)
+            ca_subj = _read_cert_subject_via_openssl(ca_path, openssl_bin)
+            iss_norm = info.get("issuer") or ""
+            is_managed_local_ca = bool(
+                iss_norm
+                and (
+                    (ca_subj and iss_norm == ca_subj)
+                    or "agent trace collector local ca" in iss_norm.lower()
+                )
+            )
+            needs_repair = (
+                info.get("validity_days", 0) > _APPLE_MAX_LEAF_VALIDITY_DAYS
+                or (info.get("validity_days", 0) > 0 and info.get("days_remaining", 999) < 14)
+            )
+            if is_managed_local_ca and needs_repair:
+                san_list = _collect_san_list(existing_sans=info.get("sans") or ())
+                _issue_local_ca_leaf_cert(
+                    certs_dir, openssl_bin, san_list, days=_DEFAULT_LEAF_VALIDITY_DAYS
+                )
+                log.info(
+                    "Auto-reissued Local CA leaf cert in %s for %d days (previous validity=%dd, remaining=%dd, %d SANs preserved)",
+                    certs_dir,
+                    _DEFAULT_LEAF_VALIDITY_DAYS,
+                    info.get("validity_days", 0),
+                    info.get("days_remaining", 0),
+                    len(san_list),
+                )
+        except Exception as exc:
+            log.warning("Auto-repair check of existing Local CA TLS cert failed: %s", exc)
 
     if not (cert_path.is_file() and key_path.is_file()):
         return None
@@ -282,25 +673,68 @@ def ensure_ssl_context(certs_dir: Path) -> Optional[ssl.SSLContext]:
 
 class DualProtocolHTTPServer(ThreadingHTTPServer):
     """Serves BOTH native TLS/HTTPS and plain HTTP on the same port by peeking the first byte
-    of each accepted TCP connection (0x16 = TLS ClientHello handshake)."""
+    of each accepted TCP connection (0x16 = TLS ClientHello handshake).
+    Supports zero-downtime hot-reload when `tls.crt` / `tls.key` change on disk."""
 
     def __init__(
         self,
         server_address: tuple[str, int],
         RequestHandlerClass: Any,
         ssl_context: Optional[ssl.SSLContext] = None,
+        certs_dir: Optional[Path] = None,
     ) -> None:
         super().__init__(server_address, RequestHandlerClass)
         self.ssl_context = ssl_context
+        self.certs_dir: Optional[Path] = Path(certs_dir) if certs_dir is not None else None
+        self._tls_reload_lock = threading.Lock()
+        self._tls_last_check: float = 0.0
+        self._tls_sig: Optional[tuple[int, int]] = self._read_tls_sig()
+
+    def _read_tls_sig(self) -> Optional[tuple[int, int]]:
+        if self.certs_dir is None:
+            return None
+        cert_path = self.certs_dir / "tls.crt"
+        key_path = self.certs_dir / "tls.key"
+        try:
+            return (cert_path.stat().st_mtime_ns, key_path.stat().st_mtime_ns)
+        except OSError:
+            return None
+
+    def _maybe_reload_ssl_context(self) -> Optional[ssl.SSLContext]:
+        if self.certs_dir is None:
+            return self.ssl_context
+        now = time.monotonic()
+        if (now - self._tls_last_check) < 2.0:
+            return self.ssl_context
+        with self._tls_reload_lock:
+            now = time.monotonic()
+            if (now - self._tls_last_check) < 2.0:
+                return self.ssl_context
+            self._tls_last_check = now
+            cur_sig = self._read_tls_sig()
+            if cur_sig is not None and cur_sig != self._tls_sig:
+                cert_path = self.certs_dir / "tls.crt"
+                key_path = self.certs_dir / "tls.key"
+                try:
+                    fresh_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    fresh_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                    fresh_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+                    self.ssl_context = fresh_ctx
+                    self._tls_sig = cur_sig
+                    log.info("Hot-reloaded TLS certificate from %s", self.certs_dir)
+                except Exception as exc:
+                    log.warning("TLS hot-reload skipped (keeping active context): %s", exc)
+        return self.ssl_context
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
-        if self.ssl_context is not None:
+        ctx = self._maybe_reload_ssl_context()
+        if ctx is not None:
             try:
                 request.settimeout(5.0)
                 first_byte = request.recv(1, socket.MSG_PEEK)
                 request.settimeout(None)
                 if first_byte == b"\x16":
-                    request = self.ssl_context.wrap_socket(request, server_side=True)
+                    request = ctx.wrap_socket(request, server_side=True)
             except (ssl.SSLError, OSError):
                 self.shutdown_request(request)
                 return
@@ -363,8 +797,8 @@ def _query_to_filters(qs: Dict[str, Any]) -> Dict[str, Any]:
         st_list = [s.strip().lower() for v in raw_stack_vals for s in str(v).split(",") if s.strip() and s.strip().lower() != "all"]
         if st_list:
             filters["tech_tags"] = st_list
-    elif first("tech_stack"):
-        raw_st = str(first("tech_stack")).strip()
+    elif first("tech_stack") or first("tech"):
+        raw_st = str(first("tech_stack") or first("tech")).strip()
         if raw_st and raw_st.lower() != "all":
             filters["tech_stack"] = raw_st
     if first("min_tool_calls") not in (None, ""):
@@ -528,18 +962,27 @@ def create_handler(store: PostgresTraceStore):
                     self._send_json(200, ver_payload)
                     return
 
-                if path == "/api/ssl/status":
+                if path in ("/api/tls/status", "/api/ssl/status"):
+                    active_certs_dir = getattr(self.server, "certs_dir", None) or CERTS_DIR
                     has_tls = getattr(self.server, "ssl_context", None) is not None
-                    ca_file = CERTS_DIR / "ca.crt"
+                    tls_info = inspect_tls_certificate(active_certs_dir)
                     self._send_json(200, {
+                        **tls_info,
                         "https_available": has_tls,
                         "is_tls_request": isinstance(self.connection, ssl.SSLSocket),
-                        "has_local_ca": ca_file.is_file(),
+                        "has_local_ca": tls_info["ca_present"],
+                        "ca_crt_url": "/api/tls/ca.crt",
+                        "mobileconfig_url": "/api/tls/ca.mobileconfig",
+                        "setup_commands": {
+                            "local_ca": "./scripts/setup-trusted-ssl.sh --trust-macos",
+                            "tailscale": "./scripts/setup-trusted-ssl.sh --tailscale",
+                        },
                     })
                     return
 
-                if path == "/api/ssl/ca.crt":
-                    ca_file = CERTS_DIR / "ca.crt"
+                if path in ("/api/tls/ca.crt", "/api/ssl/ca.crt"):
+                    active_certs_dir = getattr(self.server, "certs_dir", None) or CERTS_DIR
+                    ca_file = active_certs_dir / "ca.crt"
                     if not ca_file.is_file():
                         self._send_json(404, {"error": "Local Root CA not present (using external/Tailscale cert)"})
                         return
@@ -547,7 +990,26 @@ def create_handler(store: PostgresTraceStore):
                         200,
                         ca_file.read_bytes(),
                         "application/x-x509-ca-cert",
-                        {"Content-Disposition": 'attachment; filename="Agent-Trace-Collector-Root-CA.crt"'},
+                        {"Content-Disposition": 'inline; filename="agent-trace-collector-ca.crt"'},
+                    )
+                    return
+
+                if path == "/api/tls/ca.mobileconfig":
+                    active_certs_dir = getattr(self.server, "certs_dir", None) or CERTS_DIR
+                    ca_file = active_certs_dir / "ca.crt"
+                    if not ca_file.is_file():
+                        self._send_json(404, {"error": "Local Root CA not present (using external/Tailscale cert)"})
+                        return
+                    try:
+                        profile_bytes = build_apple_ca_mobileconfig(ca_file.read_bytes())
+                    except ValueError as exc:
+                        self._send_json(500, {"error": str(exc)})
+                        return
+                    self._send(
+                        200,
+                        profile_bytes,
+                        "application/x-apple-aspen-config",
+                        {"Content-Disposition": 'attachment; filename="agent-trace-collector-ca.mobileconfig"'},
                     )
                     return
 
@@ -943,6 +1405,66 @@ def create_handler(store: PostgresTraceStore):
                     })
                     return
 
+                if path.startswith("/api/sessions/") and path.endswith("/tech-tags"):
+                    sid = unquote(path[len("/api/sessions/") : -len("/tech-tags")])
+                    raw_add: List[Any] = []
+                    raw_remove: List[Any] = []
+                    if "tag" in body:
+                        action = str(body.get("action") or "add").strip().lower()
+                        if action not in ("add", "remove"):
+                            self._send_json(400, {"error": f"invalid action: {action!r} (expected 'add' or 'remove')"})
+                            return
+                        if action == "add":
+                            raw_add.append(body.get("tag"))
+                        else:
+                            raw_remove.append(body.get("tag"))
+                    if "add" in body and body.get("add") is not None:
+                        v_add = body.get("add")
+                        if isinstance(v_add, str):
+                            raw_add.append(v_add)
+                        elif isinstance(v_add, list):
+                            raw_add.extend(v_add)
+                        else:
+                            self._send_json(400, {"error": "'add' must be a list of tag strings"})
+                            return
+                    if "remove" in body and body.get("remove") is not None:
+                        v_rem = body.get("remove")
+                        if isinstance(v_rem, str):
+                            raw_remove.append(v_rem)
+                        elif isinstance(v_rem, list):
+                            raw_remove.extend(v_rem)
+                        else:
+                            self._send_json(400, {"error": "'remove' must be a list of tag strings"})
+                            return
+
+                    norm_add: List[str] = []
+                    for item in raw_add:
+                        norm = normalize_tech_tag(item)
+                        if not norm:
+                            self._send_json(400, {"error": f"invalid or empty tech tag: {item!r}"})
+                            return
+                        norm_add.append(norm)
+                    norm_remove: List[str] = []
+                    for item in raw_remove:
+                        norm = normalize_tech_tag(item)
+                        if not norm:
+                            self._send_json(400, {"error": f"invalid or empty tech tag: {item!r}"})
+                            return
+                        norm_remove.append(norm)
+
+                    if not norm_add and not norm_remove:
+                        self._send_json(400, {"error": "at least one valid tech tag is required"})
+                        return
+
+                    updated_tags_res = store.update_session_tech_tags(
+                        sid, add_tags=norm_add, remove_tags=norm_remove
+                    )
+                    if updated_tags_res is None:
+                        self._send_json(404, {"error": "session not found"})
+                        return
+                    self._send_json(200, {"ok": True, **updated_tags_res})
+                    return
+
                 if path.startswith("/api/sessions/") and path.endswith("/privacy"):
                     sid = unquote(path[len("/api/sessions/") : -len("/privacy")])
                     approved = bool(body.get("approved", False))
@@ -1201,7 +1723,12 @@ def main() -> int:
         threading.Thread(target=backfill_fn, daemon=True, name="session-enrichment-backfill").start()
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
     ssl_ctx = ensure_ssl_context(CERTS_DIR)
-    server = DualProtocolHTTPServer(("0.0.0.0", PORT), create_handler(store), ssl_context=ssl_ctx)
+    server = DualProtocolHTTPServer(
+        ("0.0.0.0", PORT),
+        create_handler(store),
+        ssl_context=ssl_ctx,
+        certs_dir=CERTS_DIR,
+    )
     proto_desc = "http+https (TLS enabled)" if ssl_ctx else "http"
     log.info("agent-trace-web listening on 0.0.0.0:%d [%s]", PORT, proto_desc)
     server.serve_forever()
