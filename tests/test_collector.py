@@ -3200,6 +3200,301 @@ class CollectorTestSuite(unittest.TestCase):
             finally:
                 srv2.server_close()
 
+    def test_group1_parsers_pricing_signals_health_family_and_drawer_minimap(self) -> None:
+        import shutil
+        import socket
+        import subprocess
+        import threading
+        from src.curation import detect_trajectory_signals, parse_verdict
+        from src.db import PostgresTraceStore
+        from src.parsers.claude_code import parse_claude_file
+        from src.parsers.codex import parse_codex_file
+        from src.pricing import estimate_session_cost
+        from src.server import DualProtocolHTTPServer, create_handler
+        from src.sft_pipeline import prepare_portable_record
+
+        # 1. Pricing Engine: Claude uncached+cache vs Codex inclusive input_tokens vs Local $0 + >200k per-turn check
+        local_cost = estimate_session_cost("GLM-5.3-Flash-EXL3", input_tokens=500_000, output_tokens=50_000)
+        self.assertTrue(local_cost["is_local"])
+        self.assertEqual(local_cost["estimated_cost_usd"], 0.0)
+        free_cost = estimate_session_cost("nemotron-3.5-super-vl-free", input_tokens=500_000, output_tokens=50_000)
+        self.assertTrue(free_cost["is_local"])
+        self.assertEqual(free_cost["estimated_cost_usd"], 0.0)
+
+        opus_cost = estimate_session_cost(
+            "claude-opus-4-6",
+            agent="claude-code",
+            input_tokens=100_000,
+            output_tokens=20_000,
+            cache_read_tokens=900_000,
+            cache_write_tokens=100_000,
+            assistant_turn_count=20,
+            usage_breakdown={"cache_creation_5m_tokens": 50_000, "cache_creation_1h_tokens": 50_000},
+        )
+        self.assertFalse(opus_cost["is_local"])
+        self.assertGreater(opus_cost["estimated_cost_usd"], 1.0)
+        self.assertGreater(opus_cost["cache_savings_usd"], 2.5)
+        self.assertGreater(opus_cost["cache_hit_ratio"], 0.75)
+
+        codex_cost = estimate_session_cost(
+            "gpt-5.3-codex",
+            agent="codex",
+            input_tokens=1_000_000,  # OpenAI includes cached_tokens inside input_tokens!
+            output_tokens=50_000,
+            cache_read_tokens=800_000,
+            assistant_turn_count=25,
+        )
+        # Uncached input = 200k ($0.35) + 800k cached ($0.14) + 50k out ($0.70) = $1.19 (vs $2.45 uncached -> ~$1.26 saved)
+        self.assertAlmostEqual(codex_cost["estimated_cost_usd"], 1.19, places=2)
+        self.assertGreater(codex_cost["cache_savings_usd"], 1.20)
+
+        # 2. Deterministic Signals (`doom_loop`, `edit_without_read`, `unverified_edits`) + Multi-Axis Judge Verdict
+        loop_msgs = [
+            {"role": "user", "content": "Patch src/missing.py"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "e1", "type": "function", "function": {"name": "edit_file", "arguments": '{"path":"src/missing.py","old_string":"a","new_string":"b"}'}}]},
+            {"role": "tool", "tool_call_id": "e1", "is_error": True, "content": "Error: old_string not found"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "e2", "type": "function", "function": {"name": "edit_file", "arguments": '{"path":"src/missing.py","old_string":"a","new_string":"b"}'}}]},
+            {"role": "tool", "tool_call_id": "e2", "is_error": True, "content": "Error: old_string not found"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "e3", "type": "function", "function": {"name": "edit_file", "arguments": '{"path":"src/missing.py","old_string":"a","new_string":"b"}'}}]},
+            {"role": "tool", "tool_call_id": "e3", "is_error": True, "content": "Error: old_string not found"},
+            {"role": "assistant", "content": "Tried editing."},
+        ]
+        sig_res = detect_trajectory_signals(loop_msgs)
+        self.assertIn("doom_loop", sig_res["flags"])
+        self.assertIn("edit_without_read", sig_res["flags"])
+        self.assertIn("unverified_edits", sig_res["flags"])
+        self.assertTrue(len(sig_res["doom_loop_turns"]) >= 3)
+
+        multi_v = parse_verdict(json.dumps({
+            "reason": "Completed after redundant reads and user nudge.",
+            "score": 4,
+            "completed": True,
+            "task_type": "bugfix",
+            "difficulty": "medium",
+            "tool_efficiency": "low",
+            "tool_correctness": "partial",
+            "user_frustration": "resolved",
+            "goal_completeness": "full",
+            "topic": "Fix parser bug",
+            "pii_clean": True,
+            "pii_findings": [],
+            "pii_replacements": [],
+        }))
+        assert multi_v is not None
+        self.assertEqual(multi_v["tool_efficiency"], "low")
+        self.assertEqual(multi_v["tool_correctness"], "partial")
+        self.assertEqual(multi_v["user_frustration"], "resolved")
+        self.assertEqual(multi_v["goal_completeness"], "full")
+
+        # 3. Parser Hardening: Codex (`reasoning_text` + `mcp_call` + `local_shell_call` + `web_search_call` + `token_count`)
+        #    & Claude Code (`redacted_thinking` + `server_tool_use` + `web_search_tool_result` + 5m/1h cache tiers)
+        with tempfile.TemporaryDirectory() as tmpd:
+            codex_fp = Path(tmpd) / "rollout-2026-12-20T01-00-00-cx99.jsonl"
+            codex_events = [
+                {"timestamp": "2026-12-20T01:00:00Z", "type": "session_meta", "payload": {"id": "cx99", "cwd": "/workspace/demo", "model": "gpt-5.3-codex"}},
+                {"timestamp": "2026-12-20T01:00:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Search docs, query MCP, and run shell test"}]}},
+                {"timestamp": "2026-12-20T01:00:02Z", "type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Plan steps"}], "content": [{"type": "reasoning_text", "text": "Detailed trace check"}]}},
+                {"timestamp": "2026-12-20T01:00:03Z", "type": "response_item", "payload": {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"query": "mlx lora docs"}}},
+                {"timestamp": "2026-12-20T01:00:04Z", "type": "response_item", "payload": {"type": "mcp_call", "id": "mcp_1", "server_label": "wiki", "name": "lookup", "arguments": '{"page":"mlx"}', "output": "MLX LoRA flags"}},
+                {"timestamp": "2026-12-20T01:00:05Z", "type": "response_item", "payload": {"type": "local_shell_call", "call_id": "sh_1", "action": {"command": ["pytest", "-q"], "working_directory": "/workspace/demo"}}},
+                {"timestamp": "2026-12-20T01:00:06Z", "type": "response_item", "payload": {"type": "local_shell_call_output", "call_id": "sh_1", "output": "5 passed in 0.1s"}},
+                {"timestamp": "2026-12-20T01:00:07Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "All 5 tests pass after checking docs."}]}},
+                {"timestamp": "2026-12-20T01:00:08Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 12000, "cached_input_tokens": 9000, "output_tokens": 800, "reasoning_output_tokens": 300}}}},
+            ]
+            codex_fp.write_text("\n".join(json.dumps(e) for e in codex_events) + "\n", encoding="utf-8")
+            cx_sessions = parse_codex_file(str(codex_fp))
+            self.assertEqual(len(cx_sessions), 1)
+            cx_s = cx_sessions[0]
+            self.assertEqual(cx_s.input_tokens, 12000)
+            self.assertEqual(cx_s.cache_read_tokens, 9000)
+            self.assertEqual(cx_s.output_tokens, 800)
+            self.assertIn("web_search", cx_s.tools_used)
+            self.assertIn("mcp__wiki__lookup", cx_s.tools_used)
+            self.assertIn("local_shell", cx_s.tools_used)
+            self.assertIn("Detailed trace check", json.dumps(cx_s.messages))
+            # Confirm `local_shell` unifies cleanly to `bash` in SFT export!
+            cx_sft, cx_errs = prepare_portable_record(cx_s.__dict__, tool_mode="unified", reasoning_mode="inline")
+            self.assertEqual(cx_errs, [])
+            assert cx_sft is not None
+            self.assertIn("bash", [t["function"]["name"] for t in cx_sft["tools"]])
+
+            cc_fp = Path(tmpd) / "cc-websearch.jsonl"
+            cc_events = [
+                {"type": "user", "sessionId": "cc-ws-1", "cwd": "/workspace/ccapp", "timestamp": "2026-12-20T02:00:00Z", "message": {"role": "user", "content": "Check Swift 6 docs"}},
+                {
+                    "type": "assistant",
+                    "sessionId": "cc-ws-1",
+                    "cwd": "/workspace/ccapp",
+                    "timestamp": "2026-12-20T02:00:02Z",
+                    "message": {
+                        "id": "msg_cc_1",
+                        "role": "assistant",
+                        "model": "claude-opus-4-6",
+                        "usage": {
+                            "input_tokens": 2000,
+                            "output_tokens": 400,
+                            "cache_read_input_tokens": 15000,
+                            "cache_creation_input_tokens": 3000,
+                            "cache_creation": {"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 2000},
+                        },
+                        "content": [
+                            {"type": "redacted_thinking", "data": "encrypted_blob"},
+                            {"type": "server_tool_use", "id": "srv_ws_1", "name": "web_search", "input": {"query": "Swift 6 Sendable"}},
+                            {"type": "web_search_tool_result", "tool_use_id": "srv_ws_1", "content": [{"type": "web_search_result", "title": "Swift Concurrency Guide", "url": "https://swift.org/concurrency"}]},
+                            {"type": "text", "text": "Verified Swift 6 Sendable rules from swift.org."},
+                        ],
+                    },
+                },
+            ]
+            cc_fp.write_text("\n".join(json.dumps(e) for e in cc_events) + "\n", encoding="utf-8")
+            cc_sessions = parse_claude_file(str(cc_fp))
+            self.assertEqual(len(cc_sessions), 1)
+            cc_s = cc_sessions[0]
+            self.assertTrue(cc_s.has_thinking)
+            self.assertNotIn("Redacted thinking", json.dumps(cc_s.messages))
+            self.assertIn("web_search", cc_s.tools_used)
+            self.assertEqual(cc_s.metadata["usage_breakdown"]["cache_creation_1h_tokens"], 2000)
+
+        # 4. DB SQL Signal Filters + `/api/health/checks` + `/api/sessions/<id>` `family`
+        ps = PostgresTraceStore.__new__(PostgresTraceStore)
+        sig_sql, sig_params = ps._build_session_where({
+            "exclude_doom_loops": True,
+            "exclude_frustrated": True,
+            "signal": "edit_without_read",
+            "min_tool_efficiency": "medium",
+        })
+        self.assertIn("doom_loop", sig_sql)
+        self.assertIn("user_frustration", sig_sql)
+        self.assertIn("tool_efficiency", sig_sql)
+        self.assertIn("edit_without_read", sig_params)
+
+        class _FamHealthStore:
+            def get_corpus_health_checks(self) -> Dict[str, Any]:
+                return {"status": "healthy", "checked_sessions": 42, "checks": [{"id": "worker_alive", "severity": "ok", "failing_count": 0}]}
+
+            def get_session(self, sid: str) -> Any:
+                if sid == "cc:parent-1":
+                    return {
+                        "id": "cc:parent-1",
+                        "agent": "claude-code",
+                        "raw_session_id": "parent-1",
+                        "parent_session_id": None,
+                        "project": "demo",
+                        "primary_model": "claude-opus-4-6",
+                        "messages": [{"role": "user", "content": "Spawn helper"}, {"role": "assistant", "content": "Done."}],
+                    }
+                return None
+
+            def get_session_family(self, sid: str, parent_sid: Any = None) -> Dict[str, Any]:
+                return {
+                    "parent": None,
+                    "children": [{"id": "cc:child-1", "agent": "claude-code", "title": "Subagent Worker", "effective_score": 5, "message_count": 12}],
+                }
+
+        class _NoBindFam(DualProtocolHTTPServer):
+            def server_bind(self) -> None:
+                self.server_name = "localhost"
+                self.server_port = 8430
+
+            def server_activate(self) -> None:
+                pass
+
+        h_fam = create_handler(_FamHealthStore())  # type: ignore[arg-type]
+        h_fam.log_message = lambda self, fmt, *a: None  # type: ignore[assignment]
+        srv_fam = _NoBindFam(("127.0.0.1", 8430), h_fam, ssl_context=None)
+        try:
+            for req_path, check_fn in [
+                ("/api/health/checks", lambda d: self.assertEqual(d["status"], "healthy")),
+                ("/api/sessions/cc%3Aparent-1?view=archive", lambda d: self.assertEqual(d["family"]["children"][0]["id"], "cc:child-1")),
+            ]:
+                c, s = socket.socketpair()
+                th = threading.Thread(target=srv_fam.process_request_thread, args=(s, ("127.0.0.1", 52200)))
+                th.start()
+                c.sendall(f"GET {req_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
+                raw = b""
+                while True:
+                    ch = c.recv(65536)
+                    if not ch:
+                        break
+                    raw += ch
+                c.close()
+                th.join(timeout=5)
+                check_fn(json.loads(raw.split(b"\r\n\r\n", 1)[1].decode("utf-8")))
+        finally:
+            srv_fam.server_close()
+
+        # 5. Dashboard JS VM Check: `fmtUsd` + 5,000-turn lazy in-drawer search & re-windowing jump
+        node_bin = shutil.which("node")
+        if node_bin:
+            js_test = r"""
+            const fs = require('fs');
+            const vm = require('vm');
+            const html = fs.readFileSync('src/dashboard.html', 'utf8');
+            const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+            const els = {};
+            function mkEl() {
+              return {
+                style: {}, classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+                addEventListener(){}, removeEventListener(){}, querySelector(){ return mkEl(); },
+                querySelectorAll(){ return []; },
+                getContext(){ return { save(){}, scale(){}, restore(){}, clearRect(){}, fillRect(){}, strokeRect(){} }; },
+                getBoundingClientRect(){ return { width: 600, height: 44, top: 0, left: 0 }; },
+                scrollIntoView(){}, scrollTo(){}, setAttribute(){}, appendChild(){}, insertAdjacentHTML(){},
+                scrollTop: 0, offsetHeight: 80, offsetWidth: 600, clientWidth: 600, width: 600, height: 44,
+                innerHTML: '', textContent: '', value: '', options: [], dataset: {},
+              };
+            }
+            const sandbox = {
+              console, setTimeout: () => 1, clearTimeout(){}, setInterval: () => 1, clearInterval(){},
+              fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+              URLSearchParams, encodeURIComponent, decodeURIComponent, Math, Date, JSON, Number, String, Boolean, Array, Object, Set, Map, RegExp, Promise,
+              localStorage: { getItem: () => '1.9.0', setItem(){} },
+              history: { replaceState(){} },
+              navigator: { clipboard: { writeText: () => Promise.resolve() } },
+              window: { innerWidth: 1280, devicePixelRatio: 1, location: { search: '', hash: '', protocol: 'http:', host: 'localhost:8430', pathname: '/', origin: 'http://localhost:8430' }, addEventListener(){} },
+              document: {
+                cookie: '', body: mkEl(), activeElement: null,
+                getElementById: id => (els[id] = els[id] || mkEl()),
+                querySelector: () => mkEl(),
+                querySelectorAll: () => [],
+                addEventListener(){},
+                createElement: () => mkEl(),
+              },
+            };
+            vm.createContext(sandbox);
+            vm.runInContext(script, sandbox);
+            if (sandbox.fmtUsd(0) !== '$0.00') throw new Error('fmtUsd(0) failed: ' + sandbox.fmtUsd(0));
+            if (sandbox.fmtUsd(12.345) !== '$12.35') throw new Error('fmtUsd(12.345) failed: ' + sandbox.fmtUsd(12.345));
+            vm.runInContext(`
+              activeSessionId = 'codex%3Abig';
+              activeDrawerMsgs = Array.from({length: 5000}, (_, i) => ({
+                role: i % 2 === 0 ? 'user' : 'assistant',
+                content: i === 4321 ? 'UNIQUE_NEEDLE_TOKEN_XYZ fixed' : ('turn ' + i),
+              }));
+              renderedTurnStart = 0;
+              renderedTurnLimit = 120;
+              drawerTurnSearchTexts = null;
+              buildDrawerTurnMeta(activeDrawerMsgs, { doom_loop_turns: [12, 13] });
+              drawDrawerMinimap();
+              runDrawerTurnSearch('unique_needle_token_xyz');
+              if (drawerSearchMatches.length !== 1 || drawerSearchMatches[0] !== 4321) {
+                throw new Error('Expected exact match at 4321, got ' + JSON.stringify(drawerSearchMatches));
+              }
+              if (renderedTurnStart > 4321 || renderedTurnLimit <= 4321) {
+                throw new Error('Expected window to jump around turn 4321, got ' + renderedTurnStart + '..' + renderedTurnLimit);
+              }
+              const linHtml = renderSessionLineageHtml({
+                parent: { id: 'antigravity:p1', title: 'Parent Goal', primary_model: 'gemini-3-pro', message_count: 40, effective_score: 5, estimated_cost_usd: 1.42 },
+                children: [{ id: 'antigravity:c1', title: 'Child Scout', primary_model: 'gemini-3-flash', message_count: 10, effective_score: 4, estimated_cost_usd: 0.12 }],
+              });
+              if (!linHtml.includes('Parent Session:') || !linHtml.includes('Child Scout')) {
+                throw new Error('Lineage HTML missing parent/child links');
+              }
+            `, sandbox);
+            """
+            proc_js = subprocess.run([node_bin, "-e", js_test], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc_js.returncode, 0, msg=proc_js.stderr or proc_js.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from collections import Counter, defaultdict
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_BASE_URL = "http://host.docker.internal:4000/v1"
 JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
@@ -17,7 +20,7 @@ UNRESOLVED_RE = re.compile(
     r"remains broken|did not (?:work|succeed)|not implemented)\b"
 )
 
-SHELL_TOOL_NAMES = {"bash", "run_command", "exec_command", "exec", "shell", "shell_command", "terminal"}
+SHELL_TOOL_NAMES = {"bash", "run_command", "exec_command", "exec", "shell", "shell_command", "local_shell", "terminal"}
 
 VERIFY_PATTERNS: List[Tuple[str, re.Pattern]] = [
     ("pytest", re.compile(r"\bpytest\b")),
@@ -69,7 +72,7 @@ LEGACY_JUDGE_SYSTEM_V1 = (
     "so the trajectory can be automatically scrubbed without breaking code syntax."
 )
 
-JUDGE_SYSTEM = (
+LEGACY_JUDGE_SYSTEM_V2 = (
     "You are a strict coding-SFT data-quality judge, domain classifier, AND semantic PII auditor. "
     "Reply with ONLY a JSON object matching this exact structure:\n"
     '{"score": <1-5>, "completed": <true|false>, '
@@ -88,6 +91,44 @@ JUDGE_SYSTEM = (
     "- 2: Partial coding attempt, repetitive flailing, OR non-software personal/office task (not suitable for coding SFT).\n"
     "- 1: Failed, abandoned mid-task, broken loop, OR sensitive personal/client admin run.\n"
     "- NON-CODING & SENSITIVE DOMAIN RULE: If the trajectory is personal/client accounting, tax/VAT filing, bank statement (`.ofx`/CSV) reconciliation, customer invoice filing, personal webmail/Gmail/Drive admin, HR/payroll, medical, or legal paperwork rather than software engineering, MUST set `\"task_type\": \"non_coding\"`, cap `\"score\"` at `1` or `2`, and set `\"sensitive_domain\": true`. (Note: writing C#/React/Python application code or tests for a fintech/ledger/billing app using dummy test data IS valid software engineering -> `\"sensitive_domain\": false`.)\n\n"
+    "Privacy & Semantic PII Rubric (`pii_clean` & `pii_replacements`):\n"
+    "- Known safe synthetic surrogates are ALREADY sanitized and MUST be treated as clean (`pii_clean: true`): "
+    "`/workspace/project`, `dev`, `dev1@example.com`, `user*@example.com`, `10.10.0.x`, `127.0.0.1`, `localhost`, "
+    "`local_dev_pw`, `GB000000000`, `GB00EXAM00000000000000`, `0000_example_doc_id`, `4111-1111-1111-1111`, "
+    "`QQ123456C`, `+44 1632 960*`, `REF-0000-*`, `sk-test-0000*`, `sk-ant-test0000*`, `ghp_0000*`, `AKIA00000000*`, "
+    "`test_secret_*`, `tok_test_0000*`, git commit SHAs, UUIDs, and open-source library/framework/code identifiers (e.g. `.NET`, `React`, `xUnit`, `MediatR`, `Polly`, `FluentValidation`, C#/TS class & variable names).\n"
+    "- Set `pii_clean: false` if ANY real unsanitized person names, private client/employer/vendor/accountant organization names, street addresses, bank/tax/VAT/invoice/company numbers, private internal domains, or live secrets appear.\n"
+    "- STRICT ZERO-ECHO RULE: NEVER write raw real names, companies, or account numbers inside `topic`, `reason`, or `pii_findings` (describe only the category, e.g. `\"Private client company name in invoice table\"`). Put exact literal substrings ONLY inside `pii_replacements`."
+)
+
+JUDGE_SYSTEM = (
+    "You are a strict coding-SFT data-quality judge, multi-axis trajectory evaluator, domain classifier, AND semantic PII auditor. "
+    "Reply with ONLY a JSON object matching this exact structure (write `reason` BEFORE `score`):\n"
+    '{"reason": "<one concise sentence explaining the verdict — NO real names or IDs>", '
+    '"score": <1-5>, "completed": <true|false>, '
+    '"goal_completeness": "<full|partial|failed>", '
+    '"tool_efficiency": "<high|medium|low>", '
+    '"tool_correctness": "<yes|partial|no>", '
+    '"user_frustration": "<none|resolved|unresolved>", '
+    '"task_type": "<bugfix|feature|refactor|devops|testing|research|config|non_coding|other>", '
+    '"difficulty": "<easy|medium|hard>", '
+    '"sensitive_domain": <true|false>, '
+    '"topic": "<2-5 word generic task summary — NO real names>", '
+    '"pii_clean": <true|false>, '
+    '"pii_findings": ["<category-only description of leaked PII/domain — NEVER repeat raw names/IDs>"], '
+    '"pii_replacements": [{"find": "<exact literal substring from transcript, >= 4 chars>", "replace": "<realistic format-preserving surrogate>", "category": "<person_name|org_name|location|financial_id|hostname|secret>"}]}\n\n'
+    "Coding-SFT Quality & Domain Rubric:\n"
+    "- 5: Software engineering task clearly completed, clean tool usage, and verified with passing tests/builds.\n"
+    "- 4: Software engineering task solidly completed with sensible code/tool steps, minor or no explicit test run.\n"
+    "- 3: Plausibly completed coding work or technical Q&A, some inefficiency or unverified assumptions.\n"
+    "- 2: Partial coding attempt, repetitive flailing, OR non-software personal/office task (not suitable for coding SFT).\n"
+    "- 1: Failed, abandoned mid-task, broken loop, OR sensitive personal/client admin run.\n"
+    "- NON-CODING & SENSITIVE DOMAIN RULE: If the trajectory is personal/client accounting, tax/VAT filing, bank statement (`.ofx`/CSV) reconciliation, customer invoice filing, personal webmail/Gmail/Drive admin, HR/payroll, medical, or legal paperwork rather than software engineering, MUST set `\"task_type\": \"non_coding\"`, cap `\"score\"` at `1` or `2`, and set `\"sensitive_domain\": true`. (Note: writing C#/React/Python application code or tests for a fintech/ledger/billing app using dummy test data IS valid software engineering -> `\"sensitive_domain\": false`.)\n\n"
+    "Multi-Axis Evaluation Rubric:\n"
+    "- `tool_efficiency` (`high|medium|low`): Penalize duplicate cache-blind file reads, missed batching, or doom-loops; exempt legitimate retries after transient tool errors.\n"
+    "- `tool_correctness` (`yes|partial|no`): Judge tool choice, schema-valid arguments, and logical carry-over from prior tool outputs.\n"
+    "- `user_frustration` (`none|resolved|unresolved`): Judge STRICTLY from explicit user turns (repeated corrections, impatience, abandonment) — never infer satisfaction just because the assistant's sign-off is polite.\n"
+    "- `goal_completeness` (`full|partial|failed`): Whether the user's objective was fully satisfied, only partially completed, or failed.\n\n"
     "Privacy & Semantic PII Rubric (`pii_clean` & `pii_replacements`):\n"
     "- Known safe synthetic surrogates are ALREADY sanitized and MUST be treated as clean (`pii_clean: true`): "
     "`/workspace/project`, `dev`, `dev1@example.com`, `user*@example.com`, `10.10.0.x`, `127.0.0.1`, `localhost`, "
@@ -182,6 +223,264 @@ def detect_verification(
     }
 
 
+_EDIT_SIGNAL_TOOLS = frozenset({
+    "edit", "edit_file", "multiedit", "str_replace", "str_replace_editor", "replace_string",
+})
+_READ_ONLY_SIGNAL_TOOLS = frozenset({"read", "read_file", "view", "view_file", "cat"})
+_SEARCH_SIGNAL_TOOLS = frozenset({
+    "grep", "rg", "grep_search", "ripgrep", "search_files", "glob", "find_by_name", "list_files", "ls",
+})
+_WRITE_SIGNAL_TOOLS = frozenset({"write", "write_file", "create", "create_file"})
+_READ_TOUCH_SIGNAL_TOOLS = _READ_ONLY_SIGNAL_TOOLS | _SEARCH_SIGNAL_TOOLS | _WRITE_SIGNAL_TOOLS
+_FILE_MUTATING_SIGNAL_TOOLS = (
+    _WRITE_SIGNAL_TOOLS
+    | _EDIT_SIGNAL_TOOLS
+    | frozenset({"apply_patch", "patch"})
+)
+_PATH_ARG_KEYS = ("path", "file_path", "filePath", "Path", "file", "AbsolutePath", "TargetFile", "filename")
+
+
+def _normalize_signal_path(raw_path: Any) -> str:
+    if not isinstance(raw_path, str):
+        return ""
+    p = raw_path.strip().replace("\\", "/")
+    if not p:
+        return ""
+    while p.startswith("/workspace/project/"):
+        p = p[len("/workspace/project/"):]
+    if p == "/workspace/project":
+        return ""
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def _parse_signal_tool_args(raw_args: Any) -> Tuple[Dict[str, Any], str]:
+    if isinstance(raw_args, dict):
+        obj = raw_args
+        norm_str = json.dumps(raw_args, sort_keys=True, ensure_ascii=False)
+    elif isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                obj = parsed
+                norm_str = json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+            else:
+                obj = {}
+                norm_str = stripped
+        except Exception:
+            obj = {}
+            norm_str = stripped
+    else:
+        obj = {}
+        norm_str = ""
+    return obj, hashlib.sha1(norm_str.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _extract_signal_file_path(args_obj: Dict[str, Any]) -> str:
+    for k in _PATH_ARG_KEYS:
+        val = args_obj.get(k)
+        if isinstance(val, str) and val.strip():
+            norm = _normalize_signal_path(val)
+            if norm:
+                return norm
+    return ""
+
+
+def _record_search_output_paths(out_text: str, touched_paths: Set[str]) -> None:
+    if not out_text:
+        return
+    for line in out_text.splitlines()[:200]:
+        s = line.strip()
+        if not s or len(s) > 300:
+            continue
+        cand = s.split(":", 1)[0].strip() if ":" in s else s
+        if not cand or " " in cand:
+            continue
+        norm = _normalize_signal_path(cand)
+        if norm and ("/" in norm or "." in norm):
+            touched_paths.add(norm)
+
+
+def detect_trajectory_signals(
+    messages: Sequence[Dict[str, Any]],
+    tool_outcomes: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Detect deterministic O(N) trajectory anti-pattern signals."""
+    tool_out_by_id: Dict[str, str] = {}
+    tool_msg_err_by_id: Dict[str, bool] = {}
+    for m in messages:
+        if m.get("role") == "tool" and m.get("tool_call_id"):
+            cid = str(m["tool_call_id"])
+            tool_out_by_id[cid] = str(m.get("content") or "")
+            tool_msg_err_by_id[cid] = bool(m.get("is_error"))
+
+    effective_outcomes: Dict[str, str] = dict(tool_outcomes) if tool_outcomes is not None else {}
+
+    doom_loop_turns_set: Set[int] = set()
+    thrash_turns_set: Set[int] = set()
+    blind_edit_turns_set: Set[int] = set()
+
+    consec_sig: Optional[Tuple[str, str]] = None
+    consec_run: List[Tuple[int, bool, Optional[str]]] = []
+    sig_window: Dict[Tuple[str, str], List[Tuple[int, int, bool, Optional[str]]]] = defaultdict(list)
+
+    consec_err_turns: List[int] = []
+    touched_paths: Set[str] = set()
+    read_counts: Counter = Counter()
+    duplicate_read_count = 0
+    has_file_mutation = False
+
+    assistant_step_idx = 0
+
+    for msg_idx, msg in enumerate(messages):
+        if msg.get("role") != "assistant":
+            continue
+        tcs = msg.get("tool_calls") or []
+        if not tcs:
+            continue
+        assistant_step_idx += 1
+
+        for tc in tcs:
+            cid = str(tc.get("id") or "")
+            fn = tc.get("function") or {}
+            tname_low = str(fn.get("name") or "").strip().lower()
+            raw_args = fn.get("arguments", "{}")
+            args_obj, args_sha1 = _parse_signal_tool_args(raw_args)
+
+            has_out = cid in tool_out_by_id if cid else False
+            out_text = tool_out_by_id.get(cid, "") if has_out else ""
+            out_hash = (
+                hashlib.sha1(out_text.strip()[:4000].encode("utf-8", errors="ignore")).hexdigest()
+                if has_out
+                else None
+            )
+
+            if tool_outcomes is not None and cid in tool_outcomes:
+                is_err = tool_outcomes[cid] == "error"
+            else:
+                is_err = tool_msg_err_by_id.get(cid, False)
+                if not is_err and tool_outcomes is None and tname_low in SHELL_TOOL_NAMES and out_text:
+                    is_err = bool(ERROR_OUTPUT_RE.search(out_text[:1500]))
+                if tool_outcomes is None and cid:
+                    effective_outcomes[cid] = "error" if is_err else "completed"
+
+            # 1. Doom loop: >= 3 consecutive OR >= 4 within 8-assistant-step sliding window
+            sig = (tname_low, args_sha1)
+            if sig == consec_sig:
+                consec_run.append((msg_idx, is_err, out_hash))
+            else:
+                consec_sig = sig
+                consec_run = [(msg_idx, is_err, out_hash)]
+
+            if len(consec_run) >= 3:
+                err_idxs = [mi for mi, e, _ in consec_run if e]
+                if len(err_idxs) >= 3:
+                    doom_loop_turns_set.update(err_idxs)
+                else:
+                    by_out: Dict[str, List[int]] = defaultdict(list)
+                    for mi, _, oh in consec_run:
+                        if oh is not None:
+                            by_out[oh].append(mi)
+                    for idxs in by_out.values():
+                        if len(idxs) >= 3:
+                            doom_loop_turns_set.update(idxs)
+
+            win = sig_window[sig]
+            win.append((assistant_step_idx, msg_idx, is_err, out_hash))
+            min_step = assistant_step_idx - 7
+            if win and win[0][0] < min_step:
+                win = [item for item in win if item[0] >= min_step]
+                sig_window[sig] = win
+            if len(win) >= 4:
+                win_err_idxs = [mi for _, mi, e, _ in win if e]
+                if len(win_err_idxs) >= 4:
+                    doom_loop_turns_set.update(win_err_idxs)
+                else:
+                    win_by_out: Dict[str, List[int]] = defaultdict(list)
+                    for _, mi, _, oh in win:
+                        if oh is not None:
+                            win_by_out[oh].append(mi)
+                    for idxs in win_by_out.values():
+                        if len(idxs) >= 4:
+                            doom_loop_turns_set.update(idxs)
+
+            # 2. Tool thrash: >= 5 consecutive errored tool calls without an intervening success
+            if is_err:
+                consec_err_turns.append(msg_idx)
+                if len(consec_err_turns) >= 5:
+                    thrash_turns_set.update(consec_err_turns)
+            else:
+                consec_err_turns.clear()
+
+            # 3. Edit without read & 4. Redundant reads & 5. Unverified edits
+            norm_path = _extract_signal_file_path(args_obj)
+
+            if tname_low in _READ_TOUCH_SIGNAL_TOOLS:
+                if norm_path:
+                    touched_paths.add(norm_path)
+                if tname_low in _SEARCH_SIGNAL_TOOLS and out_text:
+                    _record_search_output_paths(out_text, touched_paths)
+
+            if tname_low in _EDIT_SIGNAL_TOOLS:
+                if norm_path:
+                    if norm_path not in touched_paths:
+                        blind_edit_turns_set.add(msg_idx)
+                    touched_paths.add(norm_path)
+
+            if tname_low in _READ_ONLY_SIGNAL_TOOLS:
+                if norm_path:
+                    raw_offset = args_obj.get("offset", args_obj.get("StartLine", args_obj.get("start_line")))
+                    raw_limit = args_obj.get("limit", args_obj.get("EndLine", args_obj.get("end_line")))
+                    offset = raw_offset if isinstance(raw_offset, (int, float, str, type(None))) else str(raw_offset)
+                    limit = raw_limit if isinstance(raw_limit, (int, float, str, type(None))) else str(raw_limit)
+                    rkey = (tname_low, norm_path, offset, limit)
+                    read_counts[rkey] += 1
+                    if read_counts[rkey] >= 3:
+                        duplicate_read_count += 1
+            elif tname_low in _FILE_MUTATING_SIGNAL_TOOLS:
+                if norm_path:
+                    for rk in [k for k in read_counts if k[1] == norm_path]:
+                        del read_counts[rk]
+                else:
+                    raw_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                    for rk in [k for k in read_counts if k[1] in raw_str or os.path.basename(k[1]) in raw_str]:
+                        del read_counts[rk]
+            elif tname_low in SHELL_TOOL_NAMES and read_counts:
+                cmd = extract_shell_command(tname_low, raw_args if isinstance(raw_args, str) else json.dumps(raw_args))
+                if cmd:
+                    for rk in [k for k in read_counts if k[1] in cmd or os.path.basename(k[1]) in cmd]:
+                        del read_counts[rk]
+
+            if tname_low in _FILE_MUTATING_SIGNAL_TOOLS:
+                has_file_mutation = True
+
+    flags: List[str] = []
+    doom_loop_turns = sorted(doom_loop_turns_set)
+    thrash_turns = sorted(thrash_turns_set)
+    blind_edit_turns = sorted(blind_edit_turns_set)
+
+    if doom_loop_turns:
+        flags.append("doom_loop")
+    if thrash_turns:
+        flags.append("tool_thrash")
+    if blind_edit_turns:
+        flags.append("edit_without_read")
+    if duplicate_read_count > 0:
+        flags.append("redundant_reads")
+    if has_file_mutation and not detect_verification(list(messages), effective_outcomes)["has_verification"]:
+        flags.append("unverified_edits")
+
+    return {
+        "flags": flags,
+        "doom_loop_turns": doom_loop_turns,
+        "thrash_turns": thrash_turns,
+        "blind_edit_turns": blind_edit_turns,
+        "duplicate_read_count": duplicate_read_count,
+    }
+
+
 def derive_outcome_and_verdict(
     messages: List[Dict[str, Any]],
     tool_outcomes: Dict[str, str],
@@ -189,6 +488,8 @@ def derive_outcome_and_verdict(
     """Compute (outcome, verification_info, heuristic_judge_verdict)."""
     verif = detect_verification(messages, tool_outcomes)
     has_verification = verif["has_verification"]
+    sig_info = detect_trajectory_signals(messages, tool_outcomes)
+    sig_flags = sig_info["flags"]
 
     final_msg = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
     final_raw = (final_msg or {}).get("content") or ""
@@ -227,6 +528,9 @@ def derive_outcome_and_verdict(
     if errors > successes and tool_calls > 0:
         score -= 1
         signals.append(f"{errors} tool error(s) vs {successes} success(es)")
+    if "doom_loop" in sig_flags or "tool_thrash" in sig_flags:
+        score -= 1
+        signals.append("doom-loop / tool thrashing detected")
     if unresolved or verif["status"] == "failed":
         score = min(score, 2)
         signals.append("unresolved or failing verification")
@@ -242,18 +546,39 @@ def derive_outcome_and_verdict(
     else:
         outcome = "failure"
 
+    tool_efficiency = (
+        "low"
+        if any(f in sig_flags for f in ("doom_loop", "tool_thrash", "redundant_reads"))
+        else ("high" if tool_calls > 0 and errors == 0 else "medium")
+    )
+    tool_correctness = (
+        "no"
+        if (tool_calls > 0 and errors > successes)
+        else ("partial" if errors > 0 else "yes")
+    )
+    goal_completeness = "full" if score >= 4 else ("partial" if score == 3 else "failed")
+
     verdict = {
         "score": score,
         "completed": bool(substantive and not unresolved and not ended_mid_tool and score >= 3),
         "topic": "",
         "reason": "heuristic: " + ("; ".join(signals) if signals else "standard trajectory"),
         "method": "heuristic",
+        "signals": sig_flags,
+        "tool_efficiency": tool_efficiency,
+        "tool_correctness": tool_correctness,
+        "user_frustration": "none",
+        "goal_completeness": goal_completeness,
     }
     return outcome, verif, verdict
 
 
 VALID_TASK_TYPES = {"bugfix", "feature", "refactor", "devops", "testing", "research", "config", "non_coding", "other"}
 VALID_DIFFICULTIES = {"easy", "medium", "hard"}
+VALID_TOOL_EFFICIENCY = {"high", "medium", "low"}
+VALID_TOOL_CORRECTNESS = {"yes", "partial", "no"}
+VALID_USER_FRUSTRATION = {"none", "resolved", "unresolved"}
+VALID_GOAL_COMPLETENESS = {"full", "partial", "failed"}
 
 PII_SIGNAL_RE = re.compile(
     r"(?i)(?:\b(?:invoice|vat|hmrc|statement|acctid|iban|sort\s*code|payroll|gmail|mail\.google|drive\.google|"
@@ -584,14 +909,31 @@ def parse_verdict(text: str, model_name: str = "") -> Optional[Dict[str, Any]]:
     if pii_clean and not sensitive_domain:
         findings = []
         replacements = []
+    completed = bool(obj.get("completed"))
+    tool_eff = str(obj.get("tool_efficiency") or "").lower().strip()
+    if tool_eff not in VALID_TOOL_EFFICIENCY:
+        tool_eff = "high" if int_score >= 4 else "medium"
+    tool_corr = str(obj.get("tool_correctness") or "").lower().strip()
+    if tool_corr not in VALID_TOOL_CORRECTNESS:
+        tool_corr = "yes" if int_score >= 4 else "partial"
+    user_frust = str(obj.get("user_frustration") or "").lower().strip()
+    if user_frust not in VALID_USER_FRUSTRATION:
+        user_frust = "none"
+    goal_comp = str(obj.get("goal_completeness") or "").lower().strip()
+    if goal_comp not in VALID_GOAL_COMPLETENESS:
+        goal_comp = "full" if completed else "partial"
     return {
         "score": int_score,
-        "completed": bool(obj.get("completed")),
+        "completed": completed,
         "task_type": ttype,
         "difficulty": diff,
         "sensitive_domain": sensitive_domain,
         "topic": str(obj.get("topic", ""))[:90],
         "reason": str(obj.get("reason", ""))[:350],
+        "tool_efficiency": tool_eff,
+        "tool_correctness": tool_corr,
+        "user_frustration": user_frust,
+        "goal_completeness": goal_comp,
         "pii_clean": pii_clean,
         "pii_findings": findings,
         "pii_replacements": replacements,
@@ -631,7 +973,7 @@ class JudgeClient:
     @classmethod
     def from_config(cls, cfg: Dict[str, Any]) -> "JudgeClient":
         raw_sp = str(cfg.get("system_prompt") or "").strip()
-        if raw_sp == LEGACY_JUDGE_SYSTEM_V1:
+        if raw_sp in (LEGACY_JUDGE_SYSTEM_V1, LEGACY_JUDGE_SYSTEM_V2):
             raw_sp = JUDGE_SYSTEM
         raw_mpc = cfg.get("max_pii_chunks")
         mpc = 128 if raw_mpc is None else int(raw_mpc)

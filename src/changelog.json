@@ -1,7 +1,34 @@
 {
-  "version": "1.8.1",
+  "version": "1.9.0",
   "released_at": "2026-12-20",
   "releases": [
+    {
+      "version": "1.9.0",
+      "date": "2026-12-20",
+      "title": "Cost & Cache-Savings Engine, Anti-Pattern Signals, Multi-Axis Judge, Drawer Minimap/Search & Parser Hardening",
+      "highlights": [
+        {
+          "tag": "Analytics",
+          "title": "Tiered API Cost & Prompt-Cache Savings Engine",
+          "desc": "Calculates API-equivalent USD spend, 90% prompt-cache savings, 5m vs 1h cache-creation tiers, >200k per-turn context pricing, $0 local-student recognition, and $/verified-SFT-trajectory ROI across models."
+        },
+        {
+          "tag": "Quality",
+          "title": "Deterministic Doom-Loop Signals & Multi-Axis Pass-1 Judge Rubric",
+          "desc": "Detects doom_loop, tool_thrash, edit_without_read, redundant_reads, and unverified_edits at ingest with zero LLM calls, and scores tool_efficiency, tool_correctness, user_frustration, and goal_completeness in Pass 1."
+        },
+        {
+          "tag": "UI",
+          "title": "Sticky Turn/Error Minimap, 9,000-Turn In-Drawer Search & Subagent Lineage",
+          "desc": "Adds an interactive error/token-heatmap canvas minimap, instant full-text search across unmounted turns, #turn-N deep links, and clickable Parent <-> Spawned Subagent lineage navigation inside the Trace Drawer."
+        },
+        {
+          "tag": "Parsers",
+          "title": "CLI Parser Hardening & Self-Healing Corpus Health Diagnostics",
+          "desc": "Captures Codex reasoning_text/mcp_call/local_shell/web_search/token_count, Claude Code server_tool_use/web_search/redacted_thinking/1h-cache splits, OpenCode V2 error/media envelopes, and /api/health/checks."
+        }
+      ]
+    },
     {
       "version": "1.8.1",
       "date": "2026-12-20",

@@ -73,6 +73,41 @@ def _flatten_tool_result_content(content: Any) -> str:
     return json.dumps(content, ensure_ascii=False)
 
 
+def _format_web_search_tool_result(content: Any) -> Tuple[str, bool]:
+    if isinstance(content, dict):
+        if content.get("type") == "web_search_tool_result_error":
+            err_code = str(content.get("error_code") or content.get("message") or "unknown_error")
+            return f"Web search error: {err_code}", True
+        return _flatten_tool_result_content(content), False
+    if isinstance(content, list):
+        lines: List[str] = []
+        is_err = False
+        for item in content[:15]:
+            if isinstance(item, dict):
+                itype = item.get("type")
+                if itype == "web_search_result":
+                    title = str(item.get("title") or "").strip()
+                    url = str(item.get("url") or "").strip()
+                    if title and url:
+                        lines.append(f"- {title} ({url})")
+                    elif url:
+                        lines.append(f"- {url}")
+                    elif title:
+                        lines.append(f"- {title}")
+                elif itype == "web_search_tool_result_error":
+                    is_err = True
+                    err_code = str(item.get("error_code") or item.get("message") or "unknown_error")
+                    lines.append(f"Web search error: {err_code}")
+                else:
+                    flat = _flatten_tool_result_content(item)
+                    if flat:
+                        lines.append(flat)
+            elif isinstance(item, str) and item.strip():
+                lines.append(item.strip())
+        return "\n".join(lines), is_err
+    return _flatten_tool_result_content(content), False
+
+
 def _detect_subagent_lineage(path: str) -> Tuple[bool, Optional[str]]:
     norm = path.replace("\\", "/")
     parts = norm.split("/")
@@ -95,6 +130,8 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
     seen_usage_ids = set()
     models: Counter = Counter()
     in_tok = out_tok = cr_tok = cw_tok = 0
+    cache_5m_tok = cache_1h_tok = 0
+    redacted_thinking_count = 0
     cwd = ""
     ai_title = ""
     min_ts: Optional[str] = None
@@ -169,6 +206,9 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
                         out_tok += int(usage.get("output_tokens") or 0)
                         cr_tok += int(usage.get("cache_read_input_tokens") or 0)
                         cw_tok += int(usage.get("cache_creation_input_tokens") or 0)
+                        cc_detail = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
+                        cache_5m_tok += int(cc_detail.get("ephemeral_5m_input_tokens") or 0)
+                        cache_1h_tok += int(cc_detail.get("ephemeral_1h_input_tokens") or 0)
 
                 uid = raw_uid if isinstance(raw_uid, str) and raw_uid else f"_anon_{len(order)}"
                 nodes[uid] = obj
@@ -220,24 +260,43 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
     pending_mid: Optional[str] = None
 
     def flush_assistant() -> None:
-        nonlocal pending_assistant, pending_mid
+        nonlocal pending_assistant, pending_mid, redacted_thinking_count
         if not pending_assistant:
             return
         blocks = sorted(pending_assistant["blocks"], key=lambda b: b[0])
         think_parts: List[str] = []
         text_parts: List[str] = []
         tool_calls: List[Dict[str, Any]] = []
+
+        def emit_segment() -> None:
+            nonlocal think_parts, text_parts, tool_calls
+            am: Dict[str, Any] = {
+                "role": "assistant",
+                "content": "\n\n".join(text_parts).strip(),
+            }
+            if think_parts:
+                am["reasoning_content"] = "\n\n".join(think_parts)
+            if tool_calls:
+                am["tool_calls"] = tool_calls
+            if am["content"] or am.get("reasoning_content") or am.get("tool_calls"):
+                raw_messages.append(am)
+            think_parts = []
+            text_parts = []
+            tool_calls = []
+
         for _idx, b in blocks:
             bt = b.get("type")
             if bt == "thinking":
                 t = b.get("thinking") or b.get("text") or ""
                 if isinstance(t, str) and t.strip():
                     think_parts.append(t.strip())
+            elif bt == "redacted_thinking":
+                redacted_thinking_count += 1
             elif bt == "text":
                 t = b.get("text") or ""
                 if isinstance(t, str) and t.strip():
                     text_parts.append(t)
-            elif bt == "tool_use":
+            elif bt in ("tool_use", "server_tool_use"):
                 cid = str(b.get("id") or f"call_{len(tool_calls)}")
                 name = str(b.get("name") or "")
                 inp = b.get("input") if isinstance(b.get("input"), dict) else {}
@@ -250,16 +309,19 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
                             "arguments": json.dumps(inp, ensure_ascii=False),
                         },
                     })
-        am: Dict[str, Any] = {
-            "role": "assistant",
-            "content": "\n\n".join(text_parts).strip(),
-        }
-        if think_parts:
-            am["reasoning_content"] = "\n\n".join(think_parts)
-        if tool_calls:
-            am["tool_calls"] = tool_calls
-        if am["content"] or am.get("reasoning_content") or am.get("tool_calls"):
-            raw_messages.append(am)
+            elif bt == "web_search_tool_result":
+                # Flush preceding server_tool_use assistant message before emitting its paired tool result
+                emit_segment()
+                cid = str(b.get("tool_use_id") or "")
+                if cid:
+                    formatted_res, is_err = _format_web_search_tool_result(b.get("content"))
+                    raw_messages.append({
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "content": formatted_res,
+                        "is_error": is_err or bool(b.get("is_error")),
+                    })
+        emit_segment()
         pending_assistant = None
         pending_mid = None
 
@@ -318,6 +380,16 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
                                 "content": _flatten_tool_result_content(b.get("content")),
                                 "is_error": bool(b.get("is_error")),
                             })
+                    elif bt == "web_search_tool_result":
+                        cid = str(b.get("tool_use_id") or "")
+                        if cid:
+                            formatted_res, is_err = _format_web_search_tool_result(b.get("content"))
+                            raw_messages.append({
+                                "role": "tool",
+                                "tool_call_id": cid,
+                                "content": formatted_res,
+                                "is_error": is_err or bool(b.get("is_error")),
+                            })
                     elif bt == "text" and not is_meta:
                         t = str(b.get("text") or "").strip()
                         if t and not t.startswith(("<local-command-", "<command-name>", "<system-reminder>")):
@@ -326,6 +398,16 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
                     raw_messages.append({"role": "user", "content": "\n\n".join(user_texts)})
 
     flush_assistant()
+
+    extra_meta: Dict[str, Any] = {}
+    if cache_5m_tok > 0 or cache_1h_tok > 0:
+        extra_meta["usage_breakdown"] = {
+            "cache_creation_5m_tokens": cache_5m_tok,
+            "cache_creation_1h_tokens": cache_1h_tok,
+        }
+    if redacted_thinking_count > 0:
+        extra_meta["has_redacted_thinking"] = True
+        extra_meta["redacted_thinking_blocks"] = redacted_thinking_count
 
     norm = finalize_session(
         agent="claude-code",
@@ -343,5 +425,6 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
         output_tokens=out_tok,
         cache_read_tokens=cr_tok,
         cache_write_tokens=cw_tok,
+        extra_metadata=extra_meta or None,
     )
     return [norm] if norm else []

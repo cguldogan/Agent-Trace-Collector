@@ -6,7 +6,7 @@ import json
 import os
 import re
 from collections import Counter
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import NormalizedSession, finalize_session
 
@@ -14,6 +14,7 @@ USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>")
 SYS_MSG_ENV_RE = re.compile(
     r"(?:^|\n)\[Message\]\s+timestamp=\S+\s+sender=([^\s]+)\s+priority=\S+\s+content=([\s\S]*)$"
 )
+NONZERO_EXIT_RE = re.compile(r"Command exited with code [1-9]\d*")
 
 
 def _extract_system_message(raw_c: str) -> tuple[Optional[str], str]:
@@ -85,7 +86,7 @@ def parse_antigravity_file(path: str) -> List[NormalizedSession]:
     in_tok = out_tok = cr_tok = 0
 
     raw_messages: List[Dict[str, Any]] = []
-    pending_call_ids: List[str] = []
+    pending_calls: List[Tuple[str, str, str]] = []
     saw_user_input = False
     is_subagent = False
     parent_session_id: Optional[str] = None
@@ -117,14 +118,14 @@ def parse_antigravity_file(path: str) -> List[NormalizedSession]:
                     saw_user_input = True
                     is_subagent = False
                     parent_session_id = None
-                    pending_call_ids.clear()
+                    pending_calls.clear()
                     raw_c = str(obj.get("content") or "")
                     m = USER_REQ_RE.search(raw_c)
                     user_text = (m.group(1) if m else raw_c).strip()
                     _append_user_turn(raw_messages, user_text)
 
                 elif etype == "SYSTEM_MESSAGE":
-                    pending_call_ids.clear()
+                    pending_calls.clear()
                     sender_raw, msg_body = _extract_system_message(str(obj.get("content") or ""))
                     if not saw_user_input and not raw_messages:
                         is_subagent = True
@@ -135,7 +136,7 @@ def parse_antigravity_file(path: str) -> List[NormalizedSession]:
                     _append_user_turn(raw_messages, msg_body)
 
                 elif etype == "PLANNER_RESPONSE":
-                    pending_call_ids.clear()
+                    pending_calls.clear()
                     model = obj.get("model")
                     if isinstance(model, str) and model:
                         models[model] += 1
@@ -151,17 +152,19 @@ def parse_antigravity_file(path: str) -> List[NormalizedSession]:
                         if not isinstance(tc, dict) or not tc.get("name"):
                             continue
                         cid = f"call_{step_idx}_{idx}"
+                        tname = str(tc["name"])
+                        native_id = str(tc.get("id") or tc.get("call_id") or tc.get("tool_call_id") or "").strip()
                         raw_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
                         clean_args = {k: _clean_agy_arg_value(v) for k, v in raw_args.items()}
                         tcalls.append({
                             "id": cid,
                             "type": "function",
                             "function": {
-                                "name": str(tc["name"]),
+                                "name": tname,
                                 "arguments": json.dumps(clean_args, ensure_ascii=False),
                             },
                         })
-                        pending_call_ids.append(cid)
+                        pending_calls.append((cid, tname.lower(), native_id))
 
                     am: Dict[str, Any] = {"role": "assistant", "content": content}
                     if thinking:
@@ -171,10 +174,25 @@ def parse_antigravity_file(path: str) -> List[NormalizedSession]:
                     if am["content"] or am.get("reasoning_content") or am.get("tool_calls"):
                         raw_messages.append(am)
 
-                elif etype == "GENERIC" and pending_call_ids:
-                    cid = pending_call_ids.pop(0)
+                elif etype in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE") and pending_calls:
+                    ev_cid = str(obj.get("tool_call_id") or obj.get("call_id") or obj.get("id") or "").strip()
+                    ev_tname = str(obj.get("tool_name") or obj.get("tool") or obj.get("name") or "").strip().lower()
+                    match_idx: Optional[int] = None
+                    if ev_cid:
+                        for i, (syn_cid, _tn, nat_id) in enumerate(pending_calls):
+                            if (nat_id and nat_id == ev_cid) or syn_cid == ev_cid:
+                                match_idx = i
+                                break
+                    if match_idx is None and ev_tname:
+                        for i, (_syn_cid, tn, _nat_id) in enumerate(pending_calls):
+                            if tn == ev_tname:
+                                match_idx = i
+                                break
+                    if match_idx is None:
+                        match_idx = 0
+                    cid = pending_calls.pop(match_idx)[0]
                     out_str = str(obj.get("content") or "")
-                    is_err = "Command exited with code 1" in out_str[:400] or "Error:" in out_str[:200]
+                    is_err = bool(NONZERO_EXIT_RE.search(out_str[:400])) or "Error:" in out_str[:200]
                     raw_messages.append({
                         "role": "tool",
                         "tool_call_id": cid,

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
+from .. import curation as _curation_mod
 from ..curation import derive_outcome_and_verdict
 from ..privacy import WORKSPACE, SessionPrivacyFirewall
 from ..sft_pipeline import (
@@ -47,6 +48,7 @@ class NormalizedSession:
     has_verification: bool = False
     outcome: str = "unknown"
     heuristic_score: int = 3
+    signals: List[str] = field(default_factory=list)
     privacy_quarantine: bool = False
     privacy_risk: str = "clean"
     judge: Dict[str, Any] = field(default_factory=dict)
@@ -166,13 +168,20 @@ def finalize_session(
     title = fw.scrub_text(title, is_assistant_target=False)[:160]
     safe_project = fw.scrub_text(project, is_assistant_target=False)[:120]
 
-    # 4. Quality scoring & verification detection
+    # 4. Quality scoring, verification detection & trajectory signals
     outcome, verif_info, verdict = derive_outcome_and_verdict(scrubbed_messages, tool_outcomes)
+    detect_fn = getattr(_curation_mod, "detect_trajectory_signals", None)
+    sig_info: Optional[Dict[str, Any]] = None
+    if callable(detect_fn):
+        sig_info = detect_fn(scrubbed_messages, tool_outcomes)
+        signals_list = list((sig_info or {}).get("flags") or [])
+    else:
+        signals_list = list(verdict.get("signals") or [])
 
     # 5. Tool schemas & summary statistics
     tool_defs = synthesize_tool_schemas(scrubbed_messages, captured_tools)
     tools_used = [t["function"]["name"] for t in tool_defs]
-    has_thinking = any(
+    has_thinking = bool((extra_metadata or {}).get("has_redacted_thinking")) or any(
         bool(str(m.get("reasoning_content") or "").strip())
         for m in scrubbed_messages
         if m.get("role") == "assistant"
@@ -194,6 +203,8 @@ def finalize_session(
         "verification": verif_info,
         "privacy": audit_dict,
     }
+    if sig_info is not None:
+        meta["signals_detail"] = sig_info
 
     now_iso = datetime.now(timezone.utc).isoformat()
     start_iso = parse_iso_ts(started_at) or now_iso
@@ -223,6 +234,7 @@ def finalize_session(
         has_verification=bool(verif_info.get("has_verification")),
         outcome=outcome,
         heuristic_score=int(verdict["score"]),
+        signals=signals_list,
         privacy_quarantine=bool(audit_dict["privacy_quarantine"]),
         privacy_risk=str(audit_dict["privacy_risk"]),
         judge=verdict,

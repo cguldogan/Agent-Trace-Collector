@@ -9,6 +9,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from . import curation as _curation
 from .curation import JUDGE_SYSTEM, LEGACY_JUDGE_SYSTEM_V1
 from .parsers import NormalizedSession
 from .privacy import (
@@ -16,6 +17,74 @@ from .privacy import (
     apply_llm_pii_replacements,
     scrub_strings_with_replacements,
 )
+
+try:
+    from .pricing import estimate_session_cost as _estimate_session_cost
+except ImportError:
+    _estimate_session_cost = None  # type: ignore[assignment]
+
+
+def _legacy_judge_prompts() -> Set[str]:
+    prompts: Set[str] = set()
+    for attr in ("LEGACY_JUDGE_SYSTEM_V1", "LEGACY_JUDGE_SYSTEM_V2"):
+        val = getattr(_curation, attr, "")
+        if isinstance(val, str) and val.strip():
+            prompts.add(val.strip())
+    return prompts
+
+
+def _detect_signals(
+    messages: Sequence[Dict[str, Any]],
+    tool_outcomes: Any = None,
+) -> Dict[str, Any]:
+    fn = getattr(_curation, "detect_trajectory_signals", None)
+    if callable(fn):
+        try:
+            res = fn(messages, tool_outcomes=tool_outcomes)
+            if isinstance(res, dict):
+                return res
+        except TypeError:
+            res = fn(messages)
+            if isinstance(res, dict):
+                return res
+    return {"flags": []}
+
+
+def _estimate_cost_safe(
+    model_name: str,
+    *,
+    agent: str = "",
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    assistant_turn_count: int = 1,
+    usage_breakdown: Optional[Dict[str, Any]] = None,
+    overrides: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    fn = _estimate_session_cost
+    if fn is None:
+        try:
+            from .pricing import estimate_session_cost as fn  # type: ignore[no-redef]
+        except ImportError:
+            return {"estimated_cost_usd": 0.0, "cache_savings_usd": 0.0}
+    try:
+        res = fn(
+            model_name,
+            agent=agent,
+            input_tokens=int(input_tokens or 0),
+            output_tokens=int(output_tokens or 0),
+            cache_read_tokens=int(cache_read_tokens or 0),
+            cache_write_tokens=int(cache_write_tokens or 0),
+            assistant_turn_count=max(1, int(assistant_turn_count or 1)),
+            usage_breakdown=usage_breakdown,
+            overrides=overrides,
+        )
+        if isinstance(res, dict):
+            return res
+    except Exception:
+        pass
+    return {"estimated_cost_usd": 0.0, "cache_savings_usd": 0.0}
 
 LOCAL_STUDENT_MODEL_PATTERNS: Tuple[str, ...] = (
     "%glm%",
@@ -249,6 +318,11 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS llm_pii_clean BOOLEAN;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS llm_pii_findings JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS tech_tags JSONB;
 CREATE INDEX IF NOT EXISTS idx_sessions_tech_tags_gin ON sessions USING GIN (tech_tags);
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS signals JSONB;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS cache_savings_usd DOUBLE PRECISION;
+CREATE INDEX IF NOT EXISTS idx_sessions_signals_gin ON sessions USING GIN (signals);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions (parent_session_id) WHERE parent_session_id IS NOT NULL;
 ALTER TABLE worker_heartbeats ADD COLUMN IF NOT EXISTS active_items JSONB NOT NULL DEFAULT '[]'::jsonb;
 """
 
@@ -285,7 +359,7 @@ def mask_llm_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         out["api_key_preview"] = "(none)"
     out["api_key"] = ""
     raw_sp = str(out.get("system_prompt") or "").strip()
-    if not raw_sp or raw_sp == LEGACY_JUDGE_SYSTEM_V1:
+    if not raw_sp or raw_sp in _legacy_judge_prompts():
         raw_sp = JUDGE_SYSTEM
     out["system_prompt"] = raw_sp
     out["default_system_prompt"] = JUDGE_SYSTEM
@@ -337,17 +411,25 @@ class PostgresTraceStore:
                 )
             conn.commit()
 
-    def backfill_missing_tech_tags(self, batch_size: int = 120) -> int:
-        """One-time idempotent backfill of `sessions.tech_tags` for rows ingested before `tech_tags` existed."""
+    def backfill_session_enrichment(self, batch_size: int = 120) -> int:
+        """Idempotent batched backfill of `tech_tags`, `signals` (plus `metadata->'signals_detail'`),
+        `estimated_cost_usd`, and `cache_savings_usd` for pre-existing rows."""
         updated = 0
         Jsonb = self._Jsonb
         while True:
             with self.connect() as conn:
                 rows = conn.execute(
                     """
-                    SELECT id, project, title, cwd, judge->>'topic' AS topic, messages
+                    SELECT id, agent, project, title, cwd, primary_model,
+                           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                           assistant_turn_count, judge->>'topic' AS topic,
+                           tech_tags, signals, estimated_cost_usd, cache_savings_usd,
+                           messages, metadata
                     FROM sessions
                     WHERE tech_tags IS NULL
+                       OR signals IS NULL
+                       OR estimated_cost_usd IS NULL
+                       OR cache_savings_usd IS NULL
                     LIMIT %s
                     """,
                     (int(batch_size),),
@@ -356,20 +438,88 @@ class PostgresTraceStore:
                     break
                 with conn.cursor() as cur:
                     for r in rows:
-                        tags = detect_tech_tags(
-                            r.get("messages") or [],
-                            project=str(r.get("project") or ""),
-                            title=str(r.get("title") or ""),
-                            cwd=str(r.get("cwd") or ""),
-                            topic=str(r.get("topic") or ""),
-                        )
-                        cur.execute(
-                            "UPDATE sessions SET tech_tags = %s WHERE id = %s",
-                            (Jsonb(tags), r["id"]),
-                        )
+                        msgs = r.get("messages") or []
+                        meta = dict(r.get("metadata") or {})
+
+                        tags = r.get("tech_tags")
+                        if tags is None:
+                            tags = detect_tech_tags(
+                                msgs,
+                                project=str(r.get("project") or ""),
+                                title=str(r.get("title") or ""),
+                                cwd=str(r.get("cwd") or ""),
+                                topic=str(r.get("topic") or ""),
+                            )
+
+                        sig_list = r.get("signals")
+                        meta_changed = False
+                        if sig_list is None:
+                            sig_info = _detect_signals(msgs)
+                            sig_list = list(sig_info.get("flags") or [])
+                            meta["signals_detail"] = sig_info
+                            meta_changed = True
+
+                        est_cost = r.get("estimated_cost_usd")
+                        cache_sav = r.get("cache_savings_usd")
+                        if est_cost is None or cache_sav is None:
+                            cost_info = _estimate_cost_safe(
+                                str(r.get("primary_model") or "unknown"),
+                                agent=str(r.get("agent") or ""),
+                                input_tokens=int(r.get("input_tokens") or 0),
+                                output_tokens=int(r.get("output_tokens") or 0),
+                                cache_read_tokens=int(r.get("cache_read_tokens") or 0),
+                                cache_write_tokens=int(r.get("cache_write_tokens") or 0),
+                                assistant_turn_count=max(1, int(r.get("assistant_turn_count") or 1)),
+                                usage_breakdown=meta.get("usage_breakdown"),
+                            )
+                            est_cost = float(cost_info.get("estimated_cost_usd") or 0.0)
+                            cache_sav = float(cost_info.get("cache_savings_usd") or 0.0)
+
+                        if meta_changed:
+                            cur.execute(
+                                """
+                                UPDATE sessions
+                                SET tech_tags = %s,
+                                    signals = %s,
+                                    estimated_cost_usd = %s,
+                                    cache_savings_usd = %s,
+                                    metadata = %s
+                                WHERE id = %s
+                                """,
+                                (
+                                    Jsonb(tags),
+                                    Jsonb(sig_list),
+                                    float(est_cost),
+                                    float(cache_sav),
+                                    Jsonb(meta),
+                                    r["id"],
+                                ),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                UPDATE sessions
+                                SET tech_tags = %s,
+                                    signals = %s,
+                                    estimated_cost_usd = %s,
+                                    cache_savings_usd = %s
+                                WHERE id = %s
+                                """,
+                                (
+                                    Jsonb(tags),
+                                    Jsonb(sig_list),
+                                    float(est_cost),
+                                    float(cache_sav),
+                                    r["id"],
+                                ),
+                            )
                         updated += 1
                 conn.commit()
         return updated
+
+    def backfill_missing_tech_tags(self, batch_size: int = 120) -> int:
+        """Backward-compatible alias for `backfill_session_enrichment`."""
+        return self.backfill_session_enrichment(batch_size=batch_size)
 
     def get_llm_config(self, mask_secret: bool = False, conn: Any = None) -> Dict[str, Any]:
         cfg = default_llm_config()
@@ -384,7 +534,8 @@ class PostgresTraceStore:
                 ).fetchone()
         if row and isinstance(row["value"], dict):
             cfg.update(row["value"])
-        if str(cfg.get("system_prompt") or "").strip() == LEGACY_JUDGE_SYSTEM_V1:
+        raw_sp = str(cfg.get("system_prompt") or "").strip()
+        if not raw_sp or raw_sp in _legacy_judge_prompts():
             cfg["system_prompt"] = JUDGE_SYSTEM
         return mask_llm_config(cfg) if mask_secret else cfg
 
@@ -544,6 +695,23 @@ class PostgresTraceStore:
                     sp_name = f"sp_sess_{idx}"
                     cur.execute(f"SAVEPOINT {sp_name}")
                     try:
+                        raw_signals = getattr(s, "signals", None)
+                        if raw_signals is not None:
+                            sig_list = list(raw_signals)
+                        else:
+                            sig_list = list(_detect_signals(s.messages).get("flags") or [])
+                        cost_info = _estimate_cost_safe(
+                            s.primary_model,
+                            agent=s.agent,
+                            input_tokens=s.input_tokens,
+                            output_tokens=s.output_tokens,
+                            cache_read_tokens=s.cache_read_tokens,
+                            cache_write_tokens=s.cache_write_tokens,
+                            assistant_turn_count=max(1, s.assistant_turn_count),
+                            usage_breakdown=(s.metadata or {}).get("usage_breakdown"),
+                        )
+                        est_cost_usd = float(cost_info.get("estimated_cost_usd") or 0.0)
+                        cache_sav_usd = float(cost_info.get("cache_savings_usd") or 0.0)
                         cur.execute(
                             """
                             INSERT INTO sessions (
@@ -556,7 +724,8 @@ class PostgresTraceStore:
                                 has_thinking, has_verification, outcome, heuristic_score,
                                 privacy_quarantine, privacy_risk, judge,
                                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                                estimated_sft_tokens, tools_used, tool_definitions, tech_tags, messages, metadata
+                                estimated_sft_tokens, estimated_cost_usd, cache_savings_usd,
+                                tools_used, tool_definitions, tech_tags, signals, messages, metadata
                             ) VALUES (
                                 %(id)s, %(agent)s, %(raw_session_id)s, %(parent_session_id)s, %(is_subagent)s,
                                 %(source_key)s, FALSE, NULL,
@@ -567,7 +736,8 @@ class PostgresTraceStore:
                                 %(has_thinking)s, %(has_verification)s, %(outcome)s, %(heuristic_score)s,
                                 %(privacy_quarantine)s, %(privacy_risk)s, %(judge)s,
                                 %(input_tokens)s, %(output_tokens)s, %(cache_read_tokens)s, %(cache_write_tokens)s,
-                                %(estimated_sft_tokens)s, %(tools_used)s, %(tool_definitions)s, %(tech_tags)s, %(messages)s, %(metadata)s
+                                %(estimated_sft_tokens)s, %(estimated_cost_usd)s, %(cache_savings_usd)s,
+                                %(tools_used)s, %(tool_definitions)s, %(tech_tags)s, %(signals)s, %(messages)s, %(metadata)s
                             )
                             ON CONFLICT (id) DO UPDATE SET
                                 source_key = COALESCE(EXCLUDED.source_key, sessions.source_key),
@@ -590,6 +760,7 @@ class PostgresTraceStore:
                                 tool_definitions = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tool_definitions ELSE sessions.tool_definitions END,
                                 tools_used = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tools_used ELSE sessions.tools_used END,
                                 tech_tags = CASE WHEN sessions.tech_tags IS NULL OR (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tech_tags ELSE sessions.tech_tags END,
+                                signals = CASE WHEN sessions.signals IS NULL OR (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.signals ELSE sessions.signals END,
                                 metadata = CASE
                                     WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)))) THEN
                                         CASE
@@ -647,7 +818,9 @@ class PostgresTraceStore:
                                 output_tokens = GREATEST(sessions.output_tokens, EXCLUDED.output_tokens),
                                 cache_read_tokens = GREATEST(sessions.cache_read_tokens, EXCLUDED.cache_read_tokens),
                                 cache_write_tokens = GREATEST(sessions.cache_write_tokens, EXCLUDED.cache_write_tokens),
-                                estimated_sft_tokens = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.estimated_sft_tokens ELSE sessions.estimated_sft_tokens END
+                                estimated_sft_tokens = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.estimated_sft_tokens ELSE sessions.estimated_sft_tokens END,
+                                estimated_cost_usd = CASE WHEN (sessions.estimated_cost_usd IS NULL OR EXCLUDED.estimated_cost_usd > COALESCE(sessions.estimated_cost_usd, 0) OR EXCLUDED.cache_read_tokens > sessions.cache_read_tokens OR EXCLUDED.input_tokens > sessions.input_tokens OR EXCLUDED.output_tokens > sessions.output_tokens OR (sessions.primary_model = 'unknown' AND EXCLUDED.primary_model <> 'unknown') OR EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.estimated_cost_usd ELSE sessions.estimated_cost_usd END,
+                                cache_savings_usd = CASE WHEN (sessions.cache_savings_usd IS NULL OR EXCLUDED.cache_savings_usd > COALESCE(sessions.cache_savings_usd, 0) OR EXCLUDED.cache_read_tokens > sessions.cache_read_tokens OR EXCLUDED.input_tokens > sessions.input_tokens OR EXCLUDED.output_tokens > sessions.output_tokens OR (sessions.primary_model = 'unknown' AND EXCLUDED.primary_model <> 'unknown') OR EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.cache_savings_usd ELSE sessions.cache_savings_usd END
                             """,
                             {
                                 "id": s.id,
@@ -681,6 +854,8 @@ class PostgresTraceStore:
                                 "cache_read_tokens": s.cache_read_tokens,
                                 "cache_write_tokens": s.cache_write_tokens,
                                 "estimated_sft_tokens": s.estimated_sft_tokens,
+                                "estimated_cost_usd": est_cost_usd,
+                                "cache_savings_usd": cache_sav_usd,
                                 "tools_used": Jsonb(s.tools_used),
                                 "tool_definitions": Jsonb(s.tool_definitions),
                                 "tech_tags": Jsonb(
@@ -691,6 +866,7 @@ class PostgresTraceStore:
                                         cwd=s.cwd,
                                     )
                                 ),
+                                "signals": Jsonb(sig_list),
                                 "messages": Jsonb(s.messages),
                                 "metadata": Jsonb(s.metadata),
                             },
@@ -907,6 +1083,25 @@ class PostgresTraceStore:
         if filters.get("exclude_failed_outcomes"):
             clauses.append("COALESCE(outcome, '') <> 'failure'")
 
+        if filters.get("exclude_doom_loops"):
+            clauses.append("NOT (COALESCE(signals, '[]'::jsonb) ?| ARRAY['doom_loop', 'tool_thrash'])")
+
+        sig = str(filters.get("signal") or "").strip()
+        if sig == "any_issue":
+            clauses.append("jsonb_array_length(COALESCE(signals, '[]'::jsonb)) > 0")
+        elif sig and sig != "all":
+            clauses.append("COALESCE(signals, '[]'::jsonb) ? %s")
+            params.append(sig)
+
+        if filters.get("exclude_frustrated"):
+            clauses.append("COALESCE(judge->>'user_frustration', 'none') <> 'unresolved'")
+
+        min_eff = str(filters.get("min_tool_efficiency") or "").strip().lower()
+        if min_eff == "high":
+            clauses.append("COALESCE(judge->>'tool_efficiency', 'high') = 'high'")
+        elif min_eff == "medium":
+            clauses.append("COALESCE(judge->>'tool_efficiency', 'medium') <> 'low'")
+
         raw_tt = filters.get("task_types")
         if raw_tt is None or raw_tt == "" or raw_tt == []:
             raw_tt = filters.get("task_type")
@@ -987,7 +1182,11 @@ class PostgresTraceStore:
         with self.connect() as conn:
             tot = conn.execute(
                 f"""
-                SELECT COUNT(*) AS cnt, COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens
+                SELECT
+                    COUNT(*) AS cnt,
+                    COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0)::float AS total_cost_usd,
+                    COALESCE(SUM(cache_savings_usd), 0)::float AS total_cache_savings_usd
                 FROM sessions WHERE {where_sql}
                 """,
                 params,
@@ -1003,8 +1202,11 @@ class PostgresTraceStore:
                     heuristic_score, llm_score, effective_score,
                     judged_by_model, task_type, difficulty, llm_pii_clean, llm_pii_findings,
                     privacy_quarantine, privacy_approved, privacy_risk, judge,
-                    input_tokens, output_tokens, cache_read_tokens, estimated_sft_tokens,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_sft_tokens,
+                    COALESCE(estimated_cost_usd, 0)::float AS estimated_cost_usd,
+                    COALESCE(cache_savings_usd, 0)::float AS cache_savings_usd,
                     tools_used, COALESCE(tech_tags, '[]'::jsonb) AS tech_tags,
+                    COALESCE(signals, '[]'::jsonb) AS signals,
                     metadata->'privacy' AS privacy_audit,
                     COALESCE((metadata->>'judge_skipped')::boolean, FALSE) AS judge_skipped
                 FROM sessions
@@ -1025,6 +1227,8 @@ class PostgresTraceStore:
         return {
             "total": int(tot["cnt"] or 0),
             "total_estimated_sft_tokens": int(tot["sft_tokens"] or 0),
+            "total_cost_usd": float(tot["total_cost_usd"] or 0.0),
+            "total_cache_savings_usd": float(tot["total_cache_savings_usd"] or 0.0),
             "worker_mode": (hb or {}).get("mode") or "idle",
             "active_items": active_items,
             "sessions": rows,
@@ -1043,9 +1247,10 @@ class PostgresTraceStore:
                 SELECT
                     id, agent, raw_session_id, is_subagent, cwd, project, primary_model,
                     has_verification, outcome, heuristic_score, llm_score, effective_score,
-                    task_type, difficulty,
+                    task_type, difficulty, judge,
                     privacy_quarantine, privacy_approved,
                     COALESCE(tech_tags, '[]'::jsonb) AS tech_tags,
+                    COALESCE(signals, '[]'::jsonb) AS signals,
                     tool_definitions, messages, metadata
                 FROM sessions
                 WHERE {where_sql}
@@ -1058,6 +1263,46 @@ class PostgresTraceStore:
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         with self.connect() as conn:
             return conn.execute("SELECT * FROM sessions WHERE id = %s", (session_id,)).fetchone()
+
+    def get_session_family(
+        self,
+        session_id: str,
+        parent_session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Return parent summary, child subagent summaries, and sibling count for Parent <-> Subagent navigation."""
+        summary_cols = (
+            "id, agent, title, project, primary_model, is_subagent, "
+            "started_at, message_count, tool_call_count, tool_error_count, "
+            "effective_score, outcome, COALESCE(estimated_cost_usd, 0)::float AS estimated_cost_usd"
+        )
+        parent_row: Optional[Dict[str, Any]] = None
+        siblings_count = 0
+        with self.connect() as conn:
+            if parent_session_id:
+                parent_row = conn.execute(
+                    f"SELECT {summary_cols} FROM sessions WHERE id = %s",
+                    (parent_session_id,),
+                ).fetchone()
+                sib = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM sessions WHERE parent_session_id = %s AND id <> %s",
+                    (parent_session_id, session_id),
+                ).fetchone()
+                siblings_count = int((sib or {}).get("cnt") or 0)
+            child_rows = conn.execute(
+                f"""
+                SELECT {summary_cols}
+                FROM sessions
+                WHERE parent_session_id = %s
+                ORDER BY COALESCE(started_at, ingested_at) ASC
+                LIMIT 60
+                """,
+                (session_id,),
+            ).fetchall()
+        return {
+            "parent": parent_row,
+            "children": child_rows,
+            "siblings_count": siblings_count,
+        }
 
     def set_privacy_approval(self, session_id: str, approved: bool) -> bool:
         with self.connect() as conn:
@@ -1666,9 +1911,14 @@ class PostgresTraceStore:
                     COUNT(*) FILTER (WHERE has_verification) AS verified_sessions,
                     COUNT(*) FILTER (WHERE llm_score IS NOT NULL) AS llm_judged_sessions,
                     COUNT(*) FILTER (WHERE llm_pii_clean = FALSE) AS llm_pii_flagged_sessions,
+                    COUNT(*) FILTER (WHERE COALESCE(signals, '[]'::jsonb) ?| ARRAY['doom_loop', 'tool_thrash']) AS doom_loop_sessions,
                     COALESCE(SUM(tool_call_count), 0) AS total_tool_calls,
                     COALESCE(SUM(estimated_sft_tokens), 0) AS total_sft_tokens,
-                    COALESCE(SUM(input_tokens + output_tokens), 0) AS total_api_tokens
+                    COALESCE(SUM(input_tokens + output_tokens), 0) AS total_api_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0) AS total_cache_read_tokens,
+                    COALESCE(SUM(cache_write_tokens), 0) AS total_cache_write_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0)::float AS total_cost_usd,
+                    COALESCE(SUM(cache_savings_usd), 0)::float AS total_cache_savings_usd
                 FROM sessions
                 """
             ).fetchone()
@@ -1682,7 +1932,9 @@ class PostgresTraceStore:
                     COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
                     COUNT(*) FILTER (WHERE source_deleted) AS rescued,
                     COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
-                    COALESCE(SUM(tool_call_count), 0) AS tool_calls
+                    COALESCE(SUM(tool_call_count), 0) AS tool_calls,
+                    COALESCE(SUM(estimated_cost_usd), 0)::float AS cost_usd,
+                    COALESCE(SUM(cache_savings_usd), 0)::float AS cache_savings_usd
                 FROM sessions
                 GROUP BY agent
                 ORDER BY sessions DESC
@@ -1698,11 +1950,22 @@ class PostgresTraceStore:
                     COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level,
                     COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
                     ROUND(AVG(effective_score), 2)::float AS avg_score,
-                    COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens
+                    COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0)::float AS cost_usd,
+                    COALESCE(SUM(cache_savings_usd), 0)::float AS cache_savings_usd
                 FROM sessions
                 GROUP BY primary_model, agent
                 ORDER BY sessions DESC
                 LIMIT 30
+                """
+            ).fetchall()
+
+            by_signal = conn.execute(
+                """
+                SELECT sig AS signal, COUNT(*) AS count
+                FROM sessions, jsonb_array_elements_text(COALESCE(signals, '[]'::jsonb)) AS sig
+                GROUP BY sig
+                ORDER BY count DESC
                 """
             ).fetchall()
 
@@ -1816,6 +2079,7 @@ class PostgresTraceStore:
             "by_agent": by_agent,
             "by_model": by_model,
             "by_score": by_score,
+            "by_signal": by_signal,
             "by_task_type": by_task,
             "top_tools": top_tools,
             "top_tech_tags": top_tech_tags,
@@ -1824,6 +2088,172 @@ class PostgresTraceStore:
             "scan_interval_sec": scan_interval,
             "llm_config": llm_cfg,
             "recent_exports": exports,
+        }
+
+    def get_corpus_health_checks(self) -> Dict[str, Any]:
+        """Run a single fast SQL diagnostic pass over `sessions` + `worker_heartbeats` for self-healing alerts."""
+        with self.connect() as conn:
+            r = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_sessions,
+                    COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level_sessions,
+                    COUNT(*) FILTER (WHERE NOT is_subagent AND primary_model = 'unknown') AS unknown_model_count,
+                    COUNT(*) FILTER (
+                        WHERE message_count >= 4
+                          AND input_tokens = 0
+                          AND output_tokens = 0
+                          AND cache_read_tokens = 0
+                    ) AS zero_token_count,
+                    COUNT(*) FILTER (
+                        WHERE is_subagent = TRUE
+                          AND parent_session_id IS NOT NULL
+                          AND NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id = sessions.parent_session_id)
+                    ) AS orphaned_subagent_count,
+                    COUNT(*) FILTER (
+                        WHERE COALESCE(signals, '[]'::jsonb) ?| ARRAY['doom_loop', 'tool_thrash']
+                    ) AS doom_loop_count,
+                    COUNT(*) FILTER (
+                        WHERE NOT is_subagent
+                          AND llm_score IS NULL
+                          AND (NOT privacy_quarantine OR privacy_approved)
+                          AND COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE
+                          AND COALESCE(judged_by_model, '') <> 'skipped_by_user'
+                    ) AS unjudged_backlog_count,
+                    (SELECT COUNT(*) FROM worker_heartbeats WHERE worker_id = 'primary') AS has_worker_hb,
+                    (SELECT (last_heartbeat_at > NOW() - INTERVAL '3 minutes') FROM worker_heartbeats WHERE worker_id = 'primary') AS worker_fresh,
+                    (SELECT EXTRACT(EPOCH FROM (NOW() - last_heartbeat_at))::int FROM worker_heartbeats WHERE worker_id = 'primary') AS worker_age_sec,
+                    (SELECT mode FROM worker_heartbeats WHERE worker_id = 'primary') AS worker_mode
+                FROM sessions
+                """
+            ).fetchone() or {}
+
+        total_n = int(r.get("total_sessions") or 0)
+        top_n = int(r.get("top_level_sessions") or 0)
+        checks: List[Dict[str, Any]] = []
+
+        # 1. unknown_model
+        unk_cnt = int(r.get("unknown_model_count") or 0)
+        unk_pct = round((unk_cnt / top_n) * 100.0, 1) if top_n > 0 else 0.0
+        unk_status = "ok" if unk_cnt == 0 else ("warn" if unk_pct >= 25.0 else "info")
+        checks.append({
+            "id": "unknown_model",
+            "label": "Unknown Model Attribution",
+            "status": unk_status,
+            "count": unk_cnt,
+            "pct": unk_pct,
+            "message": (
+                f"{unk_cnt} top-level session(s) ({unk_pct}%) have primary_model='unknown'"
+                if unk_cnt > 0
+                else "All top-level sessions have attributed models"
+            ),
+        })
+
+        # 2. zero_token_usage (advisory/info unless >80%)
+        zt_cnt = int(r.get("zero_token_count") or 0)
+        zt_pct = round((zt_cnt / total_n) * 100.0, 1) if total_n > 0 else 0.0
+        zt_status = "ok" if zt_cnt == 0 else ("warn" if (total_n >= 10 and zt_pct > 80.0) else "info")
+        checks.append({
+            "id": "zero_token_usage",
+            "label": "Zero Token Usage",
+            "status": zt_status,
+            "count": zt_cnt,
+            "pct": zt_pct,
+            "message": (
+                f"{zt_cnt} session(s) ({zt_pct}%) have >=4 turns with zero token counters (advisory for harnesses without token telemetry)"
+                if zt_cnt > 0
+                else "All multi-turn sessions report token telemetry"
+            ),
+        })
+
+        # 3. orphaned_subagents
+        orph_cnt = int(r.get("orphaned_subagent_count") or 0)
+        orph_status = "ok" if orph_cnt == 0 else ("warn" if orph_cnt >= 25 else "info")
+        checks.append({
+            "id": "orphaned_subagents",
+            "label": "Orphaned Subagents",
+            "status": orph_status,
+            "count": orph_cnt,
+            "pct": round((orph_cnt / total_n) * 100.0, 1) if total_n > 0 else 0.0,
+            "message": (
+                f"{orph_cnt} subagent session(s) reference a missing parent_session_id"
+                if orph_cnt > 0
+                else "All subagent sessions link cleanly to a parent session"
+            ),
+        })
+
+        # 4. doom_loops
+        dl_cnt = int(r.get("doom_loop_count") or 0)
+        dl_pct = round((dl_cnt / total_n) * 100.0, 1) if total_n > 0 else 0.0
+        dl_status = "ok" if dl_cnt == 0 else ("warn" if dl_pct >= 15.0 else "info")
+        checks.append({
+            "id": "doom_loops",
+            "label": "Doom Loops & Tool Thrashing",
+            "status": dl_status,
+            "count": dl_cnt,
+            "pct": dl_pct,
+            "message": (
+                f"{dl_cnt} session(s) ({dl_pct}%) flagged with doom_loop or tool_thrash signals"
+                if dl_cnt > 0
+                else "No doom_loop or tool_thrash trajectories detected"
+            ),
+        })
+
+        # 5. unjudged_backlog
+        unj_cnt = int(r.get("unjudged_backlog_count") or 0)
+        unj_pct = round((unj_cnt / top_n) * 100.0, 1) if top_n > 0 else 0.0
+        unj_status = "ok" if unj_cnt == 0 else ("warn" if unj_cnt >= 50 else "info")
+        checks.append({
+            "id": "unjudged_backlog",
+            "label": "Unjudged Clean Backlog",
+            "status": unj_status,
+            "count": unj_cnt,
+            "pct": unj_pct,
+            "message": (
+                f"{unj_cnt} clean top-level session(s) awaiting LLM Judge scoring"
+                if unj_cnt > 0
+                else "All clean top-level sessions have been scored"
+            ),
+        })
+
+        # 6. worker_alive
+        has_hb = int(r.get("has_worker_hb") or 0) > 0
+        worker_fresh = bool(r.get("worker_fresh"))
+        worker_age = int(r["worker_age_sec"]) if r.get("worker_age_sec") is not None else None
+        worker_mode = str(r.get("worker_mode") or "unknown")
+        if not has_hb:
+            w_status = "info"
+            w_count = 0
+            w_msg = "No worker heartbeat recorded yet (advisory)"
+        elif worker_fresh:
+            w_status = "ok"
+            w_count = 0
+            w_msg = f"Worker alive (mode={worker_mode}, heartbeat {worker_age}s ago)"
+        else:
+            w_status = "warn"
+            w_count = 1
+            w_msg = f"Worker heartbeat stale ({worker_age}s ago, mode={worker_mode})"
+        checks.append({
+            "id": "worker_alive",
+            "label": "Worker Heartbeat",
+            "status": w_status,
+            "count": w_count,
+            "pct": 0.0,
+            "message": w_msg,
+        })
+
+        statuses = {c["status"] for c in checks}
+        if "error" in statuses:
+            overall_status = "error"
+        elif "warn" in statuses:
+            overall_status = "warn"
+        else:
+            overall_status = "healthy"
+
+        return {
+            "status": overall_status,
+            "checked_sessions": total_n,
+            "checks": checks,
         }
 
     def sync_corpus_verification_results(self, results_path: str) -> int:

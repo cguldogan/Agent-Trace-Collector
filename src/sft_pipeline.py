@@ -649,6 +649,7 @@ _UNIFIED_NAME_MAP: Dict[str, str] = {
     "exec_command": "bash",
     "shell": "bash",
     "shell_command": "bash",
+    "local_shell": "bash",
     "run_command": "bash",
     "execute_command": "bash",
     "terminal": "bash",
@@ -704,7 +705,7 @@ def _remap_unified_args(canonical_name: str, raw_args: Dict[str, Any]) -> Dict[s
                         break
                 out["command"] = " ".join(str(x) for x in val) if isinstance(val, list) else str(val)
                 break
-        for k in ("workdir", "cwd", "Cwd", "directory"):
+        for k in ("workdir", "cwd", "Cwd", "directory", "working_directory"):
             if k in args and args[k]:
                 out["workdir"] = str(args.pop(k))
                 break
@@ -2833,11 +2834,26 @@ def build_nemo_steerlm_record(
     q_score = max(1, min(5, int(((meta.get("labels") or {}).get("quality_score")) or 3)))
     has_verif = bool(meta.get("has_verification"))
     err_cnt = int(meta.get("tool_error_count") or 0)
-    diff_raw = str(session_row.get("difficulty") or (session_row.get("judge") or {}).get("difficulty") or "medium").lower()
+    judge_obj = session_row.get("judge") if isinstance(session_row.get("judge"), dict) else {}
+    diff_raw = str(session_row.get("difficulty") or judge_obj.get("difficulty") or "medium").lower()
     complexity = {"easy": 2, "medium": 3, "hard": 4}.get(diff_raw, 3)
     correctness = 5 if has_verif else (4 if q_score >= 4 else max(1, q_score - 1))
     cleanliness = max(0, 5 - min(5, err_cnt))
-    attr_label = f"quality:{q_score},helpfulness:{q_score},correctness:{correctness},complexity:{complexity},tool_cleanliness:{cleanliness}"
+    helpfulness = q_score
+
+    tool_eff = str(judge_obj.get("tool_efficiency") or "").lower().strip()
+    if tool_eff == "low":
+        cleanliness = min(cleanliness, 2)
+    elif tool_eff == "medium":
+        cleanliness = min(cleanliness, 4)
+
+    user_frust = str(judge_obj.get("user_frustration") or "").lower().strip()
+    if user_frust == "unresolved":
+        helpfulness = max(1, min(helpfulness - 2, 2))
+    elif user_frust == "resolved":
+        helpfulness = max(1, helpfulness - 1)
+
+    attr_label = f"quality:{q_score},helpfulness:{helpfulness},correctness:{correctness},complexity:{complexity},tool_cleanliness:{cleanliness}"
 
     sys_str = str(msgs[0].get("content") or PORTABLE_SYSTEM_MESSAGE) if msgs and msgs[0].get("role") == "system" else PORTABLE_SYSTEM_MESSAGE
     conversations: List[Dict[str, str]] = []

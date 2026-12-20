@@ -378,6 +378,12 @@ def _query_to_filters(qs: Dict[str, Any]) -> Dict[str, Any]:
     filters["exclude_local_models"] = _parse_bool(first("exclude_local_models"), False)
     filters["exclude_non_coding"] = _parse_bool(first("exclude_non_coding"), False)
     filters["exclude_failed_outcomes"] = _parse_bool(first("exclude_failed_outcomes"), False)
+    filters["exclude_doom_loops"] = _parse_bool(first("exclude_doom_loops"), False)
+    filters["exclude_frustrated"] = _parse_bool(first("exclude_frustrated"), False)
+    if first("signal") not in (None, "", "all"):
+        filters["signal"] = str(first("signal")).strip()
+    if first("min_tool_efficiency") not in (None, "", "all"):
+        filters["min_tool_efficiency"] = str(first("min_tool_efficiency")).strip().lower()
     if first("has_thinking") in ("1", "true"):
         filters["has_thinking"] = True
     if first("has_verification") in ("1", "true"):
@@ -503,6 +509,12 @@ def create_handler(store: PostgresTraceStore):
                     self._send(200, b"ok", "text/plain")
                     return
 
+                if path == "/api/health/checks":
+                    chk_fn = getattr(store, "get_corpus_health_checks", None)
+                    payload = chk_fn() if callable(chk_fn) else {"status": "healthy", "checks": []}
+                    self._send_json(200, payload)
+                    return
+
                 if path == "/api/version":
                     chk_rem = _parse_bool((qs.get("check_remote") or ["0"])[0], False)
                     frc_rem = _parse_bool((qs.get("force") or ["0"])[0], False)
@@ -581,10 +593,17 @@ def create_handler(store: PostgresTraceStore):
                     if not row:
                         self._send_json(404, {"error": "session not found"})
                         return
+                    fam_fn = getattr(store, "get_session_family", None)
+                    family = (
+                        fam_fn(sid, row.get("parent_session_id"))
+                        if callable(fam_fn)
+                        else {"parent": None, "children": []}
+                    )
                     view = (qs.get("view") or ["both"])[0].strip().lower()
                     if view == "archive":
                         self._send_json(200, {
                             "session": row,
+                            "family": family,
                             "sft_preview": None,
                             "sft_validation_errors": [],
                         })
@@ -606,6 +625,7 @@ def create_handler(store: PostgresTraceStore):
                             lean_session = row
                         self._send_json(200, {
                             "session": lean_session,
+                            "family": family,
                             "sft_preview": sft_preview,
                             "sft_validation_errors": sft_errors,
                         })
@@ -618,6 +638,7 @@ def create_handler(store: PostgresTraceStore):
                     )
                     self._send_json(200, {
                         "session": row,
+                        "family": family,
                         "sft_preview": sft_preview,
                         "sft_validation_errors": sft_errors,
                     })
@@ -969,6 +990,24 @@ def create_handler(store: PostgresTraceStore):
                     )
                     if exclude_failed_outcomes:
                         filters["exclude_failed_outcomes"] = True
+                    if _parse_bool(filters.get("exclude_doom_loops", body.get("exclude_doom_loops", False)), False):
+                        filters["exclude_doom_loops"] = True
+                    elif "exclude_doom_loops" in filters:
+                        filters["exclude_doom_loops"] = False
+                    if _parse_bool(filters.get("exclude_frustrated", body.get("exclude_frustrated", False)), False):
+                        filters["exclude_frustrated"] = True
+                    elif "exclude_frustrated" in filters:
+                        filters["exclude_frustrated"] = False
+                    raw_sig = str(filters.get("signal", body.get("signal") or "") or "").strip()
+                    if raw_sig and raw_sig != "all":
+                        filters["signal"] = raw_sig
+                    else:
+                        filters.pop("signal", None)
+                    raw_eff = str(filters.get("min_tool_efficiency", body.get("min_tool_efficiency") or "") or "").strip().lower()
+                    if raw_eff in ("high", "medium"):
+                        filters["min_tool_efficiency"] = raw_eff
+                    else:
+                        filters.pop("min_tool_efficiency", None)
                     dataset_format = str(body.get("dataset_format") or "sft")
                     if dataset_format not in SUPPORTED_DATASET_FORMATS:
                         dataset_format = "sft"
@@ -1006,6 +1045,9 @@ def create_handler(store: PostgresTraceStore):
                         }
                         neg_filters.pop("exclude_failed_outcomes", None)
                         neg_filters.pop("has_verification", None)
+                        neg_filters.pop("exclude_doom_loops", None)
+                        neg_filters.pop("exclude_frustrated", None)
+                        neg_filters.pop("min_tool_efficiency", None)
                         negative_rows = store.fetch_sessions_for_export(neg_filters)
 
                     report = export_sft_dataset(
@@ -1154,7 +1196,9 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     store = PostgresTraceStore()
     store.init_schema(default_interval_sec=int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
-    threading.Thread(target=store.backfill_missing_tech_tags, daemon=True, name="tech-tags-backfill").start()
+    backfill_fn = getattr(store, "backfill_session_enrichment", None) or getattr(store, "backfill_missing_tech_tags", None)
+    if callable(backfill_fn):
+        threading.Thread(target=backfill_fn, daemon=True, name="session-enrichment-backfill").start()
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
     ssl_ctx = ensure_ssl_context(CERTS_DIR)
     server = DualProtocolHTTPServer(("0.0.0.0", PORT), create_handler(store), ssl_context=ssl_ctx)

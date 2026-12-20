@@ -114,6 +114,97 @@ def _is_router_alias(model_id: Optional[str]) -> bool:
     return low == "auto" or low.endswith("/auto")
 
 
+def _format_media_placeholder(part: Dict[str, Any]) -> str:
+    ptype = str(part.get("type") or "").lower()
+    mime = str(part.get("mime") or part.get("mimeType") or part.get("mediaType") or "").strip()
+    filename = str(part.get("filename") or part.get("name") or part.get("fileName") or "").strip()
+    if not filename:
+        url = part.get("url")
+        if isinstance(url, str) and url and not url.startswith("data:"):
+            filename = os.path.basename(url.split("?", 1)[0])
+    if ptype == "image" or mime.startswith("image/"):
+        return f"[IMAGE: {mime}]" if mime else "[IMAGE]"
+    if ptype == "file":
+        label = filename or mime or "attachment"
+        return f"[FILE: {label}]"
+    if filename:
+        return f"[FILE: {filename}]"
+    if mime:
+        return f"[MEDIA: {mime}]"
+    return "[MEDIA]"
+
+
+def _serialize_opencode_value(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        if val and all(isinstance(item, dict) and "type" in item for item in val):
+            parts: List[str] = []
+            for item in val:
+                it = item.get("type")
+                if it == "text" and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif it in ("media", "image", "file"):
+                    parts.append(_format_media_placeholder(item))
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+            return "\n".join(parts)
+        return json.dumps(val, ensure_ascii=False)
+    return json.dumps(val, ensure_ascii=False)
+
+
+def _unwrap_opencode_tool_output(state_or_block: Dict[str, Any]) -> Tuple[str, bool]:
+    """Extract `(output_text, is_error)` from OpenCode v1 `state` or v2 nested `result` dicts."""
+    if not isinstance(state_or_block, dict):
+        return "", False
+    state = state_or_block.get("state") if isinstance(state_or_block.get("state"), dict) else state_or_block
+    is_err = (
+        state.get("status") == "error"
+        or state_or_block.get("status") == "error"
+        or bool(state_or_block.get("isError"))
+        or bool(state_or_block.get("is_error"))
+        or bool(state.get("isError"))
+    )
+
+    result = state_or_block.get("result") if "result" in state_or_block else state.get("result")
+    if isinstance(result, dict) and ("type" in result or "value" in result):
+        rtype = str(result.get("type") or "").lower()
+        if rtype in ("error", "error-text", "error-json"):
+            is_err = True
+        if "value" in result:
+            return _serialize_opencode_value(result.get("value")), is_err
+        if rtype in ("json", "text", "content", "error", "error-text", "error-json"):
+            return _serialize_opencode_value(result), is_err
+
+    if is_err:
+        err_val = state.get("error") if state.get("error") is not None else state_or_block.get("error")
+        if err_val is not None:
+            return _serialize_opencode_value(err_val), True
+
+    for container in (state, state_or_block):
+        if "output" in container and container["output"] is not None:
+            out_val = container["output"]
+            if (
+                isinstance(out_val, dict)
+                and str(out_val.get("type") or "").lower() in ("json", "text", "error", "content", "error-text", "error-json")
+                and "value" in out_val
+            ):
+                if str(out_val.get("type") or "").lower().startswith("error"):
+                    is_err = True
+                return _serialize_opencode_value(out_val.get("value")), is_err
+            return _serialize_opencode_value(out_val), is_err
+
+    if result is not None:
+        return _serialize_opencode_value(result), is_err
+
+    if "content" in state_or_block and state_or_block["content"] is not None:
+        return _serialize_opencode_value(state_or_block["content"]), is_err
+
+    return "", is_err
+
+
 def _convert_v1_session(
     srow: Dict[str, Any],
     messages_rows: List[Tuple[str, int, str]],
@@ -147,7 +238,13 @@ def _convert_v1_session(
 
         parts = parts_by_msg.get(mid, [])
         if role == "user":
-            texts = [str(p.get("text") or "") for p in parts if p.get("type") == "text" and p.get("text")]
+            texts: List[str] = []
+            for p in parts:
+                pt = p.get("type")
+                if pt == "text" and p.get("text"):
+                    texts.append(str(p["text"]))
+                elif pt in ("media", "image", "file"):
+                    texts.append(_format_media_placeholder(p))
             if not texts:
                 texts = [
                     str(p.get("prompt") or p.get("description") or "")
@@ -199,6 +296,8 @@ def _convert_v1_session(
                 flush_step()
             elif ptype == "text" and part.get("text"):
                 text_buf.append(str(part["text"]))
+            elif ptype in ("media", "image", "file"):
+                text_buf.append(_format_media_placeholder(part))
             elif ptype == "reasoning" and part.get("text"):
                 think_buf.append(str(part["text"]))
             elif ptype == "tool":
@@ -209,11 +308,7 @@ def _convert_v1_session(
                 cid = str(part.get("callID") or part.get("id") or f"call_{len(tool_calls)}")
                 tname = str(part.get("tool") or "")
                 inp = state.get("input") if isinstance(state.get("input"), dict) else {}
-                out = state.get("error") if status == "error" else state.get("output")
-                if out is None:
-                    out = state.get("output") or ""
-                if not isinstance(out, str):
-                    out = json.dumps(out, ensure_ascii=False)
+                out, is_err = _unwrap_opencode_tool_output(state)
                 if tname:
                     tool_calls.append({
                         "id": cid,
@@ -224,7 +319,7 @@ def _convert_v1_session(
                         "role": "tool",
                         "tool_call_id": cid,
                         "content": out,
-                        "is_error": status == "error",
+                        "is_error": is_err,
                     })
         flush_step()
 
@@ -276,7 +371,21 @@ def _convert_v2_session(
         except Exception:
             continue
         if mtype == "user":
-            txt = str(d.get("text") or d.get("content") or d.get("prompt") or "").strip()
+            raw_content = d.get("content")
+            if isinstance(raw_content, list):
+                u_parts: List[str] = []
+                for b in raw_content:
+                    if isinstance(b, str) and b.strip():
+                        u_parts.append(b.strip())
+                    elif isinstance(b, dict):
+                        bt = b.get("type")
+                        if bt == "text" and b.get("text"):
+                            u_parts.append(str(b["text"]))
+                        elif bt in ("media", "image", "file"):
+                            u_parts.append(_format_media_placeholder(b))
+                txt = "\n\n".join(u_parts).strip()
+            else:
+                txt = str(d.get("text") or raw_content or d.get("prompt") or "").strip()
             if txt:
                 raw_messages.append({"role": "user", "content": txt})
         elif mtype == "assistant":
@@ -304,6 +413,8 @@ def _convert_v2_session(
                     bt = b.get("type")
                     if bt == "text" and b.get("text"):
                         text_buf.append(str(b["text"]))
+                    elif bt in ("media", "image", "file"):
+                        text_buf.append(_format_media_placeholder(b))
                     elif bt in ("reasoning", "thinking") and (b.get("text") or b.get("thinking")):
                         think_buf.append(str(b.get("text") or b.get("thinking")))
                     elif bt in ("tool", "tool-call", "tool_use"):
@@ -319,17 +430,24 @@ def _convert_v2_session(
                                 "type": "function",
                                 "function": {"name": tname, "arguments": json.dumps(inp, ensure_ascii=False)},
                             })
-                            if "output" in state or "error" in state or "result" in b:
-                                is_err = state.get("status") == "error" or bool(b.get("isError"))
-                                out = state.get("error") if is_err else (state.get("output") if "output" in state else b.get("result", ""))
-                                if not isinstance(out, str):
-                                    out = json.dumps(out, ensure_ascii=False)
+                            if "output" in state or "error" in state or "result" in state or "result" in b:
+                                out, is_err = _unwrap_opencode_tool_output(b)
                                 tresults.append({
                                     "role": "tool",
                                     "tool_call_id": cid,
                                     "content": out,
                                     "is_error": is_err,
                                 })
+                    elif bt in ("tool-result", "tool_result"):
+                        cid = str(b.get("callID") or b.get("toolCallId") or b.get("tool_call_id") or "")
+                        if cid:
+                            out, is_err = _unwrap_opencode_tool_output(b)
+                            tresults.append({
+                                "role": "tool",
+                                "tool_call_id": cid,
+                                "content": out,
+                                "is_error": is_err,
+                            })
                 am: Dict[str, Any] = {"role": "assistant", "content": "\n\n".join(text_buf).strip()}
                 if think_buf:
                     am["reasoning_content"] = "\n\n".join(think_buf)
@@ -338,18 +456,28 @@ def _convert_v2_session(
                 if am["content"] or am.get("reasoning_content") or am.get("tool_calls"):
                     raw_messages.append(am)
                     raw_messages.extend(tresults)
-        elif mtype in ("tool", "tool_result"):
+        elif mtype in ("tool", "tool_result", "tool-result"):
             cid = str(d.get("callID") or d.get("toolCallId") or d.get("tool_call_id") or "")
-            out = d.get("output") if "output" in d else d.get("content", "")
-            if not isinstance(out, str):
-                out = json.dumps(out, ensure_ascii=False)
             if cid:
+                out, is_err = _unwrap_opencode_tool_output(d)
                 raw_messages.append({
                     "role": "tool",
                     "tool_call_id": cid,
                     "content": out,
-                    "is_error": bool(d.get("isError") or d.get("status") == "error"),
+                    "is_error": is_err,
                 })
+            elif isinstance(d.get("content"), list):
+                for b in d["content"]:
+                    if isinstance(b, dict) and b.get("type") in ("tool-result", "tool_result"):
+                        bcid = str(b.get("callID") or b.get("toolCallId") or b.get("tool_call_id") or "")
+                        if bcid:
+                            out, is_err = _unwrap_opencode_tool_output(b)
+                            raw_messages.append({
+                                "role": "tool",
+                                "tool_call_id": bcid,
+                                "content": out,
+                                "is_error": is_err,
+                            })
 
     chosen_models = assistant_models if assistant_models else fallback_models
     in_tok = int(srow.get("tokens_input") or 0) or msg_tok_in
