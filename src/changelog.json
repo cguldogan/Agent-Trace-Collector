@@ -1,7 +1,24 @@
 {
-  "version": "1.10.0",
+  "version": "1.10.1",
   "released_at": "2026-12-20",
   "releases": [
+    {
+      "version": "1.10.1",
+      "date": "2026-12-20",
+      "title": "Samsung Galaxy S26 Ultra & Android Chrome Mobile-First Viewport Clamping & Card Grids",
+      "highlights": [
+        {
+          "tag": "Mobile",
+          "title": "Android Chrome 980px Desktop-Viewport Clamping & Triple-Trigger Mobile CSS",
+          "desc": "Adds automatic visualViewport / screen-width clamping (html.clamp-mobile-vw + --mobile-vw) and triple-trigger mobile styling (@media <= 860px, coarse-pointer touch <= 1024px, and html.is-mobile) so Samsung Galaxy S26 Ultra and large phones never clip off-screen when Chrome reports a 980px layout viewport."
+        },
+        {
+          "tag": "UI",
+          "title": "Mobile-First 2-Row Header, 4-Column Tab Bar & Native Cards for Agents, Models & Trajectories",
+          "desc": "Converts By Coding Agent (now including API Cost) and By Teacher Model tables into zero-horizontal-scroll labeled metric cards, collapses the Explorer Quick Guide & filter drawer by default, refines 3-tier Trajectory Cards with non-wrapping message/tool counts, and clamps all Builder/LLM grids to single-column zero-overflow layouts on phones."
+        }
+      ]
+    },
     {
       "version": "1.10.0",
       "date": "2026-12-20",

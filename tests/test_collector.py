@@ -3674,16 +3674,28 @@ class CollectorTestSuite(unittest.TestCase):
                 innerHTML: '', textContent: '', value: '', options: [], dataset: {},
               };
             }
+            const docClasses = new Set();
+            const docProps = {};
+            const docEl = Object.assign(mkEl(), {
+              classList: {
+                add(c){ docClasses.add(c); },
+                remove(c){ docClasses.delete(c); },
+                toggle(c, b){ if (b === undefined) { if (docClasses.has(c)) docClasses.delete(c); else docClasses.add(c); } else if (b) docClasses.add(c); else docClasses.delete(c); },
+                contains(c){ return docClasses.has(c); },
+              },
+              style: { setProperty(k, v){ docProps[k] = v; }, removeProperty(k){ delete docProps[k]; } },
+            });
             const sandbox = {
               console, setTimeout: () => 1, clearTimeout(){}, setInterval: () => 1, clearInterval(){},
               fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
               URLSearchParams, encodeURIComponent, decodeURIComponent, Math, Date, JSON, Number, String, Boolean, Array, Object, Set, Map, RegExp, Promise,
               localStorage: { getItem: () => null, setItem(){} },
               history: { replaceState(){} },
-              navigator: { clipboard: { writeText: () => Promise.resolve() } },
-              window: { innerWidth: 390, devicePixelRatio: 3, location: { search: '', hash: '', protocol: 'http:', host: '192.168.68.76:8430', pathname: '/', origin: 'http://192.168.68.76:8430' }, addEventListener(){} },
+              screen: { width: 412, height: 915 },
+              navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/136.0.0.0 Safari/537.36', maxTouchPoints: 5, clipboard: { writeText: () => Promise.resolve() } },
+              window: { innerWidth: 980, devicePixelRatio: 3.5, visualViewport: { width: 412, addEventListener(){} }, location: { search: '', hash: '', protocol: 'http:', host: '100.126.2.24:8430', pathname: '/', origin: 'http://100.126.2.24:8430' }, addEventListener(){} },
               document: {
-                cookie: '', body: mkEl(), activeElement: null,
+                cookie: '', body: mkEl(), documentElement: docEl, activeElement: null,
                 getElementById: id => (els[id] = els[id] || mkEl()),
                 querySelector: () => mkEl(),
                 querySelectorAll: () => [],
@@ -3693,6 +3705,9 @@ class CollectorTestSuite(unittest.TestCase):
             };
             vm.createContext(sandbox);
             vm.runInContext(script, sandbox);
+            if (!docClasses.has('is-mobile') || !docClasses.has('clamp-mobile-vw') || docProps['--mobile-vw'] !== '412px') {
+              throw new Error('Expected S26 Ultra 980->412 clamp, got classes=' + Array.from(docClasses) + ' vw=' + docProps['--mobile-vw']);
+            }
             const pinDotnet = sandbox.renderTechPin('dotnet');
             const pinReact = sandbox.renderTechPin('react');
             const pinXss = sandbox.renderTechPin('<img src=x onerror=1>');
