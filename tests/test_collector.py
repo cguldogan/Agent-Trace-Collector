@@ -2722,6 +2722,484 @@ class CollectorTestSuite(unittest.TestCase):
             finally:
                 srv.server_close()
 
+    def test_export_prep_v181_assistant_tail_bpe_budget_failure_detector_lf_order_and_streaming(self) -> None:
+        import socket
+        import threading
+        from src.db import PostgresTraceStore, detect_tech_tags
+        from src.server import DualProtocolHTTPServer, create_handler
+        from src.sft_pipeline import (
+            apply_reasoning_mode,
+            estimate_messages_bpe_tokens,
+            estimate_text_bpe_tokens,
+            prepare_portable_record,
+            validate_record,
+        )
+
+        # -1. Verify open-ended, stack-agnostic tech stack auto-discovery & multi-stack SQL filter
+        tags_multi = detect_tech_tags(
+            [
+                {"role": "user", "content": "Port MLX model to Swift and check Scala helper"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"Sources/Model.swift"}'}},
+                        {"id": "t2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"tools/Runner.scala"}'}},
+                        {"id": "t3", "type": "function", "function": {"name": "bash", "arguments": '{"command":"pytest && cargo test"}'}},
+                    ],
+                },
+            ],
+            project="mlx-audio",
+        )
+        for expected_tag in ("swift", "mlx", "python", "rust", "scala"):
+            self.assertIn(expected_tag, tags_multi)
+        ps_stack = PostgresTraceStore.__new__(PostgresTraceStore)
+        st_sql, st_params = ps_stack._build_session_where({"tech_stack": "swift, mlx"})
+        self.assertIn("tech_tags", st_sql)
+        self.assertIn(["swift", "mlx"], st_params)
+
+        # 0. Verify 1-token-per-digit BPE calibration & truncated/orphaned base64 scrubbing
+        self.assertGreaterEqual(estimate_text_bpe_tokens("0123456789" * 100), 1000)
+        orphan_b64 = "AbCdEfGh12345678+/90ZyXwVuTsRqPoNmLkJiHg" * 12  # 480-char high-entropy base64 tail
+        b64_rec, b64_errs = prepare_portable_record({
+            "id": "codex:b64-tail",
+            "agent": "codex",
+            "raw_session_id": "b64-tail",
+            "project": "odo-ios",
+            "primary_model": "gpt-5.6-codex",
+            "effective_score": 5,
+            "messages": [
+                {"role": "user", "content": f"Screenshot:\n[Truncated from 346240 to ~65536 chars]\n\n{orphan_b64}\nFix layout"},
+                {"role": "assistant", "content": "Fixed layout padding."},
+            ],
+        })
+        self.assertEqual(b64_errs, [])
+        assert b64_rec is not None
+        self.assertIn("[BASE64_BLOB_OMITTED]", b64_rec["messages"][1]["content"])
+        self.assertNotIn(orphan_b64[:80], b64_rec["messages"][1]["content"])
+
+        # 1. Fix 5: Inline <think> in `content` (with empty `reasoning_content`) + empty <think></think> cleanup
+        inline_think_msgs = [
+            {"role": "user", "content": "Check status"},
+            {"role": "assistant", "content": "<think>\nInspecting config.\n</think>\nConfig looks clean."},
+            {"role": "assistant", "content": "<think>\n   \n</think>\nNo empty think wrapper left."},
+        ]
+        dropped_msgs = apply_reasoning_mode(inline_think_msgs, "drop")
+        self.assertNotIn("<think>", json.dumps(dropped_msgs))
+        field_msgs = apply_reasoning_mode(inline_think_msgs, "field")
+        self.assertNotIn("<think>", field_msgs[1]["content"])
+        self.assertEqual(field_msgs[1].get("reasoning_content"), "Inspecting config.")
+        inline_msgs = apply_reasoning_mode(inline_think_msgs, "inline")
+        self.assertIn("<think>\nInspecting config.\n</think>", inline_msgs[1]["content"])
+        self.assertNotIn("<think>", inline_msgs[2]["content"])
+
+        # 2. Fix 6a: Unified `edit_file` multi-edit (`Edits` -> `edits`, 1-item `Edits` flattened)
+        ag_edit_session = {
+            "id": "ag:multi-edit-1",
+            "agent": "antigravity",
+            "raw_session_id": "multi-edit-1",
+            "project": "repo-ui",
+            "primary_model": "claude-opus-4-6",
+            "has_verification": True,
+            "outcome": "success",
+            "effective_score": 5,
+            "messages": [
+                {"role": "user", "content": "Apply single and multi edits to view.ts"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "ed_single",
+                            "type": "function",
+                            "function": {
+                                "name": "edit_file",
+                                "arguments": json.dumps({
+                                    "Path": "src/view.ts",
+                                    "Edits": [{"Target": "const a = 1;", "Replacement": "const a = 2;"}],
+                                    "ArtifactMetadata": {"UserFacing": False},
+                                }),
+                            },
+                        },
+                        {
+                            "id": "ed_multi",
+                            "type": "function",
+                            "function": {
+                                "name": "edit_file",
+                                "arguments": json.dumps({
+                                    "Path": "src/view.ts",
+                                    "Edits": [
+                                        {"Target": "foo()", "Replacement": "bar()"},
+                                        {"Target": "baz()", "Replacement": "qux()"},
+                                    ],
+                                }),
+                            },
+                        },
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "ed_single", "content": "Edited 1 block"},
+                {"role": "tool", "tool_call_id": "ed_multi", "content": "Edited 2 blocks"},
+                {"role": "assistant", "content": "Updated view.ts cleanly."},
+            ],
+        }
+        rec_ag, errs_ag = prepare_portable_record(ag_edit_session, tool_mode="unified")
+        self.assertEqual(errs_ag, [])
+        assert rec_ag is not None
+        self.assertEqual(rec_ag["metadata"]["token_estimate"]["method"], "bpe_calibrated_v2")
+        ag_tcs = rec_ag["messages"][2]["tool_calls"]
+        self.assertEqual(
+            json.loads(ag_tcs[0]["function"]["arguments"]),
+            {"path": "src/view.ts", "old_string": "const a = 1;", "new_string": "const a = 2;"},
+        )
+        self.assertEqual(
+            json.loads(ag_tcs[1]["function"]["arguments"]),
+            {
+                "path": "src/view.ts",
+                "edits": [
+                    {"old_string": "foo()", "new_string": "bar()"},
+                    {"old_string": "baz()", "new_string": "qux()"},
+                ],
+            },
+        )
+        edit_schema_props = rec_ag["tools"][0]["function"]["parameters"]["properties"]
+        self.assertIn("edits", edit_schema_props)
+
+        # 3. Fix 1 & Fix 2: Single mammoth turn with dense code/symbols splits into windows where 100% end on `assistant`
+        #    (never `tool`), pass `validate_record`, carry `- Latest tool result:`, and obey budget even unsplit
+        dense_code = ("const map = { k1: [1, 2, 3], k2: 'a/b/c' }; // dense symbols\n") * 260
+        mammoth_steps: list[dict] = [{"role": "user", "content": "Refactor 6 modules and run tests"}]
+        for s_idx in range(6):
+            cid = f"st_{s_idx}"
+            mammoth_steps.append({
+                "role": "assistant",
+                "reasoning_content": f"Step {s_idx}: inspecting and updating module {s_idx}.",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps({"path": f"src/m{s_idx}.ts", "content": dense_code}),
+                        },
+                    }
+                ],
+            })
+            mammoth_steps.append({
+                "role": "tool",
+                "tool_call_id": cid,
+                "content": f"Exit code: 0\nWrote src/m{s_idx}.ts ({len(dense_code)} bytes)\n" + dense_code[:2400],
+            })
+        # Also test trailing unfollowed `tool` message at the very end of raw transcript
+        mammoth_steps.append({
+            "role": "assistant",
+            "reasoning_content": "Running final test check.",
+            "content": "",
+            "tool_calls": [{"id": "st_final", "type": "function", "function": {"name": "bash", "arguments": '{"command":"npm test"}'}}],
+        })
+        mammoth_steps.append({"role": "tool", "tool_call_id": "st_final", "content": "Exit code: 0\nAll 6 suites pass"})
+
+        mammoth_session = {
+            "id": "codex:mammoth-1",
+            "agent": "codex",
+            "raw_session_id": "mammoth-1",
+            "project": "repo-mammoth",
+            "primary_model": "gpt-5.6-codex",
+            "has_verification": True,
+            "outcome": "success",
+            "effective_score": 5,
+            "messages": mammoth_steps,
+        }
+
+        # Verify `validate_record` explicitly rejects records ending on `role == "tool"`
+        bad_tail_rec = {
+            "schema_version": "opencode-sft/v2",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"ls"}'}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "bash", "description": "sh", "parameters": {"type": "object", "properties": {}}}}],
+        }
+        self.assertIn("must_end_on_assistant", validate_record(bad_tail_rec))
+
+        # 4. Fix 3 & Fix 4: False-positive guard on `Exit code: 0` & `read_file` with `"error"` vs real `Exit code: 1`,
+        #    plus LLaMA-Factory causal `<think>` BEFORE `function_call`
+        codex_mixed_session = {
+            "id": "codex:pref-clean-and-err",
+            "agent": "codex",
+            "raw_session_id": "pref-clean-and-err",
+            "project": "repo-errors",
+            "primary_model": "gpt-5.6-codex",
+            "has_verification": True,
+            "outcome": "success",
+            "effective_score": 5,
+            "messages": [
+                {"role": "user", "content": "Inspect error_handler.py and run unit tests"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "First read error_handler.py.",
+                    "content": "",
+                    "tool_calls": [{"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"error_handler.py"}'}}],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "r1",
+                    "content": 'File "error_handler.py"\nclass DomainError(Exception):\n    """warning and error wrapper"""\n    raise ValueError("sample")\n',
+                },
+                {
+                    "role": "assistant",
+                    "reasoning_content": "List directory via bash.",
+                    "content": "",
+                    "tool_calls": [{"id": "b_ok", "type": "function", "function": {"name": "bash", "arguments": '{"command":"ls -la"}'}}],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "b_ok",
+                    "content": "Exit code: 0\nWall time: 0.2 seconds\nOutput:\nerror_handler.py\ntest_error_handler.py\n",
+                },
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Run wrong pytest target.",
+                    "content": "",
+                    "tool_calls": [{"id": "b_fail", "type": "function", "function": {"name": "bash", "arguments": '{"command":"pytest missing_test.py"}'}}],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "b_fail",
+                    "content": "Exit code: 1\nWall time: 0.4 seconds\nOutput:\nERROR: file or directory not found: missing_test.py\n",
+                },
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Run test_error_handler.py instead.",
+                    "content": "",
+                    "tool_calls": [{"id": "b_pass", "type": "function", "function": {"name": "bash", "arguments": '{"command":"pytest test_error_handler.py"}'}}],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "b_pass",
+                    "content": "Exit code: 0\nWall time: 0.3 seconds\nOutput:\n3 passed in 0.04s\n",
+                },
+                {"role": "assistant", "reasoning_content": "All tests green.", "content": "Verified error_handler.py passes all 3 tests."},
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            base = Path(tmpd)
+
+            # Windowed SFT at 16k: 100% end on assistant, carry Latest tool result handoff, and stay <= 16384 BPE est
+            out_win = base / "sft_win"
+            # Pre-plant stale files to verify cleanup when valid_ratio=0.0 and format='sft'
+            out_win.mkdir(parents=True, exist_ok=True)
+            (out_win / "valid.jsonl").write_text("", encoding="utf-8")
+            (out_win / "test.jsonl").write_text('{"stale":true}\n', encoding="utf-8")
+            (out_win / "dataset_info.json").write_text('{"stale":true}\n', encoding="utf-8")
+
+            rep_win = export_sft_dataset(
+                [mammoth_session],
+                output_dir=out_win,
+                reasoning_mode="inline",
+                student_context=16384,
+                valid_ratio=0.0,
+                test_ratio=0.0,
+                tool_mode="unified",
+                split_long_sessions=True,
+                trust_pre_scrubbed=True,
+            )
+            self.assertGreaterEqual(rep_win["train_records"], 2)
+            self.assertEqual(rep_win["valid_records"], 0)
+            self.assertFalse((out_win / "valid.jsonl").exists())
+            self.assertFalse((out_win / "test.jsonl").exists())
+            self.assertFalse((out_win / "dataset_info.json").exists())
+            self.assertNotIn("valid", rep_win["files"])
+
+            win_rows = [json.loads(l) for l in (out_win / "train.jsonl").read_text("utf-8").splitlines() if l.strip()]
+            for wr in win_rows:
+                self.assertEqual(wr["messages"][-1]["role"], "assistant")
+                self.assertEqual(validate_record(wr), [])
+                bpe_est = estimate_messages_bpe_tokens(wr["messages"], wr["tools"])
+                self.assertLessEqual(bpe_est, 16384)
+                self.assertLessEqual(wr["metadata"]["token_estimate"]["payload_tokens"], 16384)
+            self.assertTrue(any("Latest tool result:" in wr["messages"][1]["content"] for wr in win_rows[1:]))
+
+            # Unsplit SFT (`split_long_sessions=False`): still strictly enforces <= 16384 budget & assistant tail!
+            out_unsplit = base / "sft_unsplit"
+            rep_unsplit = export_sft_dataset(
+                [mammoth_session],
+                output_dir=out_unsplit,
+                reasoning_mode="inline",
+                student_context=16384,
+                valid_ratio=0.0,
+                tool_mode="unified",
+                split_long_sessions=False,
+                trust_pre_scrubbed=True,
+            )
+            self.assertEqual(rep_unsplit["train_records"], 1)
+            self.assertLessEqual(rep_unsplit["estimated_tokens"]["max"], 16384)
+            unsplit_rec = json.loads((out_unsplit / "train.jsonl").read_text("utf-8").splitlines()[0])
+            self.assertEqual(unsplit_rec["messages"][-1]["role"], "assistant")
+            self.assertEqual(validate_record(unsplit_rec), [])
+
+            # Preference & PRM: ONLY `b_fail` (`Exit code: 1`) is treated as failed — NOT `r1` (`read_file`) or `b_ok` (`Exit code: 0`)!
+            out_pref = base / "pref_strict"
+            rep_pref = export_sft_dataset(
+                [codex_mixed_session],
+                output_dir=out_pref,
+                dataset_format="preference",
+                reasoning_mode="inline",
+                tool_mode="unified",
+                valid_ratio=0.0,
+                trust_pre_scrubbed=True,
+            )
+            self.assertEqual(rep_pref["train_records"], 1)
+            only_pair = json.loads((out_pref / "train.jsonl").read_text("utf-8").splitlines()[0])
+            self.assertIn("missing_test.py", only_pair["rejected"])
+            self.assertIn("test_error_handler.py", only_pair["chosen"])
+
+            out_prm = base / "prm_strict"
+            export_sft_dataset(
+                [codex_mixed_session],
+                output_dir=out_prm,
+                dataset_format="prm",
+                reasoning_mode="inline",
+                tool_mode="unified",
+                valid_ratio=0.0,
+                trust_pre_scrubbed=True,
+            )
+            prm_rec = json.loads((out_prm / "train.jsonl").read_text("utf-8").splitlines()[0])
+            # Steps: [read_file -> True, ls (Exit code 0) -> True, pytest missing (Exit code 1) -> False, pytest ok -> True, final summary -> True]
+            self.assertEqual(prm_rec["labels"], [True, True, False, True, True])
+
+            # LLaMA-Factory: `<think>` is emitted BEFORE `function_call`, never after `observation`!
+            out_lf = base / "lf_causal"
+            export_sft_dataset(
+                [codex_mixed_session],
+                output_dir=out_lf,
+                dataset_format="llama_factory",
+                reasoning_mode="inline",
+                tool_mode="unified",
+                valid_ratio=0.0,
+                trust_pre_scrubbed=True,
+            )
+            lf_rec = json.loads((out_lf / "train.jsonl").read_text("utf-8").splitlines()[0])
+            lf_convs = lf_rec["conversations"]
+            self.assertEqual(len(lf_convs) % 2, 0)
+            think_idx = next(i for i, t in enumerate(lf_convs) if "First read error_handler.py." in t["value"])
+            fc_idx = next(i for i, t in enumerate(lf_convs) if t["from"] == "function_call" and "error_handler.py" in t["value"])
+            obs_idx = next(i for i, t in enumerate(lf_convs) if t["from"] == "observation" and "DomainError" in t["value"])
+            self.assertLess(think_idx, fc_idx)
+            self.assertLess(fc_idx, obs_idx)
+            ds_info = json.loads((out_lf / "dataset_info.json").read_text("utf-8"))
+            self.assertIn("lf_causal_train", ds_info)
+            self.assertNotIn("lf_causal_valid", ds_info)
+
+            # 5. Server streaming GET + HEAD `/api/exports/<id>/download`, 400 checks, and shared-dir delete guard
+            train_bytes = (out_win / "train.jsonl").read_bytes()
+            runs_db = {
+                10: {"id": 10, "name": "sft_win_old", "output_dir": str(out_win), "report": rep_win, "train_records": len(win_rows), "valid_records": 0},
+                11: {"id": 11, "name": "sft_win_new", "output_dir": str(out_win), "report": rep_win, "train_records": len(win_rows), "valid_records": 0},
+            }
+
+            class _StreamStore:
+                seen_state = {"seen_version": "", "seen_remote_version": ""}
+
+                def get_seen_version(self) -> Dict[str, str]:
+                    return dict(self.seen_state)
+
+                def set_seen_version(self, version: str, remote_version: str = "") -> Dict[str, str]:
+                    if version:
+                        self.seen_state["seen_version"] = version
+                    if remote_version:
+                        self.seen_state["seen_remote_version"] = remote_version
+                    return dict(self.seen_state)
+
+                def get_export_run(self, rid: int) -> Any:
+                    return runs_db.get(rid)
+
+                def delete_export_run(self, rid: int) -> Any:
+                    popped = runs_db.pop(rid, None)
+                    if not popped:
+                        return None
+                    rem = sum(1 for r in runs_db.values() if r.get("output_dir") == popped.get("output_dir"))
+                    return {**popped, "shared_dir_remaining": rem}
+
+            class _NoBind(DualProtocolHTTPServer):
+                def server_bind(self) -> None:
+                    self.server_name = "localhost"
+                    self.server_port = 8430
+
+                def server_activate(self) -> None:
+                    pass
+
+            def _raw_req(req_bytes: bytes) -> bytes:
+                c, s = socket.socketpair()
+                th = threading.Thread(target=srv2.process_request_thread, args=(s, ("127.0.0.1", 52100)))
+                th.start()
+                c.sendall(req_bytes)
+                buf = b""
+                while True:
+                    chunk = c.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                c.close()
+                th.join(timeout=5)
+                return buf
+
+            h_cls2 = create_handler(_StreamStore())  # type: ignore[arg-type]
+            h_cls2.log_message = lambda self, fmt, *a: None  # type: ignore[assignment]
+            srv2 = _NoBind(("127.0.0.1", 8430), h_cls2, ssl_context=None)
+            try:
+                # Invalid run ID & invalid file key -> 400
+                r_bad_id = _raw_req(b"GET /api/exports/notanid/download?file=train HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                self.assertIn(b"HTTP/1.0 400", r_bad_id[:20].replace(b"HTTP/1.1", b"HTTP/1.0"))
+                r_bad_file = _raw_req(b"GET /api/exports/11/download?file=bogus HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                self.assertIn(b"400", r_bad_file.splitlines()[0])
+
+                # HEAD download -> 200, exact Content-Length, empty body
+                r_head = _raw_req(b"HEAD /api/exports/11/download?file=train HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                head_hdrs, head_body = r_head.split(b"\r\n\r\n", 1)
+                self.assertIn(b"200", head_hdrs.splitlines()[0])
+                self.assertIn(f"Content-Length: {len(train_bytes)}".encode(), head_hdrs)
+                self.assertEqual(head_body, b"")
+
+                # Streaming GET download -> exact byte match
+                r_get = _raw_req(b"GET /api/exports/11/download?file=train HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                _, get_body = r_get.split(b"\r\n\r\n", 1)
+                self.assertEqual(get_body, train_bytes)
+
+                # Deleting run #10 when run #11 still shares `out_win` MUST NOT delete `out_win` on disk!
+                del_b = b'{"delete_files": true}'
+                r_del10 = _raw_req(
+                    b"POST /api/exports/10/delete HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(del_b)).encode()
+                    + b"\r\nConnection: close\r\n\r\n"
+                    + del_b
+                )
+                d10 = json.loads(r_del10.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+                self.assertTrue(d10["ok"])
+                self.assertFalse(d10["files_deleted"])
+                self.assertTrue((out_win / "train.jsonl").is_file())
+
+                # Verify once-per-version server-side What's New seen persistence (`POST /api/version/seen` -> `GET /api/version`)
+                seen_b = b'{"version": "1.8.1"}'
+                r_seen = _raw_req(
+                    b"POST /api/version/seen HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(seen_b)).encode()
+                    + b"\r\nConnection: close\r\n\r\n"
+                    + seen_b
+                )
+                d_seen = json.loads(r_seen.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+                self.assertTrue(d_seen["ok"])
+                self.assertEqual(d_seen["seen_version"], "1.8.1")
+
+                r_ver = _raw_req(b"GET /api/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                d_ver = json.loads(r_ver.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+                self.assertEqual(d_ver["seen_version"], "1.8.1")
+            finally:
+                srv2.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

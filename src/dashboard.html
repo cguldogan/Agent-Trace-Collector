@@ -1425,6 +1425,8 @@
         </div>
         <h3 style="margin-top:18px">Top Tools Captured</h3>
         <div id="topToolsBox" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+        <h3 style="margin-top:18px">Auto-Discovered Tech Stacks <span style="font-weight:400;font-size:11.5px;color:var(--muted)">(click to slice in Builder)</span></h3>
+        <div id="topTechStacksBox" style="display:flex;flex-wrap:wrap;gap:6px"></div>
       </div>
     </div>
     <div class="card">
@@ -1475,6 +1477,7 @@
         <option value="non_coding">non_coding (Excluded from SFT)</option>
         <option value="other">other</option>
       </select>
+      <select id="fTechStack" onchange="loadSessions(0)"><option value="all">All Tech Stacks</option></select>
       <label class="chk"><input type="checkbox" id="fFrontierOnly" onchange="loadSessions(0)" /> Frontier Only <span class="tip" tabindex="0" data-tip="Hide local/quantized student runs (GLM, EXL3, 4-bit, LiteLLM) so you inspect only frontier teacher trajectories.">?</span></label>
       <label class="chk"><input type="checkbox" id="fSub" onchange="loadSessions(0)" /> Include Subagents <span class="tip" tabindex="0" data-tip="Show child subagent transcripts alongside main user sessions.">?</span></label>
       <label class="chk"><input type="checkbox" id="fVerif" onchange="loadSessions(0)" /> Verified Only <span class="tip" tabindex="0" data-tip="Only sessions where tests/builds/linters ran and passed.">?</span></label>
@@ -1559,6 +1562,15 @@
             <option value="config">config</option>
             <option value="other">other</option>
           </select>
+        </div>
+        <div class="field">
+          <label>Tech Stack(s) / Project Scope <span class="tip" tabindex="0" data-tip="Open to ALL tech stacks by default for generalist models. Pick any auto-discovered stack or type comma-separated stacks/project keywords (e.g. 'python, mlx', 'swift', 'rust, go', 'godot', 'dotnet, react') to build a specialized or blended dataset.">?</span></label>
+          <div style="display:flex;gap:6px">
+            <select id="exTechStackPick" style="flex:0 1 155px;min-width:120px" onchange="onPickBuilderTechStack(this)">
+              <option value="">All Tech Stacks</option>
+            </select>
+            <input type="text" id="exTechStack" style="flex:1 1 0;min-width:0" placeholder="All stacks (or e.g. python, swift, mlx, rust…)" oninput="syncTechStackPickFromInput(); previewExportCount(160)" />
+          </div>
         </div>
         <div class="field">
           <label>Teacher Model Prefix(es) <span class="tip" tabindex="0" data-tip="Optional comma-separated teacher prefixes (e.g. 'claude-opus, claude-sonnet, gpt-5, gpt-6'). Leave blank with 'Frontier Teachers Only' checked to include all frontier teachers automatically.">?</span></label>
@@ -1820,7 +1832,7 @@
       <div class="drawer-controls">
         <div class="ei-split-tabs" id="eiSplitTabs">
           <button type="button" class="ei-split-btn active" data-split="train" onclick="switchExportInspectorSplit('train')">train.jsonl</button>
-          <button type="button" class="ei-split-btn" data-split="valid" onclick="switchExportInspectorSplit('valid')">valid.jsonl</button>
+          <button type="button" class="ei-split-btn" id="eiValidSplitBtn" data-split="valid" onclick="switchExportInspectorSplit('valid')">valid.jsonl</button>
           <button type="button" class="ei-split-btn hidden" id="eiTestSplitBtn" data-split="test" onclick="switchExportInspectorSplit('test')">test.jsonl</button>
         </div>
         <button type="button" id="eiViewModeBtn" class="active" onclick="toggleExportInspectorViewMode()" title="Switch between Formatted view and Raw JSONL">Formatted</button>
@@ -2151,6 +2163,18 @@ async function loadStats() {
   [...new Set((data.by_model || []).map(m => m.model))].forEach(m => {
     if (![...fModel.options].some(o => o.value === m)) fModel.add(new Option(m, m));
   });
+  const fTechStack = document.getElementById('fTechStack');
+  const exTechStackPick = document.getElementById('exTechStackPick');
+  (data.top_tech_tags || []).forEach(st => {
+    const tag = String(st.tag || '').trim();
+    if (!tag) return;
+    if (fTechStack && ![...fTechStack.options].some(o => o.value === tag)) {
+      fTechStack.add(new Option(`${tag} (${fmtNum(st.session_count)})`, tag));
+    }
+    if (exTechStackPick && ![...exTechStackPick.options].some(o => o.value === tag)) {
+      exTechStackPick.add(new Option(`${tag} (${fmtNum(st.clean_high_score != null ? st.clean_high_score : st.session_count)})`, tag));
+    }
+  });
 
   // Score distribution
   const totTop = Math.max(1, Number(t.top_level_sessions || 1));
@@ -2166,6 +2190,14 @@ async function loadStats() {
   document.getElementById('topToolsBox').innerHTML = (data.top_tools || []).map(x =>
     `<span class="pill mono" style="font-size:11px">${esc(x.tool_name)} <span style="color:var(--muted)">${fmtNum(x.session_count)}</span></span>`
   ).join('');
+
+  // Auto-discovered tech stacks
+  const techStacksBox = document.getElementById('topTechStacksBox');
+  if (techStacksBox) {
+    techStacksBox.innerHTML = (data.top_tech_tags || []).map(x =>
+      `<span class="pill mono" style="font-size:11px;cursor:pointer" title="Click to add '${esc(x.tag)}' to Dataset Builder Tech Stack filter (${fmtNum(x.clean_high_score || 0)} clean ≥4★ sessions)" onclick="jumpToBuilderTechStack('${escJsSingle(x.tag)}')">${esc(x.tag)} <span style="color:var(--green)">${fmtNum(x.clean_high_score != null ? x.clean_high_score : x.session_count)}</span><span style="color:var(--muted)">/${fmtNum(x.session_count)}</span></span>`
+    ).join('') || '<span style="font-size:12px;color:var(--muted)">Indexing stacks…</span>';
+  }
 
   // Models table
   document.querySelector('#modelTable tbody').innerHTML = (data.by_model || []).map(m => `
@@ -2198,10 +2230,15 @@ async function loadStats() {
         `</div>`;
     }
     const filesMissing = e.files_on_disk === false;
+    const hasValidLink = typeof e.valid_on_disk === 'boolean'
+      ? e.valid_on_disk
+      : (typeof e.files_on_disk === 'object' && e.files_on_disk !== null
+          ? Boolean(e.files_on_disk.valid)
+          : Boolean((rep.files || {}).valid || Number(e.valid_records || 0) > 0));
     const dlLinksHtml = filesMissing
       ? `<span class="badge b-rescued" title="JSONL files were moved or deleted from ./exports/, report metadata preserved in PostgreSQL">Report Only</span>`
       : `<a href="/api/exports/${e.id}/download?file=train" style="color:var(--accent);margin-right:8px">train.jsonl</a>` +
-        `<a href="/api/exports/${e.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>` +
+        `${hasValidLink ? `<a href="/api/exports/${e.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>` : ''}` +
         `${(rep.files || {}).test ? `<a href="/api/exports/${e.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}` +
         `${(rep.files || {}).dataset_info ? `<a href="/api/exports/${e.id}/download?file=dataset_info" style="color:var(--purple);margin-right:8px">dataset_info.json</a>` : ''}` +
         `<a href="/api/exports/${e.id}/download?file=report" style="color:var(--muted);margin-right:8px">report</a>`;
@@ -2237,6 +2274,50 @@ async function loadStats() {
 
 function jumpToBuilderModel(model) {
   document.getElementById('exModelPrefix').value = model;
+  switchTab('builder', document.querySelectorAll('.tab')[2]);
+}
+
+function onPickBuilderTechStack(sel) {
+  const inp = document.getElementById('exTechStack');
+  if (!inp) return;
+  const picked = (sel.value || '').trim();
+  if (!picked) {
+    inp.value = '';
+  } else {
+    const existing = inp.value.split(',').map(s => s.trim()).filter(Boolean);
+    if (!existing.map(x => x.toLowerCase()).includes(picked.toLowerCase())) {
+      existing.push(picked);
+    }
+    inp.value = existing.join(', ');
+  }
+  previewExportCount();
+}
+
+function syncTechStackPickFromInput() {
+  const inp = document.getElementById('exTechStack');
+  const sel = document.getElementById('exTechStackPick');
+  if (!inp || !sel) return;
+  const val = inp.value.trim();
+  if (!val) {
+    sel.value = '';
+  } else if ([...sel.options].some(o => o.value === val)) {
+    sel.value = val;
+  }
+}
+
+function jumpToBuilderTechStack(tag) {
+  const inp = document.getElementById('exTechStack');
+  const sel = document.getElementById('exTechStackPick');
+  if (inp) {
+    const existing = inp.value.split(',').map(s => s.trim()).filter(Boolean);
+    if (!existing.map(x => x.toLowerCase()).includes(String(tag).toLowerCase())) {
+      existing.push(tag);
+    }
+    inp.value = existing.join(', ');
+  }
+  if (sel && [...sel.options].some(o => o.value === tag) && inp && inp.value.trim() === tag) {
+    sel.value = tag;
+  }
   switchTab('builder', document.querySelectorAll('.tab')[2]);
 }
 
@@ -2307,8 +2388,9 @@ async function loadSessions(offset) {
     offset: currentOffset,
     agent: document.getElementById('fAgent').value,
     model: document.getElementById('fModel').value,
-    min_score: document.getElementById('fScore').value,
+    min_score: document.getElementById('exScore') ? document.getElementById('exScore').value : document.getElementById('fScore').value,
     task_type: document.getElementById('fTaskType').value,
+    tech_stack: document.getElementById('fTechStack') ? document.getElementById('fTechStack').value : 'all',
     q: document.getElementById('fQuery').value.trim(),
     include_subagents: document.getElementById('fSub').checked ? '1' : '0',
     exclude_local_models: document.getElementById('fFrontierOnly').checked ? '1' : '0',
@@ -4500,9 +4582,11 @@ let exportPreviewTimer = null;
 let exportPreviewController = null;
 
 function getBuilderFilters() {
+  const techStackRaw = (document.getElementById('exTechStack') ? document.getElementById('exTechStack').value : '').trim();
   return {
     agent: document.getElementById('exAgent').value,
     task_type: document.getElementById('exTaskType').value,
+    tech_stack: techStackRaw || undefined,
     model_prefix: document.getElementById('exModelPrefix').value.trim(),
     min_score: Number(document.getElementById('exMinScore').value),
     min_tool_calls: Number(document.getElementById('exMinTools').value || 0),
@@ -4533,6 +4617,7 @@ async function runExportPreviewFetch() {
     offset: 0,
     agent: f.agent,
     task_type: f.task_type,
+    tech_stack: f.tech_stack || '',
     model_prefix: f.model_prefix,
     min_score: f.min_score,
     min_tool_calls: f.min_tool_calls,
@@ -4703,6 +4788,7 @@ async function runExport() {
     if (!r.ok) throw new Error(d.error || 'Export failed');
     const rep = d.report || {};
     const run = d.export_run || {};
+    const hasValid = Boolean((rep.files || {}).valid || Number(rep.valid_records || 0) > 0);
     const hasTest = Boolean((rep.files || {}).test);
     const hasDsInfo = Boolean((rep.files || {}).dataset_info);
     const estTok = rep.estimated_tokens || {};
@@ -4743,15 +4829,14 @@ async function runExport() {
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
           Download:
           <a href="/api/exports/${run.id}/download?file=train" style="color:var(--accent);margin:0 8px">train.jsonl</a>
-          <a href="/api/exports/${run.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>
+          ${hasValid ? `<a href="/api/exports/${run.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>` : ''}
           ${hasTest ? `<a href="/api/exports/${run.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}
           ${hasDsInfo ? `<a href="/api/exports/${run.id}/download?file=dataset_info" style="color:var(--purple);margin-right:8px">dataset_info.json</a>` : ''}
           <a href="/api/exports/${run.id}/download?file=report" style="color:var(--accent)">report.json</a>
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:4px">1. Pull dataset onto a remote NVIDIA CUDA / DGX or Mac node (via LAN / Tailscale):</div>
         <pre>mkdir -p ./data/${esc(run.name)} &amp;&amp; \\
-curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=train" -o ./data/${esc(run.name)}/train.jsonl &amp;&amp; \\
-curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=valid" -o ./data/${esc(run.name)}/valid.jsonl${hasTest ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=test" -o ./data/${esc(run.name)}/test.jsonl` : ''}${hasDsInfo ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=dataset_info" -o ./data/${esc(run.name)}/dataset_info.json` : ''}</pre>
+curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=train" -o ./data/${esc(run.name)}/train.jsonl${hasValid ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=valid" -o ./data/${esc(run.name)}/valid.jsonl` : ''}${hasTest ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=test" -o ./data/${esc(run.name)}/test.jsonl` : ''}${hasDsInfo ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=dataset_info" -o ./data/${esc(run.name)}/dataset_info.json` : ''}</pre>
         <div style="font-size:12px;color:var(--muted);margin:6px 0 4px">2. Ready-to-run Training Commands (<code>mlx-lm-lora</code> &amp; NVIDIA CUDA TRL / Unsloth):</div>
         <pre>${renderModeTrainingSnippets(rep.dataset_format || 'sft', run.name, rep.student_context)}</pre>
       </div>
@@ -4986,6 +5071,7 @@ function renderExportInspectorSummaryHtml(data) {
   });
 
   // File download & disk status pills
+  const fmt = rep.dataset_format || opts.dataset_format || 'sft';
   const fileOrder = ['train', 'valid', 'test', 'dataset_info', 'report'];
   const fileLabels = {
     train: 'train.jsonl',
@@ -5003,6 +5089,14 @@ function renderExportInspectorSummaryHtml(data) {
         `<span class="fmt-kv-v" style="color:var(--muted)">${fmtBytes(st.size_bytes)}</span>` +
       `</a>`;
     }
+    const expected = (
+      fk === 'train' ||
+      fk === 'report' ||
+      (fk === 'valid' && Number(validCnt) > 0) ||
+      (fk === 'test' && Number(testCnt) > 0) ||
+      (fk === 'dataset_info' && fmt === 'llama_factory')
+    );
+    if (!expected) return '';
     return `<span class="fmt-kv-pill" style="opacity:0.55" title="${escHtml(fileLabels[fk])} not found on disk">` +
       `<span style="color:var(--muted)">${escHtml(fileLabels[fk])} (missing)</span>` +
     `</span>`;
@@ -5310,6 +5404,13 @@ function renderExportInspectorBody(data) {
   document.getElementById('eiMeta').innerHTML =
     `Created <span class="mono">${escHtml(createdStr || '—')}</span> • tools=<span class="mono">${escHtml(rep.tool_mode || opts.tool_mode || 'native')}</span> • reasoning=<span class="mono">${escHtml(rep.reasoning_mode || opts.reasoning_mode || 'drop')}</span>`;
 
+  const hasValid = Boolean(
+    (rep.valid_records && Number(rep.valid_records) > 0) ||
+    (filesStatus.valid && filesStatus.valid.exists) ||
+    ((rep.files || {}).valid)
+  );
+  const validBtn = document.getElementById('eiValidSplitBtn');
+  if (validBtn) validBtn.classList.toggle('hidden', !hasValid);
   const hasTest = Boolean(
     (rep.test_records && Number(rep.test_records) > 0) ||
     (filesStatus.test && filesStatus.test.exists) ||
@@ -5317,6 +5418,9 @@ function renderExportInspectorBody(data) {
   );
   const testBtn = document.getElementById('eiTestSplitBtn');
   if (testBtn) testBtn.classList.toggle('hidden', !hasTest);
+  if (activeExportSplit === 'valid' && !hasValid) {
+    activeExportSplit = 'train';
+  }
   updateExportInspectorControls();
 
   const splitTotalMap = {
@@ -5379,17 +5483,76 @@ function wnTagClass(tag) {
   return 'b-claude';
 }
 
+function readSeenCookie(name) {
+  try {
+    const m = (document.cookie || '').match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
+    return m ? decodeURIComponent(m[1]) : '';
+  } catch (_e) {
+    return '';
+  }
+}
+
+function cmpSemverStr(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map(x => parseInt(x, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map(x => parseInt(x, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  return 0;
+}
+
+function getEffectiveSeenVersion() {
+  let lsV = '';
+  try { lsV = localStorage.getItem('atc_seen_version') || ''; } catch (_e) {}
+  const ckV = readSeenCookie('atc_seen_version');
+  const dbV = (versionPayloadCache && versionPayloadCache.seen_version) ? String(versionPayloadCache.seen_version) : '';
+  let best = '';
+  [lsV, ckV, dbV].forEach(v => {
+    if (v && (!best || cmpSemverStr(v, best) > 0)) best = v;
+  });
+  return best;
+}
+
+function hasSeenCurrentVersion(curVer) {
+  const seenV = getEffectiveSeenVersion();
+  return Boolean(seenV && cmpSemverStr(seenV, curVer) >= 0);
+}
+
+function persistVersionSeen(ver, remVer) {
+  const cleanV = String(ver || '').trim();
+  const cleanR = String(remVer || '').trim();
+  if (!cleanV) return;
+  try {
+    localStorage.setItem('atc_seen_version', cleanV);
+    if (cleanR) localStorage.setItem('atc_seen_remote_version', cleanR);
+  } catch (_e) {}
+  try {
+    document.cookie = `atc_seen_version=${encodeURIComponent(cleanV)}; max-age=31536000; path=/; SameSite=Lax`;
+  } catch (_e) {}
+  if (versionPayloadCache) {
+    versionPayloadCache.seen_version = cleanV;
+    if (cleanR) versionPayloadCache.seen_remote_version = cleanR;
+  }
+  fetch('/api/version/seen', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ version: cleanV, remote_version: cleanR }),
+  }).catch(() => {});
+}
+
 function updateWhatsNewHeaderBadge() {
   const btn = document.getElementById('whatsNewHeaderBtn');
   if (!btn || !versionPayloadCache) return;
   const curV = versionPayloadCache.version || '1.0.0';
-  let seenV = '';
-  try { seenV = localStorage.getItem('atc_seen_version') || ''; } catch (_e) {}
+  const alreadySeen = hasSeenCurrentVersion(curV);
   if (versionPayloadCache.update_available) {
     btn.className = 'ver-btn has-update';
     btn.innerHTML = `<span class="pulse-dot"></span>v${esc(curV)} → v${esc(versionPayloadCache.latest_version)}!`;
     btn.title = `New version v${versionPayloadCache.latest_version} is available on GitHub — click for details & upgrade command`;
-  } else if (seenV !== curV) {
+  } else if (!alreadySeen) {
     btn.className = 'ver-btn';
     btn.innerHTML = `<span class="pulse-dot"></span>v${esc(curV)} • What's New`;
     btn.title = `Updated to v${curV} — click to see what's new`;
@@ -5400,16 +5563,15 @@ function updateWhatsNewHeaderBadge() {
   }
 }
 
-function renderWhatsNewModal() {
+function renderWhatsNewModal(priorSeenOverride) {
   if (!versionPayloadCache) return;
   const d = versionPayloadCache;
-  let seenV = '';
-  try { seenV = localStorage.getItem('atc_seen_version') || ''; } catch (_e) {}
+  const seenV = priorSeenOverride !== undefined ? priorSeenOverride : getEffectiveSeenVersion();
   document.getElementById('wnCurrentVerBadge').textContent = 'v' + (d.version || '1.0.0');
   const sub = document.getElementById('wnSubTitle');
   if (d.update_available) {
     sub.innerHTML = `<span style="color:var(--green);font-weight:600">Update v${esc(d.latest_version)} is available on GitHub</span> (this instance is running v${esc(d.version)})`;
-  } else if (seenV && seenV !== d.version) {
+  } else if (seenV && cmpSemverStr(seenV, d.version) < 0) {
     sub.innerHTML = `<span style="color:var(--purple);font-weight:600">Updated from v${esc(seenV)} to v${esc(d.version)}</span> — here is what changed`;
   } else {
     sub.innerHTML = `Running latest local build${d.released_at ? ' (' + esc(d.released_at) + ')' : ''}${d.repo_url ? ` • <a href="${esc(d.repo_url)}" target="_blank" rel="noopener" style="color:var(--accent)">GitHub Repository</a>` : ''}`;
@@ -5462,7 +5624,7 @@ function renderWhatsNewModal() {
   const rels = d.releases || [];
   html += rels.map((rel, idx) => {
     const isCur = idx === 0;
-    const isUnseenNew = seenV !== d.version && isCur;
+    const isUnseenNew = (!seenV || cmpSemverStr(seenV, d.version) < 0) && isCur;
     const pill = isCur
       ? `<span class="badge ${isUnseenNew ? 'b-processing' : 'b-claude'}">${isUnseenNew ? 'NEW RELEASE' : 'CURRENT'}</span>`
       : '';
@@ -5472,20 +5634,18 @@ function renderWhatsNewModal() {
   document.getElementById('whatsNewBody').innerHTML = html || '<div style="color:var(--muted)">No release notes found.</div>';
 }
 
-function openWhatsNewModal() {
-  renderWhatsNewModal();
+function openWhatsNewModal(priorSeenOverride) {
+  renderWhatsNewModal(priorSeenOverride);
   document.getElementById('whatsNewBackdrop').classList.remove('hidden');
 }
 
 function dismissWhatsNew() {
   document.getElementById('whatsNewBackdrop').classList.add('hidden');
   if (versionPayloadCache) {
-    try {
-      localStorage.setItem('atc_seen_version', String(versionPayloadCache.version || ''));
-      if (versionPayloadCache.update_available && versionPayloadCache.latest_version) {
-        localStorage.setItem('atc_seen_remote_version', String(versionPayloadCache.latest_version));
-      }
-    } catch (_e) {}
+    persistVersionSeen(
+      versionPayloadCache.version || '',
+      versionPayloadCache.update_available ? (versionPayloadCache.latest_version || '') : ''
+    );
     updateWhatsNewHeaderBadge();
   }
 }
@@ -5517,21 +5677,24 @@ async function checkRemoteUpdatesNow(btn) {
     const r = await fetch('/api/version?check_remote=1');
     if (!r.ok) return;
     versionPayloadCache = await r.json();
-    updateWhatsNewHeaderBadge();
-    let seenLocal = '';
-    let seenRemote = '';
-    try {
-      seenLocal = localStorage.getItem('atc_seen_version') || '';
-      seenRemote = localStorage.getItem('atc_seen_remote_version') || '';
-    } catch (_e) {}
-    const shouldAutoOpenForLocalUpgrade = seenLocal !== String(versionPayloadCache.version || '');
-    const shouldAutoOpenForNewRemote = Boolean(
-      versionPayloadCache.update_available &&
-      versionPayloadCache.latest_version &&
-      seenRemote !== String(versionPayloadCache.latest_version)
-    );
-    if (shouldAutoOpenForLocalUpgrade || shouldAutoOpenForNewRemote) {
-      openWhatsNewModal();
+    const curVer = String(versionPayloadCache.version || '');
+    const priorSeen = getEffectiveSeenVersion();
+    const alreadySeen = hasSeenCurrentVersion(curVer);
+    if (!alreadySeen && curVer) {
+      // Show ONCE per local version — persist immediately across localStorage, cookie, and Postgres
+      // so reloads, HTTP<->HTTPS switches, or opening on another device/tab never re-pop the same version.
+      openWhatsNewModal(priorSeen);
+      persistVersionSeen(
+        curVer,
+        versionPayloadCache.update_available ? (versionPayloadCache.latest_version || '') : ''
+      );
+      updateWhatsNewHeaderBadge();
+    } else {
+      // Sync localStorage/cookie if DB already marked this version seen on another origin/device
+      if (alreadySeen && curVer) {
+        try { localStorage.setItem('atc_seen_version', curVer); } catch (_e) {}
+      }
+      updateWhatsNewHeaderBadge();
     }
   } catch (_e) {}
 })();

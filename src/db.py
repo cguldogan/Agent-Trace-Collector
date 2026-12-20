@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -40,6 +41,95 @@ def is_local_student_model(model_name: str) -> bool:
         return True
     substrs = ("glm", "-exl3", "-4bit", "-8bit", "-gguf", "-mlx", "-awq", "35b", "27b", "14b", "7b", "8b")
     return any(sub in low for sub in substrs)
+
+
+_TECH_TAG_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("python", re.compile(r"(?i)(?:\.py\b|\bpyproject\.toml\b|\bpytest\b|\bpython3?\s+|\buv\s+(?:pip|run)\b|\bfastapi\b)")),
+    ("mlx", re.compile(r"(?i)(?:\bmlx\b|\bmlx[_-]lm\b|\bmlx[_-]vlm\b|\bcoreml\b)")),
+    ("pytorch", re.compile(r"(?i)(?:\bimport\s+torch\b|\btorch\.nn\b|\btransformers\b|\bvllm\b)")),
+    ("swift", re.compile(r"(?i)(?:\.swift\b|\bPackage\.swift\b|\.xcodeproj\b|\bxcodebuild\b|\bswift\s+(?:build|test|package)\b|\bswiftui\b)")),
+    ("android-kotlin", re.compile(r"(?i)(?:\.kts?\b|\bbuild\.gradle\b|\bgradlew\b|\bjetpack\s+compose\b|\bandroidmanifest\.xml\b)")),
+    ("java", re.compile(r"(?i)(?:\.java\b|\bpom\.xml\b|\bmvn\s+(?:test|package|compile)\b|\bspring\s*boot\b)")),
+    ("dotnet", re.compile(r"(?i)(?:\.(?:cs|csproj|sln|fs|razor)\b|\bdotnet\s+(?:build|test|run|restore)\b|\bxunit\b|\baspnet|\befcore\b)")),
+    ("react", re.compile(r"(?i)(?:\.tsx\b|\.jsx\b|\breact\b|\bnextjs\b|\bnext\.config)")),
+    ("typescript", re.compile(r"(?i)(?:\.tsx?\b|\btsconfig\.json\b|\btsc\b|\bvitest\b)")),
+    ("javascript", re.compile(r"(?i)(?:\.(?:mjs|cjs)\b|\bpackage\.json\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|install)\b|\bvite\b|\bplaywright\b)")),
+    ("web-html-css", re.compile(r"(?i)(?:\.(?:html|css|vue|svelte)\b|\btailwind)")),
+    ("rust", re.compile(r"(?i)(?:\.rs\b|\bCargo\.toml\b|\bcargo\s+(?:build|test|check|clippy)\b)")),
+    ("go", re.compile(r"(?i)(?:\bgo\.mod\b|\bgo\s+(?:build|test|run)\b|\.go\b)")),
+    ("cpp-c", re.compile(r"(?i)(?:\.(?:cpp|cc|cxx|hpp|mm)\b|\bCMakeLists\.txt\b|\bcmake\b)")),
+    ("godot", re.compile(r"(?i)(?:\.gd\b|\.tscn\b|\bproject\.godot\b|\bgodot\b)")),
+    ("blender-3d", re.compile(r"(?i)(?:\bmcp__blender\b|\bbpy\.|\bblender\b)")),
+    ("unity", re.compile(r"(?i)(?:\bUnityEngine\b|\.unity\b|\bMonoBehaviour\b)")),
+    ("flutter-dart", re.compile(r"(?i)(?:\.dart\b|\bpubspec\.yaml\b|\bflutter\s+(?:test|build|run)\b)")),
+    ("ruby", re.compile(r"(?i)(?:\.rb\b|\bGemfile\b|\bbundle\s+exec\b|\brspec\b)")),
+    ("php", re.compile(r"(?i)(?:\.php\b|\bcomposer\.json\b|\bphpunit\b|\blaravel\b)")),
+    ("elixir", re.compile(r"(?i)(?:\.exs?\b|\bmix\.exs\b|\bmix\s+test\b)")),
+    ("zig", re.compile(r"(?i)(?:\.zig\b|\bzig\s+(?:build|test)\b)")),
+    ("lua", re.compile(r"(?i)(?:\.lua\b|\bluajit\b)")),
+    ("shaders-gpu", re.compile(r"(?i)(?:\.(?:metal|wgsl|glsl|hlsl|cu)\b|\bnvcc\b)")),
+    ("terraform-iac", re.compile(r"(?i)(?:\.tf\b|\bterraform\s+(?:plan|apply|init)\b)")),
+    ("docker-devops", re.compile(r"(?i)(?:\bDockerfile\b|\bdocker[- ]compose\b|\.github/workflows\b|\bkubectl\b)")),
+    ("sql-db", re.compile(r"(?i)(?:\bpostgresql\b|\bpsycopg\b|\bsqlite3?\b|\.sql\b)")),
+)
+
+_DYNAMIC_EXT_TO_TAG: Dict[str, str] = {
+    "scala": "scala",
+    "clj": "clojure",
+    "hs": "haskell",
+    "jl": "julia",
+    "sol": "solidity",
+    "astro": "astro",
+    "svelte": "svelte",
+    "vue": "vue",
+    "r": "r-lang",
+    "nim": "nim",
+    "ocaml": "ocaml",
+    "ml": "ocaml",
+}
+_TOOL_PATH_EXT_RE = re.compile(r"\.([a-zA-Z][a-zA-Z0-9]{0,9})(?:[\"'\s,}]|$)")
+
+
+def detect_tech_tags(
+    messages: Sequence[Dict[str, Any]],
+    *,
+    project: str = "",
+    title: str = "",
+    cwd: str = "",
+    topic: str = "",
+) -> List[str]:
+    """Open-ended, stack-agnostic detector that tags trajectories across any programming language,
+    framework, or file extension observed in metadata and tool calls."""
+    chunks: List[str] = [str(project or ""), str(title or ""), str(cwd or ""), str(topic or "")]
+    dyn_tags: Set[str] = set()
+    for m in (messages or ())[:120]:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and c:
+            chunks.append(c[:1800])
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
+                args = fn.get("arguments")
+                if isinstance(args, str) and args:
+                    snip = args[:1000]
+                    chunks.append(snip)
+                    for ext_m in _TOOL_PATH_EXT_RE.finditer(snip):
+                        mapped = _DYNAMIC_EXT_TO_TAG.get(ext_m.group(1).lower())
+                        if mapped:
+                            dyn_tags.add(mapped)
+    blob = "\n".join(x for x in chunks if x)
+    found: List[str] = []
+    if blob:
+        for tag, rx in _TECH_TAG_PATTERNS:
+            if rx.search(blob):
+                found.append(tag)
+    for dt in sorted(dyn_tags):
+        if dt not in found:
+            found.append(dt)
+    return found
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS worker_config (
@@ -157,6 +247,8 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_type TEXT;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS difficulty TEXT;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS llm_pii_clean BOOLEAN;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS llm_pii_findings JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS tech_tags JSONB;
+CREATE INDEX IF NOT EXISTS idx_sessions_tech_tags_gin ON sessions USING GIN (tech_tags);
 ALTER TABLE worker_heartbeats ADD COLUMN IF NOT EXISTS active_items JSONB NOT NULL DEFAULT '[]'::jsonb;
 """
 
@@ -244,6 +336,40 @@ class PostgresTraceStore:
                     (self._Jsonb(default_llm_config()),),
                 )
             conn.commit()
+
+    def backfill_missing_tech_tags(self, batch_size: int = 120) -> int:
+        """One-time idempotent backfill of `sessions.tech_tags` for rows ingested before `tech_tags` existed."""
+        updated = 0
+        Jsonb = self._Jsonb
+        while True:
+            with self.connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, project, title, cwd, judge->>'topic' AS topic, messages
+                    FROM sessions
+                    WHERE tech_tags IS NULL
+                    LIMIT %s
+                    """,
+                    (int(batch_size),),
+                ).fetchall()
+                if not rows:
+                    break
+                with conn.cursor() as cur:
+                    for r in rows:
+                        tags = detect_tech_tags(
+                            r.get("messages") or [],
+                            project=str(r.get("project") or ""),
+                            title=str(r.get("title") or ""),
+                            cwd=str(r.get("cwd") or ""),
+                            topic=str(r.get("topic") or ""),
+                        )
+                        cur.execute(
+                            "UPDATE sessions SET tech_tags = %s WHERE id = %s",
+                            (Jsonb(tags), r["id"]),
+                        )
+                        updated += 1
+                conn.commit()
+        return updated
 
     def get_llm_config(self, mask_secret: bool = False, conn: Any = None) -> Dict[str, Any]:
         cfg = default_llm_config()
@@ -343,6 +469,43 @@ class PostgresTraceStore:
             conn.commit()
         return clamped
 
+    def get_seen_version(self) -> Dict[str, str]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM worker_config WHERE key = 'ui_seen_version'"
+            ).fetchone()
+        val = row["value"] if (row and isinstance(row.get("value"), dict)) else {}
+        return {
+            "seen_version": str(val.get("version") or ""),
+            "seen_remote_version": str(val.get("remote_version") or ""),
+        }
+
+    def set_seen_version(self, version: str, remote_version: str = "") -> Dict[str, str]:
+        clean_v = str(version or "").strip()[:32]
+        clean_r = str(remote_version or "").strip()[:32]
+        with self.connect() as conn:
+            prev = conn.execute(
+                "SELECT value FROM worker_config WHERE key = 'ui_seen_version'"
+            ).fetchone()
+            prev_val = prev["value"] if (prev and isinstance(prev.get("value"), dict)) else {}
+            merged = {
+                "version": clean_v or str(prev_val.get("version") or ""),
+                "remote_version": clean_r or str(prev_val.get("remote_version") or ""),
+            }
+            conn.execute(
+                """
+                INSERT INTO worker_config (key, value, updated_at)
+                VALUES ('ui_seen_version', %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                """,
+                (self._Jsonb(merged),),
+            )
+            conn.commit()
+        return {
+            "seen_version": merged["version"],
+            "seen_remote_version": merged["remote_version"],
+        }
+
     def notify_wake(self, reason: str = "manual_scan") -> None:
         with self.connect(autocommit=True) as conn:
             conn.execute("SELECT pg_notify('trace_scan_wake', %s)", (reason,))
@@ -393,7 +556,7 @@ class PostgresTraceStore:
                                 has_thinking, has_verification, outcome, heuristic_score,
                                 privacy_quarantine, privacy_risk, judge,
                                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                                estimated_sft_tokens, tools_used, tool_definitions, messages, metadata
+                                estimated_sft_tokens, tools_used, tool_definitions, tech_tags, messages, metadata
                             ) VALUES (
                                 %(id)s, %(agent)s, %(raw_session_id)s, %(parent_session_id)s, %(is_subagent)s,
                                 %(source_key)s, FALSE, NULL,
@@ -404,7 +567,7 @@ class PostgresTraceStore:
                                 %(has_thinking)s, %(has_verification)s, %(outcome)s, %(heuristic_score)s,
                                 %(privacy_quarantine)s, %(privacy_risk)s, %(judge)s,
                                 %(input_tokens)s, %(output_tokens)s, %(cache_read_tokens)s, %(cache_write_tokens)s,
-                                %(estimated_sft_tokens)s, %(tools_used)s, %(tool_definitions)s, %(messages)s, %(metadata)s
+                                %(estimated_sft_tokens)s, %(tools_used)s, %(tool_definitions)s, %(tech_tags)s, %(messages)s, %(metadata)s
                             )
                             ON CONFLICT (id) DO UPDATE SET
                                 source_key = COALESCE(EXCLUDED.source_key, sessions.source_key),
@@ -426,6 +589,7 @@ class PostgresTraceStore:
                                 messages = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)))) THEN EXCLUDED.messages ELSE sessions.messages END,
                                 tool_definitions = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tool_definitions ELSE sessions.tool_definitions END,
                                 tools_used = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tools_used ELSE sessions.tools_used END,
+                                tech_tags = CASE WHEN sessions.tech_tags IS NULL OR (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.tech_tags ELSE sessions.tech_tags END,
                                 metadata = CASE
                                     WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32) OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE) OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)))) THEN
                                         CASE
@@ -519,6 +683,14 @@ class PostgresTraceStore:
                                 "estimated_sft_tokens": s.estimated_sft_tokens,
                                 "tools_used": Jsonb(s.tools_used),
                                 "tool_definitions": Jsonb(s.tool_definitions),
+                                "tech_tags": Jsonb(
+                                    detect_tech_tags(
+                                        s.messages,
+                                        project=s.project,
+                                        title=s.title,
+                                        cwd=s.cwd,
+                                    )
+                                ),
                                 "messages": Jsonb(s.messages),
                                 "metadata": Jsonb(s.metadata),
                             },
@@ -780,14 +952,33 @@ class PostgresTraceStore:
             clauses.append("tools_used @> %s::jsonb")
             params.append(json.dumps([str(tool)]))
 
+        raw_stacks = filters.get("tech_tags")
+        if raw_stacks is None or raw_stacks == "" or raw_stacks == []:
+            raw_stacks = filters.get("tech_stack")
+        stack_tokens: List[str] = []
+        if isinstance(raw_stacks, (list, tuple, set)):
+            stack_tokens = [str(s).strip().lower() for s in raw_stacks if str(s).strip() and str(s).strip().lower() != "all"]
+        elif isinstance(raw_stacks, str) and raw_stacks.strip():
+            stack_tokens = [s.strip().lower() for s in raw_stacks.split(",") if s.strip() and s.strip().lower() != "all"]
+        if stack_tokens:
+            # Match ANY listed auto-discovered tech_tags via GIN (`?|`), OR fallback substring match on project/title/topic
+            # so arbitrary custom stacks, frameworks, or project names not in the preset list also work seamlessly.
+            or_stack_clauses: List[str] = ["COALESCE(tech_tags, '[]'::jsonb) ?| %s::text[]"]
+            params.append(stack_tokens)
+            for tok in stack_tokens:
+                like_tok = f"%{tok}%"
+                or_stack_clauses.append("(project ILIKE %s OR title ILIKE %s OR COALESCE(judge->>'topic', '') ILIKE %s)")
+                params.extend([like_tok, like_tok, like_tok])
+            clauses.append(f"({' OR '.join(or_stack_clauses)})")
+
         q = str(filters.get("q") or "").strip()
         if q:
             clauses.append(
                 "(to_tsvector('english', coalesce(title, '') || ' ' || coalesce(project, '')) @@ plainto_tsquery('english', %s) "
-                "OR title ILIKE %s OR project ILIKE %s OR primary_model ILIKE %s)"
+                "OR title ILIKE %s OR project ILIKE %s OR primary_model ILIKE %s OR COALESCE(judge->>'topic', '') ILIKE %s)"
             )
             like = f"%{q}%"
-            params.extend([q, like, like, like])
+            params.extend([q, like, like, like, like])
 
         return " AND ".join(clauses), params
 
@@ -813,7 +1004,8 @@ class PostgresTraceStore:
                     judged_by_model, task_type, difficulty, llm_pii_clean, llm_pii_findings,
                     privacy_quarantine, privacy_approved, privacy_risk, judge,
                     input_tokens, output_tokens, cache_read_tokens, estimated_sft_tokens,
-                    tools_used, metadata->'privacy' AS privacy_audit,
+                    tools_used, COALESCE(tech_tags, '[]'::jsonb) AS tech_tags,
+                    metadata->'privacy' AS privacy_audit,
                     COALESCE((metadata->>'judge_skipped')::boolean, FALSE) AS judge_skipped
                 FROM sessions
                 WHERE {where_sql}
@@ -853,6 +1045,7 @@ class PostgresTraceStore:
                     has_verification, outcome, heuristic_score, llm_score, effective_score,
                     task_type, difficulty,
                     privacy_quarantine, privacy_approved,
+                    COALESCE(tech_tags, '[]'::jsonb) AS tech_tags,
                     tool_definitions, messages, metadata
                 FROM sessions
                 WHERE {where_sql}
@@ -1448,6 +1641,12 @@ class PostgresTraceStore:
                 "DELETE FROM export_runs WHERE id = %s RETURNING *",
                 (int(run_id),),
             ).fetchone()
+            if row and row.get("output_dir"):
+                rem = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM export_runs WHERE output_dir = %s",
+                    (row["output_dir"],),
+                ).fetchone()
+                row = {**row, "shared_dir_remaining": int((rem or {}).get("cnt") or 0)}
             conn.commit()
             return row
 
@@ -1524,6 +1723,19 @@ class PostgresTraceStore:
                 GROUP BY tool_name
                 ORDER BY session_count DESC
                 LIMIT 20
+                """
+            ).fetchall()
+
+            top_tech_tags = conn.execute(
+                """
+                SELECT
+                    tag,
+                    COUNT(*) AS session_count,
+                    COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS clean_high_score
+                FROM sessions, jsonb_array_elements_text(COALESCE(tech_tags, '[]'::jsonb)) AS tag
+                GROUP BY tag
+                ORDER BY session_count DESC
+                LIMIT 32
                 """
             ).fetchall()
 
@@ -1606,6 +1818,7 @@ class PostgresTraceStore:
             "by_score": by_score,
             "by_task_type": by_task,
             "top_tools": top_tools,
+            "top_tech_tags": top_tech_tags,
             "worker": worker,
             "worker_queue": worker_queue,
             "scan_interval_sec": scan_interval,

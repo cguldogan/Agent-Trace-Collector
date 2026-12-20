@@ -358,6 +358,15 @@ def _query_to_filters(qs: Dict[str, Any]) -> Dict[str, Any]:
             filters["task_type"] = raw_tt
     if first("tool"):
         filters["tool"] = first("tool")
+    raw_stack_vals = qs.get("tech_tags") or []
+    if raw_stack_vals:
+        st_list = [s.strip().lower() for v in raw_stack_vals for s in str(v).split(",") if s.strip() and s.strip().lower() != "all"]
+        if st_list:
+            filters["tech_tags"] = st_list
+    elif first("tech_stack"):
+        raw_st = str(first("tech_stack")).strip()
+        if raw_st and raw_st.lower() != "all":
+            filters["tech_stack"] = raw_st
     if first("min_tool_calls") not in (None, ""):
         filters["min_tool_calls"] = int(first("min_tool_calls"))
     if first("q"):
@@ -417,10 +426,51 @@ def create_handler(store: PostgresTraceStore):
             for hk, hv in headers.items():
                 self.send_header(hk, hv)
             self.end_headers()
-            self.wfile.write(body)
+            if not getattr(self, "_head_only", False):
+                self.wfile.write(body)
+
+        def _stream_file(
+            self,
+            fpath: Path,
+            content_type: str,
+            extra_headers: Optional[Dict[str, str]] = None,
+            head_only: bool = False,
+        ) -> None:
+            headers = dict(extra_headers) if extra_headers else {}
+            send_body = not (head_only or getattr(self, "_head_only", False))
+            if not send_body:
+                st = fpath.stat()
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(st.st_size))
+                self.send_header("Cache-Control", "no-store")
+                for hk, hv in headers.items():
+                    self.send_header(hk, hv)
+                self.end_headers()
+                return
+            with fpath.open("rb") as fh:
+                st = os.fstat(fh.fileno())
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(st.st_size))
+                self.send_header("Cache-Control", "no-store")
+                for hk, hv in headers.items():
+                    self.send_header(hk, hv)
+                self.end_headers()
+                try:
+                    shutil.copyfileobj(fh, self.wfile, length=262144)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         def _send_json(self, code: int, payload: Any) -> None:
             self._send(code, _to_json_bytes(payload), "application/json; charset=utf-8")
+
+        def do_HEAD(self) -> None:
+            self._head_only = True
+            try:
+                self.do_GET()
+            finally:
+                self._head_only = False
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -456,7 +506,14 @@ def create_handler(store: PostgresTraceStore):
                 if path == "/api/version":
                     chk_rem = _parse_bool((qs.get("check_remote") or ["0"])[0], False)
                     frc_rem = _parse_bool((qs.get("force") or ["0"])[0], False)
-                    self._send_json(200, build_version_payload(check_remote=chk_rem, force_remote=frc_rem))
+                    ver_payload = build_version_payload(check_remote=chk_rem, force_remote=frc_rem)
+                    get_seen_fn = getattr(store, "get_seen_version", None)
+                    if callable(get_seen_fn):
+                        try:
+                            ver_payload.update(get_seen_fn())
+                        except Exception:
+                            pass
+                    self._send_json(200, ver_payload)
                     return
 
                 if path == "/api/ssl/status":
@@ -491,6 +548,7 @@ def create_handler(store: PostgresTraceStore):
                         if isinstance(exp_item, dict):
                             out_d = str(exp_item.get("output_dir") or "").strip()
                             exp_item["files_on_disk"] = bool(out_d and (Path(out_d) / "train.jsonl").is_file())
+                            exp_item["valid_on_disk"] = bool(out_d and (Path(out_d) / "valid.jsonl").is_file())
                     with sync_lock:
                         has_sync = bool(sync_active_map)
                     if has_sync and isinstance(stats.get("worker"), dict) and stats["worker"].get("mode") == "idle":
@@ -636,12 +694,11 @@ def create_handler(store: PostgresTraceStore):
 
                 if path.startswith("/api/exports/") and path.endswith("/download"):
                     parts = path.strip("/").split("/")
-                    run_id = int(parts[2])
-                    which = (qs.get("file") or ["train"])[0]
-                    run = store.get_export_run(run_id)
-                    if not run:
-                        self._send_json(404, {"error": "export run not found"})
+                    if len(parts) != 4 or not parts[2].isdigit():
+                        self._send_json(400, {"error": "invalid export run id"})
                         return
+                    run_id = int(parts[2])
+                    which = (qs.get("file") or ["train"])[0].strip().lower()
                     fname_map = {
                         "train": "train.jsonl",
                         "valid": "valid.jsonl",
@@ -649,18 +706,29 @@ def create_handler(store: PostgresTraceStore):
                         "dataset_info": "dataset_info.json",
                         "report": "report.json",
                     }
-                    fname = fname_map.get(which, "train.jsonl")
-                    fpath = Path(run["output_dir"]) / fname
-                    if not fpath.is_file():
+                    if which not in fname_map:
+                        self._send_json(400, {"error": f"invalid export file key: {which}"})
+                        return
+                    run = store.get_export_run(run_id)
+                    if not run:
+                        self._send_json(404, {"error": "export run not found"})
+                        return
+                    fname = fname_map[which]
+                    out_dir_str = str(run.get("output_dir") or "").strip()
+                    if not out_dir_str:
                         self._send_json(404, {"error": f"{fname} not found on disk"})
                         return
-                    data = fpath.read_bytes()
+                    base_dir = Path(out_dir_str).resolve()
+                    fpath = (base_dir / fname).resolve()
+                    if not fpath.is_relative_to(base_dir) or not fpath.is_file():
+                        self._send_json(404, {"error": f"{fname} not found on disk"})
+                        return
                     dl_name = f"{run['name']}-{fname}"
-                    self._send(
-                        200,
-                        data,
+                    self._stream_file(
+                        fpath,
                         "application/octet-stream",
                         {"Content-Disposition": f'attachment; filename="{dl_name}"'},
+                        head_only=getattr(self, "_head_only", False),
                     )
                     return
 
@@ -700,6 +768,18 @@ def create_handler(store: PostgresTraceStore):
                     interval = int(body.get("scan_interval_sec") or 3600)
                     saved = store.set_scan_interval(interval)
                     self._send_json(200, {"ok": True, "scan_interval_sec": saved})
+                    return
+
+                if path == "/api/version/seen":
+                    ver_str = str(body.get("version") or "").strip()
+                    rem_str = str(body.get("remote_version") or "").strip()
+                    set_seen_fn = getattr(store, "set_seen_version", None)
+                    saved_seen = (
+                        set_seen_fn(ver_str, rem_str)
+                        if callable(set_seen_fn)
+                        else {"seen_version": ver_str, "seen_remote_version": rem_str}
+                    )
+                    self._send_json(200, {"ok": True, **saved_seen})
                     return
 
                 if path == "/api/llm/config":
@@ -862,15 +942,21 @@ def create_handler(store: PostgresTraceStore):
                     if not deleted:
                         self._send_json(404, {"error": "export run not found"})
                         return
-                    if bool(body.get("delete_files", True)) and deleted.get("output_dir"):
+                    files_deleted = False
+                    if (
+                        bool(body.get("delete_files", True))
+                        and deleted.get("output_dir")
+                        and int(deleted.get("shared_dir_remaining") or 0) == 0
+                    ):
                         try:
                             target_dir = Path(str(deleted["output_dir"])).resolve()
                             exports_root = EXPORTS_DIR.resolve()
                             if target_dir.is_relative_to(exports_root) and target_dir != exports_root and target_dir.exists():
                                 shutil.rmtree(target_dir, ignore_errors=True)
+                                files_deleted = not target_dir.exists()
                         except Exception as rm_exc:
                             log.warning("Failed to delete export directory for run %s: %s", run_id, rm_exc)
-                    self._send_json(200, {"ok": True, "deleted_id": run_id})
+                    self._send_json(200, {"ok": True, "deleted_id": run_id, "files_deleted": files_deleted})
                     return
 
                 if path == "/api/export":
@@ -1068,6 +1154,7 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     store = PostgresTraceStore()
     store.init_schema(default_interval_sec=int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
+    threading.Thread(target=store.backfill_missing_tech_tags, daemon=True, name="tech-tags-backfill").start()
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
     ssl_ctx = ensure_ssl_context(CERTS_DIR)
     server = DualProtocolHTTPServer(("0.0.0.0", PORT), create_handler(store), ssl_context=ssl_ctx)

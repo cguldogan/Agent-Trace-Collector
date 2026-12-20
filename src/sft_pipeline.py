@@ -27,13 +27,15 @@ PORTABLE_SYSTEM_MESSAGE = (
 )
 
 HTML_TAG_RE = re.compile(r"<(?:!DOCTYPE|html|head|body|script|style|svg)\b[\s\S]*?>", re.IGNORECASE)
-DATA_URI_RE = re.compile(r"data:[a-zA-Z0-9.+/-]+;base64,[A-Za-z0-9+/=]{120,}")
+DATA_URI_RE = re.compile(r"data:[a-zA-Z0-9.+/-]+;base64,[A-Za-z0-9+/=\s]{120,}")
+ORPHAN_BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{320,}={0,2}(?![A-Za-z0-9+/=])")
 SVG_BLOCK_RE = re.compile(r"<svg\b[\s\S]*?</svg>", re.IGNORECASE)
 BINARY_NOISE_RE = re.compile(r"[\x00-\x08\x0e-\x1f]{8,}")
 IMPORTANT_LINE_RE = re.compile(
     r"(?i)(?:\berror\b|\bfail(?:ed|ure)?\b|\bexception\b|\btraceback\b|\bwarning\b|^\s*File \"|exit code)"
 )
 THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>\s*")
+THINK_CONTENT_RE = re.compile(r"<think>([\s\S]*?)</think>")
 SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>[\s\S]*?</system-reminder>\s*", re.IGNORECASE)
 TOOLS_USED_SUMMARY_RE = re.compile(r"<tools-used-before-summary>[\s\S]*?</tools-used-before-summary>\s*", re.IGNORECASE)
 PERSISTED_OUTPUT_RE = re.compile(
@@ -46,6 +48,107 @@ CODEX_SCRIPT_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 HARNESS_META_TOOLS = frozenset({"toolsearch", "exitplanmode", "enterplanmode"})
+
+_BPE_PUNCT_CHARS = "{}[]()\"':;,./\\=-+<>|\n\t_*#@$"
+_BPE_DIGIT_CHARS = "0123456789"
+
+_READ_SEARCH_TOOLS = frozenset({
+    "read", "read_file", "view", "view_file", "cat",
+    "grep", "rg", "grep_search", "ripgrep", "search_files",
+    "glob", "find_by_name", "list_files", "ls",
+    "websearch", "web_search", "search_web",
+    "webfetch", "web_fetch", "fetch_url", "read_url_content",
+})
+_READ_TOOL_FAILURE_RE = re.compile(
+    r"(?i)^\s*(?:error\b|enoent\b|eacces\b|file does not exist|path does not exist|"
+    r"no such file or directory|permission denied|failed to (?:read|open|fetch)|"
+    r"invalid regular expression)"
+)
+_EXIT_CODE_ZERO_RE = re.compile(
+    r'(?i)(?:\bexit[_\s-]*code["\s:=]+0\b|\bexited\s+with\s+code\s+0\b)'
+)
+_EXIT_ZERO_TEST_FAILURE_RE = re.compile(
+    r"(?i)(?:Traceback \(most recent call last\):|\b[1-9]\d*\s+failed\b|^FAIL\b|\bAssertionError:|\bBuild FAILED\b)",
+    re.MULTILINE,
+)
+_NONZERO_EXIT_CODE_RE = re.compile(
+    r'(?i)(?:\bexit[_\s-]*code["\s:=]+[1-9]\d*\b|\bexit\s+status\s+[1-9]\d*\b|\bexited\s+with\s+code\s+[1-9]\d*\b)'
+)
+_TOOL_EXEC_FAILURE_RE = re.compile(
+    r"(?i)(?:Traceback \(most recent call last\):|^\s*(?:ERROR:|FAIL:|FAILED\b|error\[E\d+\])|"
+    r"\b[1-9]\d*\s+failed\b|"
+    r"\b(?:SyntaxError|TypeError|ValueError|AttributeError|ImportError|ModuleNotFoundError|"
+    r"NameError|KeyError|IndexError|RuntimeError|AssertionError|CompilationError):|"
+    r"\bCompilation failed\b|\bBuild FAILED\b|\bcommand not found\b|"
+    r"\bNo such file or directory\b|\bPermission denied\b|\bold_string not found\b|\bTarget not found\b)",
+    re.MULTILINE,
+)
+
+
+def estimate_text_bpe_tokens(text: str) -> int:
+    """Fast, zero-regex O(N) Qwen3/BPE-calibrated token estimator for code, JSON, diffs, digits, and prose."""
+    if not text:
+        return 0
+    n = len(text)
+    punct = sum(text.count(ch) for ch in _BPE_PUNCT_CHARS)
+    digits = sum(text.count(ch) for ch in _BPE_DIGIT_CHARS)
+    utf8_extra = len(text.encode("utf-8", errors="ignore")) - n
+    return int(n / 4.0 + punct * 0.44 + digits * 0.78 + utf8_extra * 0.55) + 1
+
+
+def _estimate_msg_bpe_tokens(m: Dict[str, Any]) -> int:
+    """Additive BPE token estimate for a single OpenAI chat message including template framing."""
+    total = 14  # <|im_start|>role\n...<|im_end|>\n
+    content = m.get("content")
+    if isinstance(content, str) and content:
+        total += estimate_text_bpe_tokens(content)
+    rc = m.get("reasoning_content")
+    if isinstance(rc, str) and rc:
+        total += 8 + estimate_text_bpe_tokens(rc)
+    if m.get("role") == "tool":
+        total += 10  # <tool_response>...</tool_response>
+    tcs = m.get("tool_calls")
+    if tcs:
+        for tc in tcs:
+            fn = tc.get("function") or {}
+            fn_name = str(fn.get("name") or "")
+            fn_args = fn.get("arguments")
+            if not isinstance(fn_args, str):
+                fn_args = json.dumps(fn_args, ensure_ascii=False) if fn_args is not None else ""
+            total += 18 + estimate_text_bpe_tokens(fn_name) + estimate_text_bpe_tokens(fn_args)
+    return total
+
+
+def estimate_messages_bpe_tokens(
+    messages: Sequence[Dict[str, Any]],
+    tools: Sequence[Dict[str, Any]] = (),
+) -> int:
+    """Calibrated BPE token estimate for a full OpenAI messages + tools payload including chat-template framing."""
+    total = (220 + estimate_text_bpe_tokens(json.dumps(tools, ensure_ascii=False))) if tools else 16
+    for m in messages:
+        total += _estimate_msg_bpe_tokens(m)
+    return total
+
+
+def _is_tool_call_failed(
+    tool_name: str,
+    call_id: str,
+    outcomes: Dict[str, str],
+    tool_output: str,
+) -> bool:
+    """Strictly determine whether a tool call failed without false-positiving on source code,
+    grep matches, or Codex's `Exit code: 0` headers."""
+    if outcomes.get(call_id) == "error":
+        return True
+    head = (tool_output or "")[:1600]
+    if not head.strip():
+        return False
+    tname = (tool_name or "").strip().lower()
+    if tname in _READ_SEARCH_TOOLS:
+        return bool(_READ_TOOL_FAILURE_RE.search(head))
+    if _EXIT_CODE_ZERO_RE.search(head):
+        return bool(_EXIT_ZERO_TEST_FAILURE_RE.search(head))
+    return bool(_NONZERO_EXIT_CODE_RE.search(head) or _TOOL_EXEC_FAILURE_RE.search(head))
 
 
 def _fast_msg_chars(m: Dict[str, Any]) -> int:
@@ -346,8 +449,8 @@ def sanitize_and_cap_messages(
     stats: Counter,
 ) -> int:
     """Strip data URIs / SVGs / binary noise and apply category-aware output caps.
-    Returns estimated tool output tokens (chars // 4)."""
-    total_tool_chars = 0
+    Returns BPE-calibrated estimated tool output tokens."""
+    total_tool_tokens = 0
     for msg in messages:
         content = msg.get("content")
         if not isinstance(content, str):
@@ -355,6 +458,21 @@ def sanitize_and_cap_messages(
         if "data:" in content:
             content, n = DATA_URI_RE.subn("[DATA_URI_OMITTED]", content)
             stats["data_uris_suppressed"] += n
+        if len(content) >= 320:
+            def _scrub_orphan_b64(match: re.Match[str]) -> str:
+                blob = match.group(0)
+                head = blob[:160]
+                if (
+                    blob.count("/") <= len(blob) // 8
+                    and any(c.isupper() for c in head)
+                    and any(c.islower() for c in head)
+                    and any(c.isdigit() for c in head)
+                ):
+                    stats["data_uris_suppressed"] += 1
+                    return "[BASE64_BLOB_OMITTED]"
+                return blob
+
+            content = ORPHAN_BASE64_RE.sub(_scrub_orphan_b64, content)
         if "<svg" in content.lower():
             content, n = SVG_BLOCK_RE.subn("[SVG_OMITTED]", content)
             stats["svg_blocks_removed"] += n
@@ -370,10 +488,10 @@ def sanitize_and_cap_messages(
             else:
                 cap = limits.standard_output_chars
             content = smart_truncate(content, cap, stats)
-            total_tool_chars += len(content)
+            total_tool_tokens += estimate_text_bpe_tokens(content)
 
         msg["content"] = content
-    return total_tool_chars // 4
+    return total_tool_tokens
 
 
 def infer_json_type(val: Any) -> Dict[str, Any]:
@@ -448,6 +566,17 @@ CANONICAL_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                     "path": {"type": "string", "description": "File path to modify."},
                     "old_string": {"type": "string", "description": "Exact existing text to replace."},
                     "new_string": {"type": "string", "description": "Replacement text."},
+                    "edits": {
+                        "type": "array",
+                        "description": "List of exact search/replace edits to apply.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": {"type": "string"},
+                                "new_string": {"type": "string"},
+                            },
+                        },
+                    },
                     "patch": {"type": "string", "description": "Unified diff / patch string when patching directly."},
                 },
             },
@@ -621,7 +750,7 @@ def _remap_unified_args(canonical_name: str, raw_args: Dict[str, Any]) -> Dict[s
 
     if canonical_name == "edit_file":
         out = {}
-        for k in ("path", "file_path", "filePath", "Path", "file"):
+        for k in ("path", "file_path", "filePath", "Path", "file", "TargetFile"):
             if k in args and args[k] is not None:
                 out["path"] = str(args.pop(k))
                 break
@@ -633,11 +762,53 @@ def _remap_unified_args(canonical_name: str, raw_args: Dict[str, Any]) -> Dict[s
             if k in args and args[k] is not None:
                 out["new_string"] = str(args.pop(k))
                 break
-        for k in ("patch", "patchText", "diff", "input", "raw"):
-            if k in args and args[k] is not None and "old_string" not in out:
-                out["patch"] = str(args.pop(k))
+        raw_edits = None
+        for k in ("edits", "Edits"):
+            if k in args and isinstance(args[k], list):
+                raw_edits = args.pop(k)
                 break
-        args.pop("ArtifactMetadata", None)
+        if raw_edits is not None:
+            norm_edits: List[Dict[str, str]] = []
+            for item in raw_edits:
+                if not isinstance(item, dict):
+                    continue
+                e_old: Optional[str] = None
+                for ok in ("old_string", "old_str", "oldString", "Target"):
+                    if ok in item and item[ok] is not None:
+                        e_old = str(item[ok])
+                        break
+                e_new: Optional[str] = None
+                for nk in ("new_string", "new_str", "newString", "Replacement"):
+                    if nk in item and item[nk] is not None:
+                        e_new = str(item[nk])
+                        break
+                if e_old is not None or e_new is not None:
+                    norm_item: Dict[str, str] = {}
+                    if e_old is not None:
+                        norm_item["old_string"] = e_old
+                    if e_new is not None:
+                        norm_item["new_string"] = e_new
+                    norm_edits.append(norm_item)
+            if len(norm_edits) == 1 and "old_string" not in out:
+                if "old_string" in norm_edits[0]:
+                    out["old_string"] = norm_edits[0]["old_string"]
+                if "new_string" in norm_edits[0]:
+                    out["new_string"] = norm_edits[0]["new_string"]
+            elif norm_edits:
+                out["edits"] = norm_edits
+        patch_from_input = False
+        for k in ("patch", "patchText", "diff", "input", "raw"):
+            if k in args and args[k] is not None and "old_string" not in out and "edits" not in out:
+                out["patch"] = str(args.pop(k))
+                if k == "input":
+                    patch_from_input = True
+                break
+        if patch_from_input and "i" in args:
+            i_val = args.get("i")
+            if isinstance(i_val, (int, bool)) or not i_val or i_val == out.get("patch"):
+                args.pop("i", None)
+        for drop_k in ("ArtifactMetadata", "replace_all", "replace_full"):
+            args.pop(drop_k, None)
         out.update(args)
         return out
 
@@ -844,7 +1015,7 @@ def synthesize_tool_schemas(
 
 
 def apply_reasoning_mode(messages: List[Dict[str, Any]], reasoning_mode: str) -> List[Dict[str, Any]]:
-    """Resolve `reasoning_content` into `drop` | `inline` (<think>) | `field`."""
+    """Resolve `reasoning_content` and inline `<think>` blocks into `drop` | `inline` (<think>) | `field`."""
     resolved: List[Dict[str, Any]] = []
     for raw in messages:
         m = dict(raw)
@@ -853,16 +1024,36 @@ def apply_reasoning_mode(messages: List[Dict[str, Any]], reasoning_mode: str) ->
             resolved.append(m)
             continue
 
-        rc = str(m.pop("reasoning_content", "") or "").strip()
-        content = str(m.get("content") or "")
-        # Strip existing <think> wrapper if any so we don't double-wrap
-        if rc and THINK_BLOCK_RE.search(content):
-            content = THINK_BLOCK_RE.sub("", content).strip()
+        rc_parts: List[str] = []
+        rc_field = str(m.pop("reasoning_content", "") or "").strip()
+        if rc_field:
+            rc_parts.append(rc_field)
 
-        if reasoning_mode == "inline" and rc:
-            content = f"<think>\n{rc}\n</think>\n{content}" if content else f"<think>\n{rc}\n</think>"
-        elif reasoning_mode == "field" and rc:
-            m["reasoning_content"] = rc
+        raw_content = str(m.get("content") or "")
+        if "<think>" in raw_content:
+            for match in THINK_CONTENT_RE.finditer(raw_content):
+                extracted = match.group(1).strip()
+                if extracted and extracted not in rc_parts:
+                    rc_parts.append(extracted)
+            clean_content = THINK_BLOCK_RE.sub("", raw_content).strip()
+        else:
+            clean_content = raw_content
+
+        rc = "\n\n".join(rc_parts).strip()
+
+        if reasoning_mode == "drop":
+            content = clean_content
+        elif reasoning_mode == "inline":
+            if rc:
+                content = f"<think>\n{rc}\n</think>\n{clean_content}" if clean_content else f"<think>\n{rc}\n</think>"
+            else:
+                content = clean_content
+        elif reasoning_mode == "field":
+            content = clean_content
+            if rc:
+                m["reasoning_content"] = rc
+        else:
+            content = clean_content
 
         m["content"] = content
         # Keep assistant message only if it has content, reasoning_content, or tool_calls
@@ -994,11 +1185,20 @@ def prepare_portable_record(
     # Replace/inject concise portable system prompt
     sys_text = (system_prompt or PORTABLE_SYSTEM_MESSAGE).strip()
     messages = [m for m in messages if m.get("role") != "system"]
-    # Trim any trailing unanswered user turn so ChatDataset (--mask-prompt) always ends on assistant/tool resolution
-    while len(messages) > 2 and messages[-1].get("role") == "user":
+    # Trim trailing unanswered user turns AND trailing unfollowed tool outputs so every record ends on assistant
+    while len(messages) > 1 and messages[-1].get("role") in ("user", "tool"):
         messages.pop()
     if not any(m.get("role") == "user" for m in messages) or not any(m.get("role") == "assistant" for m in messages):
         return None, ["missing_user_or_assistant_turns"]
+    # Keep outcomes strictly consistent with tool_calls still present in messages
+    remaining_call_ids = {
+        str(tc.get("id") or "")
+        for m in messages
+        if m.get("role") == "assistant"
+        for tc in (m.get("tool_calls") or [])
+        if tc.get("id")
+    }
+    outcomes = {cid: v for cid, v in outcomes.items() if cid in remaining_call_ids}
     messages.insert(0, {"role": "system", "content": sys_text})
 
     total_tool_tokens = sanitize_and_cap_messages(messages, limits, stats)
@@ -1012,16 +1212,11 @@ def prepare_portable_record(
         f"{session_row.get('agent')}:{session_row.get('raw_session_id')}".encode("utf-8")
     ).hexdigest()
 
-    if fast_preview:
-        payload_chars = _fast_msgs_chars(messages) + len(json.dumps(tools, ensure_ascii=False))
-        safe_project = str(session_row.get("project") or "")[:80]
-    elif trust_pre_scrubbed:
-        payload_chars = len(json.dumps(messages, ensure_ascii=False)) + len(json.dumps(tools, ensure_ascii=False))
+    if fast_preview or trust_pre_scrubbed:
         safe_project = str(session_row.get("project") or "")[:80]
     else:
-        payload_chars = len(json.dumps(messages, ensure_ascii=False)) + len(json.dumps(tools, ensure_ascii=False))
         safe_project = fw.scrub_text(str(session_row.get("project") or ""))[:80]
-    payload_tokens = payload_chars // 4
+    payload_tokens = estimate_messages_bpe_tokens(messages, tools)
 
     record = {
         "schema_version": PORTABLE_SCHEMA_VERSION,
@@ -1043,7 +1238,7 @@ def prepare_portable_record(
             "has_verification": bool(session_row.get("has_verification")),
             "total_tool_tokens": total_tool_tokens,
             "token_estimate": {
-                "method": "characters_div_4",
+                "method": "bpe_calibrated_v2",
                 "payload_tokens": payload_tokens,
                 "tool_tokens": total_tool_tokens,
             },
@@ -1102,57 +1297,205 @@ def _strip_think_for_summary(text: str) -> str:
     return cleaned[:340]
 
 
+def _truncate_assistant_text(text: str, budget: int, stats: Optional[Counter] = None) -> str:
+    """Truncate assistant text/reasoning while keeping any `<think>` block properly closed."""
+    if len(text) <= budget:
+        return text
+    res = _strict_smart_truncate(text, budget, stats)
+    if "<think>" in res and "</think>" not in res:
+        res = res[: max(0, budget - 9)] + "\n</think>"
+    return res
+
+
+def _summarize_tool_observations(tool_msgs: Sequence[Dict[str, Any]], max_chars: int = 600) -> str:
+    """Build a compact whitespace-normalized summary of popped trailing tool observations."""
+    parts: List[str] = []
+    for tm in tool_msgs:
+        txt = re.sub(r"\s+", " ", str(tm.get("content") or "")).strip()
+        if txt:
+            parts.append(txt)
+    if not parts:
+        return ""
+    joined = " | ".join(parts)
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 3].rstrip() + "..."
+    return joined
+
+
 def _tighten_window_messages_to_budget(
     full_msgs: List[Dict[str, Any]],
-    tools_json_len: int,
+    w_tools: Sequence[Dict[str, Any]],
     student_context: int,
     stats: Optional[Counter] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
-    """Proportionally tighten `tool` (and then `user`) contents so `payload_chars // 4 <= student_context`."""
-    max_payload_chars = student_context * 4
+    """Proportionally tighten `tool`, then `user`, then non-final `assistant` text/reasoning
+    so `estimate_messages_bpe_tokens(msgs, w_tools) <= student_context`."""
     msgs = list(full_msgs)
-    payload_chars = len(json.dumps(msgs, ensure_ascii=False)) + tools_json_len
-    if payload_chars // 4 <= student_context:
-        return msgs, payload_chars
+    cur_tokens = estimate_messages_bpe_tokens(msgs, w_tools)
+    if cur_tokens <= student_context:
+        return msgs, cur_tokens
 
-    def _tighten_role(target_role: str, floor_chars: int) -> None:
-        nonlocal msgs, payload_chars
-        if payload_chars // 4 <= student_context:
+    def _tighten_field(target_role: str, field: str, floor_chars: int, skip_final: bool = False) -> None:
+        nonlocal msgs, cur_tokens
+        if cur_tokens <= student_context:
             return
-        idxs = [
-            i for i, m in enumerate(msgs)
-            if m.get("role") == target_role and len(str(m.get("content") or "")) > floor_chars
-        ]
-        if not idxs:
-            return
-        reducible = sum(len(str(msgs[i].get("content") or "")) - floor_chars for i in idxs)
-        if reducible <= 0:
-            return
-        excess = int((payload_chars - (max_payload_chars - 128)) * 1.12)
-        if excess >= reducible:
-            for i in idxs:
-                c = str(msgs[i].get("content") or "")
-                msgs[i] = {**msgs[i], "content": _strict_smart_truncate(c, floor_chars, stats)}
-        else:
-            cut_ratio = excess / reducible
-            for i in idxs:
-                c = str(msgs[i].get("content") or "")
-                extra = len(c) - floor_chars
-                new_budget = max(floor_chars, len(c) - max(1, int(extra * cut_ratio)))
-                if new_budget < len(c):
-                    msgs[i] = {**msgs[i], "content": _strict_smart_truncate(c, new_budget, stats)}
-        payload_chars = len(json.dumps(msgs, ensure_ascii=False)) + tools_json_len
-        if payload_chars // 4 > student_context:
-            for i in idxs:
-                c = str(msgs[i].get("content") or "")
-                if len(c) > floor_chars:
-                    msgs[i] = {**msgs[i], "content": _strict_smart_truncate(c, floor_chars, stats)}
-            payload_chars = len(json.dumps(msgs, ensure_ascii=False)) + tools_json_len
+        last_idx = len(msgs) - 1
+        for _pass in range(2):
+            if cur_tokens <= student_context:
+                return
+            idxs = [
+                i for i, m in enumerate(msgs)
+                if m.get("role") == target_role
+                and (not skip_final or i < last_idx)
+                and len(str(m.get(field) or "")) > floor_chars
+            ]
+            if not idxs:
+                return
+            reducible = sum(len(str(msgs[i].get(field) or "")) - floor_chars for i in idxs)
+            if reducible <= 0:
+                return
+            excess_tokens = cur_tokens - student_context
+            # Convert BPE token excess to character reduction (~3.2 chars/token + buffer)
+            excess_chars = int((excess_tokens + 64) * 3.3)
+            trunc_fn = _truncate_assistant_text if target_role == "assistant" and field == "content" else _strict_smart_truncate
+            if excess_chars >= reducible or _pass == 1:
+                for i in idxs:
+                    c = str(msgs[i].get(field) or "")
+                    if len(c) > floor_chars:
+                        msgs[i] = {**msgs[i], field: trunc_fn(c, floor_chars, stats)}
+            else:
+                cut_ratio = excess_chars / reducible
+                for i in idxs:
+                    c = str(msgs[i].get(field) or "")
+                    extra = len(c) - floor_chars
+                    new_budget = max(floor_chars, len(c) - max(1, int(extra * cut_ratio)))
+                    if new_budget < len(c):
+                        msgs[i] = {**msgs[i], field: trunc_fn(c, new_budget, stats)}
+            cur_tokens = estimate_messages_bpe_tokens(msgs, w_tools)
 
-    _tighten_role("tool", 320)
-    if payload_chars // 4 > student_context:
-        _tighten_role("user", 320)
-    return msgs, payload_chars
+    _tighten_field("tool", "content", 240)
+    if cur_tokens > student_context:
+        _tighten_field("user", "content", 240)
+    if cur_tokens > student_context:
+        _tighten_field("assistant", "reasoning_content", 240, skip_final=True)
+    if cur_tokens > student_context:
+        _tighten_field("assistant", "content", 240, skip_final=True)
+    return msgs, cur_tokens
+
+
+def _enforce_unsplit_context_budget(
+    record: Dict[str, Any],
+    session_row: Dict[str, Any],
+    student_context: int,
+    tool_mode: str = "native",
+    stats: Optional[Counter] = None,
+) -> Optional[Dict[str, Any]]:
+    """Ensure a single unsplit record fits `<= student_context` (BPE-calibrated) by tightening contents
+    and, if still oversized, dropping earliest non-initial `[assistant + tools]` steps after the first user turn."""
+    msgs = list(record.get("messages") or [])
+    tools = list(record.get("tools") or [])
+    meta = record.get("metadata") or {}
+    cur_tokens = estimate_messages_bpe_tokens(msgs, tools)
+    if cur_tokens <= student_context:
+        if isinstance(meta.get("token_estimate"), dict):
+            meta["token_estimate"]["method"] = "bpe_calibrated_v2"
+            meta["token_estimate"]["payload_tokens"] = cur_tokens
+        return record
+
+    if len(msgs) < 3 or msgs[0].get("role") != "system":
+        return None
+
+    msgs, cur_tokens = _tighten_window_messages_to_budget(msgs, tools, student_context, stats=stats)
+    w_tools = tools
+
+    if cur_tokens > student_context and len(msgs) > 3:
+        # Preserve system prompt + opening user turn; partition remainder into atomic [user] / [assistant+tools] units
+        first_user_idx = next((i for i in range(1, len(msgs)) if msgs[i].get("role") == "user"), None)
+        if first_user_idx is not None:
+            head_msgs = msgs[: first_user_idx + 1]
+            tail_units: List[List[Dict[str, Any]]] = []
+            i = first_user_idx + 1
+            n = len(msgs)
+            while i < n:
+                r = msgs[i].get("role")
+                if r == "assistant":
+                    st = [msgs[i]]
+                    i += 1
+                    while i < n and msgs[i].get("role") == "tool":
+                        st.append(msgs[i])
+                        i += 1
+                    tail_units.append(st)
+                else:
+                    tail_units.append([msgs[i]])
+                    i += 1
+
+            while len(tail_units) > 1 and cur_tokens > student_context:
+                tail_units.pop(0)
+                cand_msgs = head_msgs + [m for u in tail_units for m in u]
+                w_tools = synthesize_tool_schemas(
+                    cand_msgs,
+                    session_row.get("tool_definitions") or [],
+                    tool_mode=tool_mode,
+                )
+                cur_tokens = estimate_messages_bpe_tokens(cand_msgs, w_tools)
+                if cur_tokens > student_context and cur_tokens <= int(student_context * 1.35):
+                    cand_msgs, cur_tokens = _tighten_window_messages_to_budget(
+                        cand_msgs, w_tools, student_context, stats=stats
+                    )
+                msgs = cand_msgs
+
+            if cur_tokens > student_context:
+                msgs, cur_tokens = _tighten_window_messages_to_budget(msgs, w_tools, student_context, stats=stats)
+
+    while len(msgs) > 2 and msgs[-1].get("role") in ("user", "tool"):
+        msgs.pop()
+    if len(msgs) < 3 or msgs[-1].get("role") != "assistant":
+        return None
+
+    w_tools = synthesize_tool_schemas(
+        msgs,
+        session_row.get("tool_definitions") or [],
+        tool_mode=tool_mode,
+    )
+    cur_tokens = estimate_messages_bpe_tokens(msgs, w_tools)
+    if cur_tokens > student_context:
+        msgs, cur_tokens = _tighten_window_messages_to_budget(msgs, w_tools, student_context, stats=stats)
+    if cur_tokens > student_context:
+        return None
+
+    all_outcomes = dict(meta.get("tool_outcomes") or {})
+    w_outcomes: Dict[str, str] = {}
+    w_tool_tokens = 0
+    for m in msgs[1:]:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                cid = str(tc.get("id") or "")
+                if cid:
+                    w_outcomes[cid] = all_outcomes.get(cid, "completed")
+        elif m.get("role") == "tool":
+            w_tool_tokens += estimate_text_bpe_tokens(str(m.get("content") or ""))
+
+    new_meta = json.loads(json.dumps(meta))
+    new_meta["message_count"] = len(msgs)
+    new_meta["tool_call_count"] = len(w_outcomes)
+    new_meta["tool_success_count"] = sum(1 for v in w_outcomes.values() if v == "completed")
+    new_meta["tool_error_count"] = sum(1 for v in w_outcomes.values() if v == "error")
+    new_meta["tool_outcomes"] = w_outcomes
+    new_meta["total_tool_tokens"] = w_tool_tokens
+    new_meta["token_estimate"] = {
+        "method": "bpe_calibrated_v2",
+        "payload_tokens": cur_tokens,
+        "tool_tokens": w_tool_tokens,
+    }
+    new_rec = {
+        "schema_version": PORTABLE_SCHEMA_VERSION,
+        "messages": msgs,
+        "tools": w_tools,
+        "metadata": new_meta,
+    }
+    if validate_record(new_rec):
+        return None
+    return new_rec
 
 
 def split_record_into_context_windows(
@@ -1166,20 +1509,21 @@ def split_record_into_context_windows(
     """Split an oversized `opencode-sft/v2` record (`payload_tokens > student_context`) into
     self-contained `<= student_context` sub-trajectories aligned on user-turn boundaries
     (and safe assistant+tool step boundaries when a single turn exceeds `student_context`).
+    Every emitted window ends on `role == "assistant"` and satisfies `estimate_messages_bpe_tokens <= student_context`.
     Drops truly indivisible windows that still exceed `student_context` after proportional tightening."""
     meta = record.get("metadata") or {}
-    payload_tokens = int(((meta.get("token_estimate") or {}).get("payload_tokens")) or 0)
+    tok_meta = meta.get("token_estimate") or {}
+    payload_tokens = int(tok_meta.get("payload_tokens") or 0)
     messages = record.get("messages") or []
     base_tools = record.get("tools") or []
 
-    if payload_tokens <= int(student_context * 0.85):
+    if tok_meta.get("method") == "bpe_calibrated_v2" and 0 < payload_tokens <= int(student_context * 0.85):
         return [record]
 
-    tools_chars = len(json.dumps(base_tools, ensure_ascii=False))
-    exact_payload_chars = len(json.dumps(messages, ensure_ascii=False)) + tools_chars
-    exact_payload_tokens = exact_payload_chars // 4
+    exact_payload_tokens = estimate_messages_bpe_tokens(messages, base_tools)
     if exact_payload_tokens <= student_context:
         if isinstance(meta.get("token_estimate"), dict):
+            meta["token_estimate"]["method"] = "bpe_calibrated_v2"
             meta["token_estimate"]["payload_tokens"] = exact_payload_tokens
         return [record]
 
@@ -1189,13 +1533,16 @@ def split_record_into_context_windows(
         return []
 
     sys_msg = messages[0]
-    sys_chars = len(json.dumps(sys_msg, ensure_ascii=False))
-    # Target ~88% of student_context in chars//4 so chat-template special tokens + tool defs fit cleanly
-    min_floor_budget = min(12000, max(2000, int(student_context * 4 * 0.75)))
-    window_char_budget = max(min_floor_budget, int(student_context * 4 * 0.88) - sys_chars - tools_chars)
-    user_char_cap = max(800, int(window_char_budget * 0.55))
-    step_char_budget = max(1200, int(window_char_budget * 0.85))
-    max_turn_body_chars = max(1200, int(student_context * 4 * 0.96) - sys_chars - tools_chars)
+    sys_and_tools_tokens = estimate_messages_bpe_tokens([sys_msg], base_tools)
+    avail_tokens = max(512, student_context - sys_and_tools_tokens)
+    # Code/JSON averages ~2.85–3.1 chars per Qwen3 BPE token; budget conservatively in both chars and BPE tokens
+    min_floor_budget = min(8000, max(1200, int(avail_tokens * 2.2)))
+    window_char_budget = max(min_floor_budget, int(avail_tokens * 2.80))
+    win_tok_budget = max(512, int(avail_tokens * 0.90))
+    user_char_cap = max(800, int(window_char_budget * 0.50))
+    step_char_budget = max(1200, int(window_char_budget * 0.84))
+    step_tok_budget = max(512, int(avail_tokens * 0.84))
+    max_turn_body_chars = max(1200, int(avail_tokens * 2.95))
 
     # 1. Group messages[1:] into atomic units: either a [user] unit or an [assistant + paired tools] step
     units: List[Tuple[str, List[Dict[str, Any]]]] = []
@@ -1259,9 +1606,10 @@ def split_record_into_context_windows(
             tcs = list(asst_msg.get("tool_calls") or [])
             st_cur = [asst_msg] + tool_msgs
             st_chars = _fast_msgs_chars(st_cur)
+            st_toks = sum(_estimate_msg_bpe_tokens(x) for x in st_cur)
 
-            # (a) Parallel tool calls exceeding step_char_budget: proportionally tighten tool outputs first (floor 600)
-            if st_chars > step_char_budget and len(tool_msgs) >= 2 and len(tcs) >= 2:
+            # (a) Parallel tool calls exceeding step budget: proportionally tighten tool outputs first (floor 600)
+            if (st_chars > step_char_budget or st_toks > step_tok_budget) and len(tool_msgs) >= 2 and len(tcs) >= 2:
                 asst_c = _fast_msg_chars(asst_msg)
                 t_overhead = sum(_fast_msg_chars({**tm, "content": ""}) for tm in tool_msgs)
                 avail_t = max(0, step_char_budget - asst_c - t_overhead)
@@ -1279,10 +1627,11 @@ def split_record_into_context_windows(
                     tool_msgs = tightened_tools
                     st_cur = [asst_msg] + tool_msgs
                     st_chars = _fast_msgs_chars(st_cur)
+                    st_toks = sum(_estimate_msg_bpe_tokens(x) for x in st_cur)
 
-            # (b) Still exceeds step_char_budget with >=2 parallel tool calls -> split into sequential paired sub-steps
+            # (b) Still exceeds step budget with >=2 parallel tool calls -> split into sequential paired sub-steps
             sub_steps: List[List[Dict[str, Any]]]
-            if st_chars > step_char_budget and len(tcs) >= 2:
+            if (st_chars > step_char_budget or st_toks > step_tok_budget) and len(tcs) >= 2:
                 tool_by_id = {str(tm.get("tool_call_id") or ""): tm for tm in tool_msgs}
                 paired_items: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
                 for tc in tcs:
@@ -1295,26 +1644,39 @@ def split_record_into_context_windows(
                     asst_head_only = {k: v for k, v in asst_msg.items() if k != "tool_calls"}
                     first_base_c = _fast_msg_chars(asst_head_only) + 20
                     cont_base_c = _fast_msg_chars({"role": "assistant", "content": ""}) + 20
+                    first_base_t = _estimate_msg_bpe_tokens(asst_head_only)
+                    cont_base_t = 14
 
                     batches: List[List[Tuple[Dict[str, Any], Dict[str, Any]]]] = []
                     cur_batch: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
                     cur_b_chars = first_base_c
+                    cur_b_toks = first_base_t
                     for tc, tm in paired_items:
                         fn = tc.get("function") or {}
+                        fn_name = str(fn.get("name") or "")
+                        fn_args = str(fn.get("arguments") or "")
                         pair_c = (
                             48
                             + len(str(tc.get("id") or ""))
-                            + len(str(fn.get("name") or ""))
-                            + len(str(fn.get("arguments") or ""))
+                            + len(fn_name)
+                            + len(fn_args)
                             + _fast_msg_chars(tm)
                         )
-                        if cur_batch and (cur_b_chars + pair_c > step_char_budget):
+                        pair_t = (
+                            18
+                            + estimate_text_bpe_tokens(fn_name)
+                            + estimate_text_bpe_tokens(fn_args)
+                            + _estimate_msg_bpe_tokens(tm)
+                        )
+                        if cur_batch and (cur_b_chars + pair_c > step_char_budget or cur_b_toks + pair_t > step_tok_budget):
                             batches.append(cur_batch)
                             cur_batch = [(tc, tm)]
                             cur_b_chars = cont_base_c + pair_c
+                            cur_b_toks = cont_base_t + pair_t
                         else:
                             cur_batch.append((tc, tm))
                             cur_b_chars += pair_c
+                            cur_b_toks += pair_t
                     if cur_batch:
                         batches.append(cur_batch)
 
@@ -1334,11 +1696,12 @@ def split_record_into_context_windows(
             else:
                 sub_steps = [st_cur]
 
-            # (c) Single-call step tightening (k == 1) so sys + tools + u + step fits 96% of student_context*4
+            # (c) Single-call step tightening (k == 1) so sys + tools + u + step fits budget
             for sub_st in sub_steps:
                 if len(sub_st) == 2 and sub_st[1].get("role") == "tool":
                     sub_c = _fast_msgs_chars(sub_st)
-                    if u_chars_est + sub_c > max_turn_body_chars or sub_c > step_char_budget:
+                    sub_t = sum(_estimate_msg_bpe_tokens(x) for x in sub_st)
+                    if u_chars_est + sub_c > max_turn_body_chars or sub_c > step_char_budget or sub_t > step_tok_budget:
                         allowed_step = min(step_char_budget, max(1200, max_turn_body_chars - u_chars_est))
                         asst_c = _fast_msg_chars(sub_st[0])
                         tm_over = _fast_msg_chars({**sub_st[1], "content": ""})
@@ -1355,6 +1718,7 @@ def split_record_into_context_windows(
         touched_files: Sequence[str],
         last_summary: str,
         is_intra_turn: bool,
+        last_tool_result: str = "",
     ) -> str:
         header = "[Continuation Context]" if is_intra_turn else "[Prior Session Context]"
         lines = [header]
@@ -1366,15 +1730,31 @@ def split_record_into_context_windows(
             lines.append(f"- Workspace files created/updated so far: {files_preview}")
         if last_summary:
             lines.append(f"- Latest status: {last_summary}")
+        if last_tool_result:
+            lines.append(f"- Latest tool result: {last_tool_result}")
         return "\n".join(lines)
+
+    def _trim_window_tail(win_msgs: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], str]:
+        """Pop trailing `tool` (or `user`) messages so every window ends on `role == 'assistant'`,
+        returning `(trimmed_messages, compact_summary_of_popped_tool_results)`."""
+        trimmed = list(win_msgs)
+        popped_tools: List[Dict[str, Any]] = []
+        while len(trimmed) > 1 and trimmed[-1].get("role") in ("user", "tool"):
+            m_pop = trimmed.pop()
+            if m_pop.get("role") == "tool":
+                popped_tools.append(m_pop)
+        popped_tools.reverse()
+        return trimmed, _summarize_tool_observations(popped_tools, max_chars=600)
 
     raw_windows: List[List[Dict[str, Any]]] = []
     cur_win: List[Dict[str, Any]] = []
     cur_chars = 0
+    cur_toks = 0
 
     prior_goals: List[str] = []
     touched_files: List[str] = []
     last_summary = ""
+    last_popped_tool_result = ""
 
     def _record_step_history(step_msgs: Sequence[Dict[str, Any]]) -> None:
         nonlocal last_summary
@@ -1390,11 +1770,13 @@ def split_record_into_context_windows(
         goal_one_line = re.sub(r"\s+", " ", orig_u_text)[:130]
         ep_flat = [u_msg] + [m for st in ep_steps for m in st]
         ep_chars = _fast_msgs_chars(ep_flat)
+        ep_toks = sum(_estimate_msg_bpe_tokens(m) for m in ep_flat)
 
         # Does the whole episode fit into the active window?
-        if cur_win and (cur_chars + ep_chars <= window_char_budget):
+        if cur_win and (cur_chars + ep_chars <= window_char_budget and cur_toks + ep_toks <= win_tok_budget):
             cur_win.extend(ep_flat)
             cur_chars += ep_chars
+            cur_toks += ep_toks
             for st in ep_steps:
                 _record_step_history(st)
             prior_goals.append(goal_one_line)
@@ -1402,24 +1784,37 @@ def split_record_into_context_windows(
 
         # Flush active window before starting a new one
         if cur_win:
-            raw_windows.append(cur_win)
+            trimmed_win, popped_summary = _trim_window_tail(cur_win)
+            raw_windows.append(trimmed_win)
+            last_popped_tool_result = popped_summary
             cur_win = []
             cur_chars = 0
+            cur_toks = 0
 
         # Prepend prior-turn context handoff if this is episode >= 1
-        if ep_idx > 0 and (prior_goals or touched_files or last_summary):
-            handoff = _build_handoff_prefix(prior_goals, touched_files, last_summary, is_intra_turn=False)
+        if ep_idx > 0 and (prior_goals or touched_files or last_summary or last_popped_tool_result):
+            handoff = _build_handoff_prefix(
+                prior_goals,
+                touched_files,
+                last_summary,
+                is_intra_turn=False,
+                last_tool_result=last_popped_tool_result,
+            )
             ep_user_for_win = {"role": "user", "content": f"{handoff}\n\n{orig_u_text}"}
+            last_popped_tool_result = ""
         else:
             ep_user_for_win = u_msg
 
         u_chars = _fast_msg_chars(ep_user_for_win)
+        u_toks = _estimate_msg_bpe_tokens(ep_user_for_win)
         steps_chars = sum(_fast_msgs_chars(st) for st in ep_steps)
+        steps_toks = sum(_estimate_msg_bpe_tokens(m) for st in ep_steps for m in st)
 
         # Whole episode fits in its own fresh window!
-        if u_chars + steps_chars <= window_char_budget:
+        if u_chars + steps_chars <= window_char_budget and u_toks + steps_toks <= win_tok_budget:
             cur_win = [ep_user_for_win] + [m for st in ep_steps for m in st]
             cur_chars = u_chars + steps_chars
+            cur_toks = u_toks + steps_toks
             for st in ep_steps:
                 _record_step_history(st)
             prior_goals.append(goal_one_line)
@@ -1428,33 +1823,46 @@ def split_record_into_context_windows(
         # Oversized single-step episode cannot be split further at step boundary; emit as its own window
         # so Step 3 applies exact proportional tightening or drops it if truly indivisible.
         if len(ep_steps) <= 1:
-            raw_windows.append([ep_user_for_win] + [m for st in ep_steps for m in st])
+            trimmed_win, popped_summary = _trim_window_tail([ep_user_for_win] + [m for st in ep_steps for m in st])
+            raw_windows.append(trimmed_win)
+            last_popped_tool_result = popped_summary
             for st in ep_steps:
                 _record_step_history(st)
             prior_goals.append(goal_one_line)
             continue
 
-        # Single mammoth episode exceeds window_char_budget -> split cleanly across step checkpoints!
+        # Single mammoth episode exceeds window budget -> split cleanly across step checkpoints!
         step_chunks: List[List[List[Dict[str, Any]]]] = []
         active_chunk: List[List[Dict[str, Any]]] = []
         active_c_chars = u_chars
-        cont_overhead = 1400
+        active_c_toks = u_toks
+        cont_overhead = 1800
+        cont_tok_overhead = 650
         for st in ep_steps:
             st_c = _fast_msgs_chars(st)
-            if active_chunk and (active_c_chars + st_c > window_char_budget):
+            st_t = sum(_estimate_msg_bpe_tokens(m) for m in st)
+            if active_chunk and (active_c_chars + st_c > window_char_budget or active_c_toks + st_t > win_tok_budget):
                 step_chunks.append(active_chunk)
                 active_chunk = [st]
                 active_c_chars = cont_overhead + st_c
+                active_c_toks = cont_tok_overhead + st_t
             else:
                 active_chunk.append(st)
                 active_c_chars += st_c
+                active_c_toks += st_t
         if active_chunk:
             step_chunks.append(active_chunk)
 
         # Rebalance a tiny 1-step tail chunk if previous chunk has >= 4 steps and tail still fits budget
         if len(step_chunks) >= 2 and len(step_chunks[-1]) == 1 and len(step_chunks[-2]) >= 4:
             cand_moved = step_chunks[-2][-1]
-            if cont_overhead + _fast_msgs_chars(cand_moved) + _fast_msgs_chars(step_chunks[-1][0]) <= window_char_budget:
+            cand_chars = cont_overhead + _fast_msgs_chars(cand_moved) + _fast_msgs_chars(step_chunks[-1][0])
+            cand_toks = (
+                cont_tok_overhead
+                + sum(_estimate_msg_bpe_tokens(m) for m in cand_moved)
+                + sum(_estimate_msg_bpe_tokens(m) for m in step_chunks[-1][0])
+            )
+            if cand_chars <= window_char_budget and cand_toks <= win_tok_budget:
                 step_chunks[-1].insert(0, step_chunks[-2].pop())
 
         capped_goal = orig_u_text if len(orig_u_text) <= 1800 else (orig_u_text[:1800] + "\n...[truncated]...")
@@ -1462,7 +1870,13 @@ def split_record_into_context_windows(
             if c_idx == 0:
                 c_user = ep_user_for_win
             else:
-                handoff = _build_handoff_prefix(prior_goals, touched_files, last_summary, is_intra_turn=True)
+                handoff = _build_handoff_prefix(
+                    prior_goals,
+                    touched_files,
+                    last_summary,
+                    is_intra_turn=True,
+                    last_tool_result=last_popped_tool_result,
+                )
                 c_user = {
                     "role": "user",
                     "content": (
@@ -1470,14 +1884,18 @@ def split_record_into_context_windows(
                         f"Continue completing the active task from the current workspace state:\n{capped_goal}"
                     ),
                 }
+                last_popped_tool_result = ""
             win_msgs = [c_user] + [m for st in chunk for m in st]
-            raw_windows.append(win_msgs)
+            trimmed_win, popped_summary = _trim_window_tail(win_msgs)
+            raw_windows.append(trimmed_win)
+            last_popped_tool_result = popped_summary
             for st in chunk:
                 _record_step_history(st)
         prior_goals.append(goal_one_line)
 
     if cur_win:
-        raw_windows.append(cur_win)
+        trimmed_win, _ = _trim_window_tail(cur_win)
+        raw_windows.append(trimmed_win)
 
     if not raw_windows:
         if stats is not None:
@@ -1491,27 +1909,29 @@ def split_record_into_context_windows(
     was_multi_window = len(raw_windows) > 1
 
     for w_idx, body_msgs in enumerate(raw_windows):
-        full_msgs = [dict(sys_msg)] + body_msgs
+        full_msgs = [dict(sys_msg)] + list(body_msgs)
+        while len(full_msgs) > 2 and full_msgs[-1].get("role") in ("user", "tool"):
+            full_msgs.pop()
+        if len(full_msgs) < 3 or full_msgs[-1].get("role") != "assistant":
+            continue
         w_tools = synthesize_tool_schemas(
             full_msgs,
             session_row.get("tool_definitions") or [],
             tool_mode=tool_mode,
         )
-        w_tools_len = len(json.dumps(w_tools, ensure_ascii=False))
-        full_msgs, w_payload_chars = _tighten_window_messages_to_budget(
+        full_msgs, w_payload_tokens = _tighten_window_messages_to_budget(
             full_msgs,
-            w_tools_len,
+            w_tools,
             student_context,
             stats=stats,
         )
-        w_payload_tokens = w_payload_chars // 4
         if w_payload_tokens > student_context:
             if stats is not None:
                 stats["oversized_indivisible_windows_dropped"] += 1
             continue
 
         w_outcomes: Dict[str, str] = {}
-        w_tool_chars = 0
+        w_tool_tokens = 0
         for m in full_msgs[1:]:
             if m.get("role") == "assistant":
                 for tc in m.get("tool_calls") or []:
@@ -1519,7 +1939,7 @@ def split_record_into_context_windows(
                     if cid:
                         w_outcomes[cid] = all_outcomes.get(cid, "completed")
             elif m.get("role") == "tool":
-                w_tool_chars += len(str(m.get("content") or ""))
+                w_tool_tokens += estimate_text_bpe_tokens(str(m.get("content") or ""))
 
         w_meta = json.loads(json.dumps(meta))
         if was_multi_window:
@@ -1532,11 +1952,11 @@ def split_record_into_context_windows(
         w_meta["tool_success_count"] = sum(1 for v in w_outcomes.values() if v == "completed")
         w_meta["tool_error_count"] = sum(1 for v in w_outcomes.values() if v == "error")
         w_meta["tool_outcomes"] = w_outcomes
-        w_meta["total_tool_tokens"] = w_tool_chars // 4
+        w_meta["total_tool_tokens"] = w_tool_tokens
         w_meta["token_estimate"] = {
-            "method": "characters_div_4",
+            "method": "bpe_calibrated_v2",
             "payload_tokens": w_payload_tokens,
-            "tool_tokens": w_tool_chars // 4,
+            "tool_tokens": w_tool_tokens,
         }
         w_rec = {
             "schema_version": PORTABLE_SCHEMA_VERSION,
@@ -1567,13 +1987,15 @@ def split_record_into_context_windows(
 
 
 def validate_record(record: Dict[str, Any]) -> List[str]:
-    """Validate OpenAI tool-call pairing, JSON arguments, and 100% tool-schema coverage."""
+    """Validate OpenAI tool-call pairing, JSON arguments, assistant-ending contract, and 100% tool-schema coverage."""
     errors: List[str] = []
     if record.get("schema_version") != PORTABLE_SCHEMA_VERSION:
         errors.append("bad_schema_version")
     messages = record.get("messages")
     if not isinstance(messages, list) or len(messages) < 3:
         return ["too_few_messages"]
+    if messages[-1].get("role") != "assistant":
+        errors.append("must_end_on_assistant")
 
     defined_tools = {
         ((t.get("function") or {}).get("name"))
@@ -1581,7 +2003,9 @@ def validate_record(record: Dict[str, Any]) -> List[str]:
         if isinstance(t, dict) and t.get("type") == "function"
     }
 
+    last_idx = len(messages) - 1
     pending: List[str] = []
+    final_call_ids: set = set()
     seen_calls = set()
     for idx, m in enumerate(messages):
         role = m.get("role")
@@ -1598,6 +2022,8 @@ def validate_record(record: Dict[str, Any]) -> List[str]:
                     errors.append(f"bad_or_dup_call_id:{cid}")
                 seen_calls.add(cid)
                 pending.append(cid)
+                if idx == last_idx:
+                    final_call_ids.add(cid)
                 if name not in defined_tools:
                     errors.append(f"missing_tool_schema:{name}")
                 try:
@@ -1614,7 +2040,8 @@ def validate_record(record: Dict[str, Any]) -> List[str]:
                 pending.pop(0)
 
     if pending:
-        errors.append("dangling_tool_calls_at_end")
+        if not (messages[-1].get("role") == "assistant" and all(cid in final_call_ids for cid in pending)):
+            errors.append("dangling_tool_calls_at_end")
     return errors
 
 
@@ -1736,9 +2163,9 @@ def build_grpo_record(
 
     task_type = str(session_row.get("task_type") or (session_row.get("judge") or {}).get("task_type") or "coding")
     meta = dict(sft_rec.get("metadata") or {})
-    payload_tokens = (len(sys_str) + len(prompt_str) + len(answer_str)) // 4
+    payload_tokens = 16 + 42 + estimate_text_bpe_tokens(sys_str) + estimate_text_bpe_tokens(prompt_str) + estimate_text_bpe_tokens(answer_str)
     meta["dataset_format"] = "grpo"
-    meta["token_estimate"] = {"method": "characters_div_4", "payload_tokens": payload_tokens, "tool_tokens": 0}
+    meta["token_estimate"] = {"method": "bpe_calibrated_v2", "payload_tokens": payload_tokens, "tool_tokens": 0}
 
     out = {
         "system": sys_str,
@@ -1768,10 +2195,10 @@ def build_online_rl_record(
         return None, ["missing_online_rl_prompt"]
 
     meta = dict(sft_rec.get("metadata") or {})
-    payload_tokens = (len(sys_str) + len(prompt_str)) // 4
+    payload_tokens = 16 + 28 + estimate_text_bpe_tokens(sys_str) + estimate_text_bpe_tokens(prompt_str)
     meta["dataset_format"] = "online_rl"
     meta["task_type"] = str(session_row.get("task_type") or "coding")
-    meta["token_estimate"] = {"method": "characters_div_4", "payload_tokens": payload_tokens, "tool_tokens": 0}
+    meta["token_estimate"] = {"method": "bpe_calibrated_v2", "payload_tokens": payload_tokens, "tool_tokens": 0}
 
     out = {
         "prompt": [
@@ -1835,13 +2262,15 @@ def extract_preference_pairs(
                 continue
 
             # Did any tool call in this assistant step fail?
-            step_failed = False
-            for tc in tcs:
-                cid = str(tc.get("id") or "")
-                tout = tool_content_by_id.get(cid, "")
-                if outcomes.get(cid) == "error" or IMPORTANT_LINE_RE.search(tout[:1200]):
-                    step_failed = True
-                    break
+            step_failed = any(
+                _is_tool_call_failed(
+                    str(((tc.get("function") or {}).get("name")) or ""),
+                    str(tc.get("id") or ""),
+                    outcomes,
+                    tool_content_by_id.get(str(tc.get("id") or ""), ""),
+                )
+                for tc in tcs
+            )
             if not step_failed:
                 continue
 
@@ -1858,8 +2287,12 @@ def extract_preference_pairs(
                 cand_tcs = cand.get("tool_calls") or []
                 if cand_tcs:
                     cand_failed = any(
-                        outcomes.get(str(tc.get("id") or "")) == "error"
-                        or IMPORTANT_LINE_RE.search(tool_content_by_id.get(str(tc.get("id") or ""), "")[:1200])
+                        _is_tool_call_failed(
+                            str(((tc.get("function") or {}).get("name")) or ""),
+                            str(tc.get("id") or ""),
+                            outcomes,
+                            tool_content_by_id.get(str(tc.get("id") or ""), ""),
+                        )
                         for tc in cand_tcs
                     )
                     if not cand_failed:
@@ -1903,7 +2336,13 @@ def extract_preference_pairs(
 
             q_score = int(((meta_base.get("labels") or {}).get("quality_score")) or 4)
             pref_score = round(0.95 if meta_base.get("has_verification") else min(0.9, 0.55 + 0.08 * q_score), 2)
-            payload_tokens = (len(sys_str) + len(prompt_str) + len(chosen_str) + len(rejected_str)) // 4
+            payload_tokens = (
+                16 + 56
+                + estimate_text_bpe_tokens(sys_str)
+                + estimate_text_bpe_tokens(prompt_str)
+                + estimate_text_bpe_tokens(chosen_str)
+                + estimate_text_bpe_tokens(rejected_str)
+            )
             pair_rec = {
                 "system": sys_str,
                 "prompt": prompt_str,
@@ -1918,7 +2357,7 @@ def extract_preference_pairs(
                     "project": meta_base.get("project"),
                     "model": meta_base.get("model"),
                     "has_verification": meta_base.get("has_verification"),
-                    "token_estimate": {"method": "characters_div_4", "payload_tokens": payload_tokens, "tool_tokens": 0},
+                    "token_estimate": {"method": "bpe_calibrated_v2", "payload_tokens": payload_tokens, "tool_tokens": 0},
                     "labels": meta_base.get("labels") or {},
                 },
             }
@@ -1984,7 +2423,13 @@ def extract_preference_pairs(
             seen_pair_hashes.add(sig)
             p_meta = pos_rec.get("metadata") or {}
             pref_score = round(min(1.0, max(0.5, (pos_score - neg_score) / 4.0)), 2)
-            payload_tokens = (len(sys_s) + len(n_prompt) + len(chosen_s) + len(rej_s)) // 4
+            payload_tokens = (
+                16 + 56
+                + estimate_text_bpe_tokens(sys_s)
+                + estimate_text_bpe_tokens(n_prompt)
+                + estimate_text_bpe_tokens(chosen_s)
+                + estimate_text_bpe_tokens(rej_s)
+            )
             pair_rec = {
                 "system": sys_s,
                 "prompt": n_prompt,
@@ -1999,7 +2444,7 @@ def extract_preference_pairs(
                     "project": p_meta.get("project"),
                     "model": p_meta.get("model"),
                     "has_verification": p_meta.get("has_verification"),
-                    "token_estimate": {"method": "characters_div_4", "payload_tokens": payload_tokens, "tool_tokens": 0},
+                    "token_estimate": {"method": "bpe_calibrated_v2", "payload_tokens": payload_tokens, "tool_tokens": 0},
                     "labels": p_meta.get("labels") or {},
                 },
             }
@@ -2038,7 +2483,12 @@ def extract_kto_records(
         if sig in seen_sigs:
             return
         seen_sigs.add(sig)
-        ptoks = (len(sys_s) + len(user_s) + len(comp_s)) // 4
+        ptoks = (
+            16 + 42
+            + estimate_text_bpe_tokens(sys_s)
+            + estimate_text_bpe_tokens(user_s[:context_char_cap])
+            + estimate_text_bpe_tokens(comp_s[:context_char_cap])
+        )
         rec = {
             "prompt": [
                 {"role": "system", "content": sys_s},
@@ -2056,7 +2506,7 @@ def extract_kto_records(
                 "project": meta_base.get("project") or "",
                 "model": meta_base.get("model") or "unknown",
                 "has_verification": bool(meta_base.get("has_verification")),
-                "token_estimate": {"method": "characters_div_4", "payload_tokens": ptoks, "tool_tokens": 0},
+                "token_estimate": {"method": "bpe_calibrated_v2", "payload_tokens": ptoks, "tool_tokens": 0},
                 "labels": meta_base.get("labels") or {},
             },
         }
@@ -2092,8 +2542,12 @@ def extract_kto_records(
             if m.get("role") != "assistant" or not m.get("tool_calls"):
                 continue
             failed = any(
-                outcomes.get(str(tc.get("id") or "")) == "error"
-                or IMPORTANT_LINE_RE.search(tool_content_by_id.get(str(tc.get("id") or ""), "")[:1200])
+                _is_tool_call_failed(
+                    str(((tc.get("function") or {}).get("name")) or ""),
+                    str(tc.get("id") or ""),
+                    outcomes,
+                    tool_content_by_id.get(str(tc.get("id") or ""), ""),
+                )
                 for tc in (m.get("tool_calls") or [])
             )
             if failed:
@@ -2149,9 +2603,9 @@ def build_verl_record(
     verif_cmds = _extract_verification_commands(msgs, outcomes)
     task_type = str(session_row.get("task_type") or (session_row.get("judge") or {}).get("task_type") or "coding")
     agent = str(meta.get("agent") or "agent")
-    payload_tokens = (len(sys_str) + len(prompt_str) + len(answer_str)) // 4
+    payload_tokens = 16 + 42 + estimate_text_bpe_tokens(sys_str) + estimate_text_bpe_tokens(prompt_str) + estimate_text_bpe_tokens(answer_str)
     meta["dataset_format"] = "verl"
-    meta["token_estimate"] = {"method": "characters_div_4", "payload_tokens": payload_tokens, "tool_tokens": 0}
+    meta["token_estimate"] = {"method": "bpe_calibrated_v2", "payload_tokens": payload_tokens, "tool_tokens": 0}
 
     out = {
         "data_source": f"agent_trace_collector/{agent}",
@@ -2200,7 +2654,8 @@ def build_llama_factory_record(
     even_roles = {"human", "observation"}
     odd_roles = {"gpt", "function_call"}
 
-    for m in msgs:
+    last_msg_idx = len(msgs) - 1
+    for msg_idx, m in enumerate(msgs):
         role = m.get("role")
         if role in ("system", "tool"):
             continue
@@ -2225,11 +2680,21 @@ def build_llama_factory_record(
                 continue  # wait for initial human prompt
 
             if tcs:
+                # Emit pre-call reasoning/commentary BEFORE tool invocation to preserve causal order
+                if txt:
+                    if conversations[-1]["from"] in even_roles:
+                        conversations.append({"from": "gpt", "value": txt})
+                    elif conversations[-1]["from"] == "gpt":
+                        conversations[-1]["value"] = f"{conversations[-1]['value']}\n\n{txt}"
+                    else:
+                        conversations.append({"from": "observation", "value": "[Proceeding to response]"})
+                        conversations.append({"from": "gpt", "value": txt})
+                is_last_msg = (msg_idx == last_msg_idx)
                 for tc in tcs:
                     fn = tc.get("function") or {}
                     name = str(fn.get("name") or "").strip()
                     cid = str(tc.get("id") or "")
-                    if not name or cid not in tool_Map:
+                    if not name or (cid not in tool_Map and not is_last_msg):
                         continue
                     try:
                         args_obj = json.loads(fn.get("arguments") or "{}")
@@ -2238,14 +2703,10 @@ def build_llama_factory_record(
                     # `function_call` value MUST be pure JSON (`{"name": ..., "arguments": {...}}`) for LLaMA-Factory `FunctionFormatter`
                     fc_json = json.dumps({"name": name, "arguments": args_obj}, ensure_ascii=False)
                     if conversations[-1]["from"] in odd_roles:
-                        # Maintain strict even/odd alternation if a preceding gpt text turn was emitted
-                        conversations.append({"from": "observation", "value": "[Continuing tool execution]"})
+                        conversations.append({"from": "observation", "value": "[Proceeding to tool execution]"})
                     conversations.append({"from": "function_call", "value": fc_json})
-                    conversations.append({"from": "observation", "value": tool_Map[cid]})
-                if txt:
-                    # Emit trailing assistant thought/commentary only if followed or at odd position
-                    if conversations[-1]["from"] in even_roles:
-                        conversations.append({"from": "gpt", "value": txt})
+                    if cid in tool_Map:
+                        conversations.append({"from": "observation", "value": tool_Map[cid]})
             elif txt:
                 if conversations[-1]["from"] in even_roles:
                     conversations.append({"from": "gpt", "value": txt})
@@ -2262,8 +2723,18 @@ def build_llama_factory_record(
     lf_tools = [t["function"] for t in (sft_rec.get("tools") or []) if isinstance(t, dict) and isinstance(t.get("function"), dict)]
     tools_str = json.dumps(lf_tools, ensure_ascii=False)
 
+    lf_payload_tokens = (220 + estimate_text_bpe_tokens(tools_str)) if lf_tools else 16
+    lf_payload_tokens += 14 + estimate_text_bpe_tokens(sys_str)
+    for turn in conversations:
+        lf_payload_tokens += 14 + estimate_text_bpe_tokens(turn.get("value") or "")
+
     meta = dict(sft_rec.get("metadata") or {})
     meta["dataset_format"] = "llama_factory"
+    meta["token_estimate"] = {
+        "method": "bpe_calibrated_v2",
+        "payload_tokens": lf_payload_tokens,
+        "tool_tokens": 0,
+    }
     out = {
         "system": sys_str,
         "tools": tools_str,
@@ -2311,8 +2782,12 @@ def build_prm_record(
         tcs = m.get("tool_calls") or []
         if tcs:
             step_errored = any(
-                outcomes.get(str(tc.get("id") or "")) == "error"
-                or IMPORTANT_LINE_RE.search(tool_content_by_id.get(str(tc.get("id") or ""), "")[:1000])
+                _is_tool_call_failed(
+                    str(((tc.get("function") or {}).get("name")) or ""),
+                    str(tc.get("id") or ""),
+                    outcomes,
+                    tool_content_by_id.get(str(tc.get("id") or ""), ""),
+                )
                 for tc in tcs
             )
             step_ok = (not step_errored) and (q_score >= 3 or has_verif)
@@ -2325,12 +2800,14 @@ def build_prm_record(
         return None, ["no_assistant_steps_for_prm"]
 
     prompt_full = f"{sys_str}\n\n{user_str}"
-    ptoks = (len(prompt_full) + sum(len(c) for c in completions)) // 4
+    ptoks = 16 + 14 * (1 + len(completions)) + estimate_text_bpe_tokens(prompt_full) + sum(
+        estimate_text_bpe_tokens(c) for c in completions
+    )
     meta["dataset_format"] = "prm"
     meta["step_count"] = len(completions)
     meta["positive_steps"] = sum(1 for x in labels if x)
     meta["negative_steps"] = sum(1 for x in labels if not x)
-    meta["token_estimate"] = {"method": "characters_div_4", "payload_tokens": ptoks, "tool_tokens": 0}
+    meta["token_estimate"] = {"method": "bpe_calibrated_v2", "payload_tokens": ptoks, "tool_tokens": 0}
 
     out = {
         "prompt": prompt_full,
@@ -2396,8 +2873,16 @@ def build_nemo_steerlm_record(
     if len(conversations) < 2:
         return None, ["insufficient_nemo_turns"]
 
+    nm_tokens = 16 + 14 + estimate_text_bpe_tokens(sys_str) + sum(
+        14 + estimate_text_bpe_tokens(t.get("value") or "") for t in conversations
+    )
     meta["dataset_format"] = "nemo_steerlm"
     meta["steerlm_attributes"] = attr_label
+    meta["token_estimate"] = {
+        "method": "bpe_calibrated_v2",
+        "payload_tokens": nm_tokens,
+        "tool_tokens": 0,
+    }
     out = {
         "system": sys_str,
         "mask": "User",
@@ -2821,28 +3306,48 @@ def export_sft_dataset(
         sft_with_rows = [(r, row) for r, row in sft_with_rows if id(r) in kept_ids]
     dedup_dropped = pre_dedup_count - len(sft_with_rows)
 
-    # Apply `<= student_context` turn-checkpoint window splitting for multi-turn trajectory formats
-    # (Skip for single-prompt RL formats `grpo`, `online_rl`, `verl` which roll out from standalone opening prompts)
-    if split_long_sessions and dataset_format not in ("grpo", "online_rl", "verl"):
-        windowed_sft: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-        for rec, row in sft_with_rows:
-            wins = split_record_into_context_windows(
-                rec,
-                row,
-                student_context=student_context,
-                tool_mode=tool_mode,
-                stats=stats,
-                skip_leak_check=True,
-            )
-            if not wins:
-                rejected.append({"id": row.get("id"), "errors": ["exceeds_student_context_indivisible"]})
-                continue
-            for w_rec in wins:
-                windowed_sft.append((w_rec, row))
-        sft_with_rows = windowed_sft
+    # Keep pre-windowed trajectories for step-level preference/KTO mining so error->recovery
+    # pairs across window boundaries and trailing tool observations are never lost.
+    unsplit_sft_with_rows = list(sft_with_rows)
+
+    # Apply `<= student_context` turn-checkpoint window splitting (or unsplit tightening) for multi-turn formats
+    # (Skip for single-prompt RL formats `grpo`, `online_rl`, `verl` and step-mining `preference`, `kto`)
+    if dataset_format in ("sft", "llama_factory", "prm", "nemo_steerlm"):
+        if split_long_sessions:
+            windowed_sft: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+            for rec, row in sft_with_rows:
+                wins = split_record_into_context_windows(
+                    rec,
+                    row,
+                    student_context=student_context,
+                    tool_mode=tool_mode,
+                    stats=stats,
+                    skip_leak_check=True,
+                )
+                if not wins:
+                    rejected.append({"id": row.get("id"), "errors": ["exceeds_student_context_indivisible"]})
+                    continue
+                for w_rec in wins:
+                    windowed_sft.append((w_rec, row))
+            sft_with_rows = windowed_sft
+        else:
+            budgeted_sft: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+            for rec, row in sft_with_rows:
+                fitted = _enforce_unsplit_context_budget(
+                    rec,
+                    row,
+                    student_context=student_context,
+                    tool_mode=tool_mode,
+                    stats=stats,
+                )
+                if fitted is None:
+                    rejected.append({"id": row.get("id"), "errors": ["exceeds_student_context_unsplit"]})
+                    continue
+                budgeted_sft.append((fitted, row))
+            sft_with_rows = budgeted_sft
 
     row_by_conv: Dict[str, Dict[str, Any]] = {}
-    for rec, row in sft_with_rows:
+    for rec, row in (*unsplit_sft_with_rows, *sft_with_rows):
         rm = rec.get("metadata") or {}
         for ck in (rm.get("conversation_id"), rm.get("parent_conversation_id")):
             if ck:
@@ -2853,7 +3358,7 @@ def export_sft_dataset(
         prepared = [r for r, _ in sft_with_rows]
     elif dataset_format == "preference":
         pref_pairs, pref_rej = extract_preference_pairs(
-            sft_with_rows,
+            unsplit_sft_with_rows,
             negative_rows=negative_rows,
             reasoning_mode=reasoning_mode,
             student_context=student_context,
@@ -2895,7 +3400,7 @@ def export_sft_dataset(
             prepared.append(o_rec)
     elif dataset_format == "kto":
         kto_rows, kto_rej = extract_kto_records(
-            sft_with_rows,
+            unsplit_sft_with_rows,
             negative_rows=negative_rows,
             reasoning_mode=reasoning_mode,
             student_context=student_context,
@@ -3005,15 +3510,22 @@ def export_sft_dataset(
     dataset_info_path = output_dir / "dataset_info.json"
     report_path = output_dir / "report.json"
 
+    for stale_path in (train_path, valid_path, test_path, dataset_info_path, report_path):
+        try:
+            stale_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     with train_path.open("w", encoding="utf-8") as fh:
         for r in train_records:
             fh.write(serialized_by_id.get(id(r), json.dumps(r, ensure_ascii=False)) + "\n")
 
-    with valid_path.open("w", encoding="utf-8") as fh:
-        for r in valid_records:
-            fh.write(serialized_by_id.get(id(r), json.dumps(r, ensure_ascii=False)) + "\n")
+    if valid_records:
+        with valid_path.open("w", encoding="utf-8") as fh:
+            for r in valid_records:
+                fh.write(serialized_by_id.get(id(r), json.dumps(r, ensure_ascii=False)) + "\n")
 
-    if test_records or test_ratio > 0:
+    if test_records:
         with test_path.open("w", encoding="utf-8") as fh:
             for r in test_records:
                 fh.write(serialized_by_id.get(id(r), json.dumps(r, ensure_ascii=False)) + "\n")
@@ -3038,9 +3550,10 @@ def export_sft_dataset(
         }
         lf_manifest: Dict[str, Any] = {
             f"{ds_base}_train": {"file_name": "train.jsonl", **lf_entry_template},
-            f"{ds_base}_valid": {"file_name": "valid.jsonl", **lf_entry_template},
         }
-        if test_records or test_ratio > 0:
+        if valid_records:
+            lf_manifest[f"{ds_base}_valid"] = {"file_name": "valid.jsonl", **lf_entry_template}
+        if test_records:
             lf_manifest[f"{ds_base}_test"] = {"file_name": "test.jsonl", **lf_entry_template}
         dataset_info_path.write_text(json.dumps(lf_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -3052,10 +3565,11 @@ def export_sft_dataset(
 
     files_manifest = {
         "train": str(train_path),
-        "valid": str(valid_path),
         "report": str(report_path),
     }
-    if test_records or test_ratio > 0:
+    if valid_records:
+        files_manifest["valid"] = str(valid_path)
+    if test_records:
         files_manifest["test"] = str(test_path)
     if dataset_format == "llama_factory":
         files_manifest["dataset_info"] = str(dataset_info_path)
