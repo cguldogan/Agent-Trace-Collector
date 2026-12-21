@@ -1601,7 +1601,7 @@ class CollectorTestSuite(unittest.TestCase):
         )
         appsettings_obj = {
             "ConnectionStrings": {
-                "Postgres": "Host=100.88.77.66;Port=5432;Database=hisar_auth;Username=admin;Password=ProdPgSecret!2026;SSL Mode=Require",
+                "Postgres": "Host=100.88.77.66;Port=5432;Database=oidc_auth;Username=admin;Password=ProdPgSecret!2026;SSL Mode=Require",
                 "AzureBlob": "DefaultEndpointsProtocol=https;AccountName=prodstore;AccountKey=RealAzureStorageKey9876543210abcdefghijklmn==;EndpointSuffix=core.windows.net",
             },
             "BlobSasUrl": "https://prodstore.blob.core.windows.net/exports/data.zip?sv=2024-11-04&ss=b&srt=sco&sig=RealSasHmacSignature9876543210%2Bxyz%3D",
@@ -1675,7 +1675,7 @@ class CollectorTestSuite(unittest.TestCase):
             {"find": "MediatR", "category": "org_name"},
         ]
         after_llm, _, _, _ = apply_llm_pii_replacements(
-            scrubbed_once, "Fix handler for Taylor", "hisar-auth", risky_llm_repls, session_id="claude-code:dotnet-preserve-1"
+            scrubbed_once, "Fix handler for Taylor", "oidc-auth", risky_llm_repls, session_id="claude-code:dotnet-preserve-1"
         )
 
         # Verify C# + React source file inside Write tool call is 100.0% BYTE-FOR-BYTE IDENTICAL!
@@ -3497,7 +3497,7 @@ class CollectorTestSuite(unittest.TestCase):
               }
             `, sandbox);
             """
-            proc_js = subprocess.run([node_bin, "-e", js_test], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=15)
+            proc_js = subprocess.run([node_bin, "-e", js_test], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True, timeout=15)
             self.assertEqual(proc_js.returncode, 0, msg=proc_js.stderr or proc_js.stdout)
 
     def test_v1100_tech_stack_pins_apple_398d_tls_repair_and_mobileconfig(self) -> None:
@@ -3552,7 +3552,7 @@ class CollectorTestSuite(unittest.TestCase):
                 orig_ca_bytes = ca_crt.read_bytes()
                 ext.write_text(
                     "basicConstraints=CA:FALSE\n"
-                    "subjectAltName=DNS:localhost,DNS:Mac-mini.local,DNS:mac-mini.billfish-mora.ts.net,IP:127.0.0.1,IP:192.168.68.76,IP:100.126.2.24\n"
+                    "subjectAltName=DNS:localhost,DNS:collector-box.local,DNS:collector.tailnet-demo.ts.net,IP:127.0.0.1,IP:192.168.1.50,IP:100.64.0.42\n"
                     "extendedKeyUsage=serverAuth\n"
                     "keyUsage=digitalSignature,keyEncipherment\n",
                     encoding="utf-8",
@@ -3574,10 +3574,10 @@ class CollectorTestSuite(unittest.TestCase):
                 after_info = inspect_tls_certificate(cdir)
                 self.assertTrue(after_info["apple_398d_compliant"])
                 self.assertLessEqual(after_info["validity_days"], 397)
-                self.assertIn("DNS:Mac-mini.local", after_info["sans"])
-                self.assertIn("DNS:mac-mini.billfish-mora.ts.net", after_info["sans"])
-                self.assertIn("IP:192.168.68.76", after_info["sans"])
-                self.assertIn("IP:100.126.2.24", after_info["sans"])
+                self.assertIn("DNS:collector-box.local", after_info["sans"])
+                self.assertIn("DNS:collector.tailnet-demo.ts.net", after_info["sans"])
+                self.assertIn("IP:192.168.1.50", after_info["sans"])
+                self.assertIn("IP:100.64.0.42", after_info["sans"])
 
                 # 3. Validate Apple .mobileconfig profile XML & HTTP endpoints (/api/tls/status, /api/tls/ca.crt, /api/tls/ca.mobileconfig, POST /tech-tags)
                 mc_bytes = build_apple_ca_mobileconfig(ca_crt.read_bytes())
@@ -3651,8 +3651,8 @@ class CollectorTestSuite(unittest.TestCase):
                     with no_redir_opener.open(f"http://127.0.0.1:{port}/?no_https=1", timeout=5) as r_optout:
                         self.assertEqual(r_optout.status, 200)
 
-                    # Tailscale IP (100.126.2.24) or MagicDNS short name (mac-mini) redirects straight to *.ts.net SAN!
-                    for ts_host_hdr in (f"100.126.2.24:{port}", f"mac-mini:{port}"):
+                    # Tailscale IP (100.64.0.42) or MagicDNS short name (collector) redirects straight to *.ts.net SAN!
+                    for ts_host_hdr in (f"100.64.0.42:{port}", f"collector:{port}"):
                         req_ts = urllib.request.Request(
                             f"http://127.0.0.1:{port}/?tab=llm",
                             headers={"Host": ts_host_hdr},
@@ -3662,7 +3662,7 @@ class CollectorTestSuite(unittest.TestCase):
                         self.assertEqual(ts_cm.exception.code, 307)
                         self.assertEqual(
                             ts_cm.exception.headers.get("Location"),
-                            f"https://mac-mini.billfish-mora.ts.net:{port}/?tab=llm",
+                            f"https://collector.tailnet-demo.ts.net:{port}/?tab=llm",
                         )
                         ts_cm.exception.close()
                     req_pin = urllib.request.Request(
@@ -3729,7 +3729,7 @@ class CollectorTestSuite(unittest.TestCase):
               history: { replaceState(){} },
               screen: { width: 412, height: 915 },
               navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/136.0.0.0 Safari/537.36', maxTouchPoints: 5, clipboard: { writeText: () => Promise.resolve() } },
-              window: { innerWidth: 980, devicePixelRatio: 3.5, visualViewport: { width: 412, addEventListener(){} }, location: { search: '', hash: '', protocol: 'http:', host: '100.126.2.24:8430', pathname: '/', origin: 'http://100.126.2.24:8430' }, addEventListener(){} },
+              window: { innerWidth: 980, devicePixelRatio: 3.5, visualViewport: { width: 412, addEventListener(){} }, location: { search: '', hash: '', protocol: 'http:', host: '100.64.0.42:8430', pathname: '/', origin: 'http://100.64.0.42:8430' }, addEventListener(){} },
               document: {
                 cookie: '', body: mkEl(), documentElement: docEl, activeElement: null,
                 getElementById: id => (els[id] = els[id] || mkEl()),
@@ -3751,7 +3751,7 @@ class CollectorTestSuite(unittest.TestCase):
             if (!pinReact.includes('React')) throw new Error('Expected React label in ' + pinReact);
             if (pinXss.includes('<img')) throw new Error('Unescaped XSS in renderTechPin: ' + pinXss);
             """
-            proc_pin = subprocess.run([node_bin, "-e", js_pin_test], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=15)
+            proc_pin = subprocess.run([node_bin, "-e", js_pin_test], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True, timeout=15)
             self.assertEqual(proc_pin.returncode, 0, msg=proc_pin.stderr or proc_pin.stdout)
 
     def test_v1102_drawer_tech_lens_minimap_and_line_navigation(self) -> None:
@@ -3761,9 +3761,9 @@ class CollectorTestSuite(unittest.TestCase):
         from src.db import _DYNAMIC_EXT_TO_TAG, _TECH_TAG_PATTERNS
         from src.server import load_local_changelog
 
-        # 1. Verify changelog bump to v1.10.2 (2026-12-21)
+        # 1. Verify changelog bump >= v1.10.2 (2026-12-21)
         loc = load_local_changelog()
-        self.assertEqual(loc["version"], "1.10.2")
+        self.assertEqual(loc["version"], "1.10.3")
         self.assertEqual(loc["released_at"], "2026-12-21")
 
         # 2. Verify single <script> tag invariant & zero-CDN CSS/HTML markers
@@ -4045,7 +4045,7 @@ class CollectorTestSuite(unittest.TestCase):
           throw new Error('Expected collapsed ancestor <details> to auto-open on tech match');
         }}
         """
-        proc = subprocess.run([node_bin, "-e", js_lens_test], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=20)
+        proc = subprocess.run([node_bin, "-e", js_lens_test], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True, timeout=20)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
     def test_tech_stack_detector_v2_precision_recall_and_sql_filters(self) -> None:
@@ -4229,7 +4229,7 @@ class CollectorTestSuite(unittest.TestCase):
           if (got !== exp) throw new Error(`${slug} on "${txt}": expected ${exp}, got ${got}`);
         }
         """
-        proc_fp = subprocess.run([node_bin, "-e", js_fp_check], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=15)
+        proc_fp = subprocess.run([node_bin, "-e", js_fp_check], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True, timeout=15)
         self.assertEqual(proc_fp.returncode, 0, msg=proc_fp.stderr or proc_fp.stdout)
 
         # 8. v3 outcome-correlated probes (`cat package.json 2>/dev/null`, failed `read_file`, incidental 1-file read, `node -e`)
@@ -4245,7 +4245,7 @@ class CollectorTestSuite(unittest.TestCase):
         from src.db import extract_tech_evidence, mask_llm_config
 
         empire_launch_msgs = [
-            {"role": "user", "content": "start empirereals game"},
+            {"role": "user", "content": "start voxelrealms game"},
             {
                 "role": "assistant",
                 "content": "",
@@ -4255,13 +4255,13 @@ class CollectorTestSuite(unittest.TestCase):
                         "type": "function",
                         "function": {
                             "name": "Bash",
-                            "arguments": '{"command": "cat empire-realms/README.md 2>/dev/null | head -60; cat empire-realms/package.json 2>/dev/null | head -40"}',
+                            "arguments": '{"command": "cat voxel-realms/README.md 2>/dev/null | head -60; cat voxel-realms/package.json 2>/dev/null | head -40"}',
                         },
                     },
                     {
                         "id": "toolu_missing_read",
                         "type": "function",
-                        "function": {"name": "read_file", "arguments": '{"path": "empire-realms/package.json"}'},
+                        "function": {"name": "read_file", "arguments": '{"path": "voxel-realms/package.json"}'},
                     },
                     {
                         "id": "toolu_launch",
@@ -4270,12 +4270,12 @@ class CollectorTestSuite(unittest.TestCase):
                     },
                 ],
             },
-            {"role": "tool", "tool_call_id": "toolu_probe", "content": "== empire-realms"},
+            {"role": "tool", "tool_call_id": "toolu_probe", "content": "== voxel-realms"},
             {"role": "tool", "tool_call_id": "toolu_missing_read", "content": "Error: ENOENT: no such file or directory", "is_error": True},
             {"role": "tool", "tool_call_id": "toolu_launch", "content": "Godot Engine v4.7.2"},
         ]
         self.assertNotIn("javascript", detect_tech_tags(empire_launch_msgs))
-        ev_empire = extract_tech_evidence(empire_launch_msgs, project="src", title="Empirereals game")
+        ev_empire = extract_tech_evidence(empire_launch_msgs, project="src", title="Voxelrealms game")
         self.assertEqual(ev_empire["edited_files"], [])
         self.assertTrue(any("package.json" in fp for fp in ev_empire["failed_probes"]))
 
@@ -4317,7 +4317,7 @@ class CollectorTestSuite(unittest.TestCase):
 
         digest_txt = condense_for_tech_verify(
             csharp_only_fix,
-            project="hisar-auth",
+            project="oidc-auth",
             title="JWT alg=none fix",
             topic="JWT alg=none validation bugfix",
             judge_reason="Fixed C# JWT validator and verified with dotnet test.",
@@ -4458,7 +4458,7 @@ class CollectorTestSuite(unittest.TestCase):
                 innerHTML: '', textContent: '', value: '', options: [], dataset: {},
               };
             }
-            const lsMap = new Map([['atc_seen_version', '1.10.2']]);
+            const lsMap = new Map([['atc_seen_version', '1.10.3']]);
             const ssMap = new Map();
             const postCalls = [];
             let mockTlsStatus = {
@@ -4486,7 +4486,7 @@ class CollectorTestSuite(unittest.TestCase):
                   return Promise.resolve({ ok: true, json: () => Promise.resolve(Object.assign({}, mockTlsStatus)) });
                 }
                 if (String(url).includes('/api/version')) {
-                  return Promise.resolve({ ok: true, json: () => Promise.resolve({ version: '1.10.2', seen_version: '1.10.2', releases: [] }) });
+                  return Promise.resolve({ ok: true, json: () => Promise.resolve({ version: '1.10.3', seen_version: '1.10.3', releases: [] }) });
                 }
                 return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
               },
@@ -4571,7 +4571,7 @@ class CollectorTestSuite(unittest.TestCase):
             """
             proc_ssl = subprocess.run(
                 [node_bin, "-e", js_ssl_popup_test],
-                cwd="/Users/cguldogan/src/agent-trace-collector",
+                cwd=str(Path(__file__).resolve().parent.parent),
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -4720,7 +4720,7 @@ class CollectorTestSuite(unittest.TestCase):
               console, setTimeout: () => 1, clearTimeout(){}, setInterval: () => 1, clearInterval(){},
               fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({ llm_config: { enabled: false, model: '' } }) }),
               URLSearchParams, encodeURIComponent, decodeURIComponent, Math, Date, JSON, Number, String, Boolean, Array, Object, Set, Map, RegExp, Promise,
-              localStorage: { getItem: () => '1.10.2', setItem(){}, removeItem(){} },
+              localStorage: { getItem: () => '1.10.3', setItem(){}, removeItem(){} },
               sessionStorage: { getItem: () => '1', setItem(){}, removeItem(){} },
               history: { replaceState(){} },
               screen: { width: 1440, height: 900 },
@@ -4754,7 +4754,7 @@ class CollectorTestSuite(unittest.TestCase):
               throw new Error('Expected getBuilderFilters().score_source === heuristic, got ' + bf.score_source);
             }
             """
-            proc_h = subprocess.run([node_bin, "-e", js_heur_test], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=15)
+            proc_h = subprocess.run([node_bin, "-e", js_heur_test], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True, timeout=15)
             self.assertEqual(proc_h.returncode, 0, msg=proc_h.stderr or proc_h.stdout)
 
 

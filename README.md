@@ -1,5 +1,11 @@
 # Agent Trace Collector — Multi-Agent SFT Dataset Platform
 
+[![CI](https://github.com/cguldogan/Agent-Trace-Collector/actions/workflows/ci.yml/badge.svg)](https://github.com/cguldogan/Agent-Trace-Collector/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/cguldogan/Agent-Trace-Collector?color=58a6ff&label=release)](https://github.com/cguldogan/Agent-Trace-Collector/releases)
+[![GHCR Package](https://img.shields.io/badge/GHCR-ghcr.io%2Fcguldogan%2Fagent--trace--collector-bc8cff?logo=docker&logoColor=white)](https://github.com/cguldogan/Agent-Trace-Collector/pkgs/container/agent-trace-collector)
+[![Docs / Pages](https://img.shields.io/badge/Website-GitHub%20Pages-3fb950)](https://cguldogan.github.io/Agent-Trace-Collector/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Continuously archives coding-agent trajectories from **Claude Code**, **Codex**, **OpenCode**, **Kilo Code**, **Oh-My-Pi (`omp`)**, **Antigravity / Gemini CLI**, and **GitHub Copilot CLI** into **PostgreSQL 16 (`JSONB`)** via a dedicated background worker — scrubbing PII/secrets *before* database storage using format-preserving surrogates, curating with an optional web-configurable **Local LLM Judge & Semantic PII Auto-Scrubber** *(or running 100% LLM-free in deterministic heuristic mode)*, and exporting validated `opencode-sft/v2` (`train.jsonl` + `valid.jsonl`) datasets ready for **NVIDIA CUDA (TRL / Unsloth / Axolotl / LLaMA-Factory)** and **Apple Silicon (`mlx_lm.lora`)**.
 
 ![Agent Trace Collector — Corpus Overview Dashboard](docs/assets/dashboard-overview.jpg)
@@ -10,12 +16,33 @@ Continuously archives coding-agent trajectories from **Claude Code**, **Codex**,
 ## Quick Start
 
 ```bash
-cd ~/src/agent-trace-collector
+git clone https://github.com/cguldogan/Agent-Trace-Collector.git
+cd Agent-Trace-Collector
+
+# 1. Create .env with fresh random INGEST_TOKEN & surrogate HMAC salt
+cp -n .env.example .env
+python3 -c '
+import pathlib, secrets
+p = pathlib.Path(".env")
+t = p.read_text()
+t = t.replace("replace-with-32-char-random-hex-token", secrets.token_hex(16))
+t = t.replace("replace-with-random-surrogate-hmac-salt", secrets.token_hex(16))
+p.write_text(t)
+'
+
+# 2. Build & start PostgreSQL 16, background collector worker, and Web UI
 docker compose up -d --build
 open http://127.0.0.1:8430
 ```
 
-- **Web UI & REST API:** `http://127.0.0.1:8430` (or across your Tailnet via `http://<tailscale-ip>:8430` when `BIND_HOST=0.0.0.0` in `.env`)
+**Or pull the prebuilt multi-arch (`linux/amd64` + `linux/arm64`) image from GitHub Container Registry (GHCR):**
+
+```bash
+COLLECTOR_IMAGE=ghcr.io/cguldogan/agent-trace-collector:latest docker compose pull
+COLLECTOR_IMAGE=ghcr.io/cguldogan/agent-trace-collector:latest docker compose up -d
+```
+
+- **Web UI & REST API:** `http://127.0.0.1:8430` (or browser-trusted HTTPS across LAN / Tailscale via `./scripts/setup-trusted-ssl.sh --trust-macos` or `--tailscale` when `BIND_HOST=0.0.0.0` in `.env`)
 - **PostgreSQL 16:** `postgresql://traces:<POSTGRES_PASSWORD>@127.0.0.1:5433/agent_traces` (always bound strictly to `127.0.0.1`)
 
 ---
@@ -360,3 +387,8 @@ mlx_lm_lora.train --model <your-model> --train --train-mode online_dpo --judge <
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## Security & License
+
+- **Security & Privacy Policy:** See [SECURITY.md](SECURITY.md) for details on the pre-ingest SFT-Safe Privacy Firewall and responsible vulnerability disclosure.
+- **License:** Released under the [MIT License](LICENSE).

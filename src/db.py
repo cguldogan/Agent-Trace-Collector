@@ -2241,7 +2241,7 @@ class PostgresTraceStore:
             # 1) Normalize aliases (e.g. 'C#' / '.NET' -> 'dotnet', 'C++' -> 'cpp'/'cpp-c') for indexed GIN lookup.
             # 2) For known auto-detected stacks, rely strictly on `tech_tags` GIN (`?|`) so short slugs like `go` or `java`
             #    never false-match substrings ('django', 'google', 'javascript') and manual tag removals (`hidden_tech_tags`) hold.
-            # 3) For custom non-preset frameworks/project keywords (e.g. 'blazor', 'avalonia', 'hisar-auth'), add a
+            # 3) For custom non-preset frameworks/project keywords (e.g. 'blazor', 'avalonia', 'oidc-auth'), add a
             #    word-bounded PostgreSQL regex (`~* '\m...\M'`) fallback on project/title/topic.
             gin_tokens: List[str] = []
             seen_gin: Set[str] = set()

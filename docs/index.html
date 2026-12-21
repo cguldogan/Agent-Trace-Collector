@@ -1,0 +1,998 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#131822" />
+  <title>Agent Trace Collector — Privacy-Safe Multi-Agent SFT &amp; RL Dataset Platform</title>
+  <meta name="description" content="Privacy-safe multi-agent coding trajectory archive &amp; SFT/DPO/GRPO/RL dataset builder for NVIDIA CUDA and Apple Silicon MLX. Supports Claude Code, Codex, OpenCode, Kilo Code, OMP, Antigravity, and GitHub Copilot CLI." />
+  <meta property="og:title" content="Agent Trace Collector v1.10.3" />
+  <meta property="og:description" content="Continuously archive coding-agent trajectories into PostgreSQL 16 (JSONB), scrub secrets pre-ingest with format-preserving surrogates, and export 9 post-training formats for CUDA &amp; Apple Silicon MLX." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://cguldogan.github.io/Agent-Trace-Collector/" />
+  <meta property="og:image" content="https://cguldogan.github.io/Agent-Trace-Collector/assets/dashboard-overview.jpg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #131822;
+      --panel-2: #1a2130;
+      --border: #263045;
+      --text: #e6edf3;
+      --muted: #8b96a8;
+      --accent: #58a6ff;
+      --green: #3fb950;
+      --purple: #bc8cff;
+      --yellow: #d29922;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      max-width: 100%;
+      overflow-x: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 15px;
+      line-height: 1.55;
+      -webkit-text-size-adjust: 100%;
+      scroll-behavior: smooth;
+    }
+
+    body {
+      background-image:
+        radial-gradient(ellipse 900px 420px at 18% 0%, rgba(88, 166, 255, 0.09), transparent 70%),
+        radial-gradient(ellipse 800px 380px at 82% 4%, rgba(63, 185, 80, 0.08), transparent 70%);
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 5px;
+      color: #cfe3ff;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 0 22px;
+    }
+
+    /* Sticky Top Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(19, 24, 34, 0.9);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .header-inner {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 13px 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 16px;
+      text-decoration: none;
+    }
+
+    .brand:hover {
+      text-decoration: none;
+    }
+
+    .brand img {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      flex-shrink: 0;
+    }
+
+    .version-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--green);
+      background: rgba(63, 185, 80, 0.12);
+      border: 1px solid rgba(63, 185, 80, 0.35);
+    }
+
+    .version-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text);
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      text-decoration: none;
+      transition: border-color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+      cursor: pointer;
+    }
+
+    .btn:hover {
+      border-color: var(--accent);
+      background: #20293c;
+      text-decoration: none;
+    }
+
+    .btn-primary {
+      background: rgba(88, 166, 255, 0.16);
+      border-color: rgba(88, 166, 255, 0.5);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background: rgba(88, 166, 255, 0.26);
+      border-color: var(--accent);
+    }
+
+    .btn-emerald {
+      background: rgba(63, 185, 80, 0.14);
+      border-color: rgba(63, 185, 80, 0.45);
+      color: #e6ffec;
+    }
+
+    .btn-emerald:hover {
+      background: rgba(63, 185, 80, 0.24);
+      border-color: var(--green);
+    }
+
+    .btn-purple {
+      background: rgba(188, 140, 255, 0.13);
+      border-color: rgba(188, 140, 255, 0.42);
+      color: #f3e8ff;
+    }
+
+    .btn-purple:hover {
+      background: rgba(188, 140, 255, 0.23);
+      border-color: var(--purple);
+    }
+
+    .btn svg {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+
+    /* Hero Section */
+    .hero {
+      padding: 56px 0 34px;
+      text-align: center;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 13px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 500;
+      margin-bottom: 18px;
+    }
+
+    .eyebrow strong {
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    h1 {
+      margin: 0 auto 18px;
+      max-width: 920px;
+      font-size: clamp(28px, 4.4vw, 48px);
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+      font-weight: 800;
+    }
+
+    .gradient-accent {
+      background: linear-gradient(90deg, var(--accent) 0%, var(--purple) 52%, var(--green) 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .hero-sub {
+      margin: 0 auto 26px;
+      max-width: 830px;
+      color: var(--muted);
+      font-size: clamp(15px, 1.8vw, 17.5px);
+      line-height: 1.6;
+    }
+
+    .hero-sub strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .hero-ctas {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 11px;
+      flex-wrap: wrap;
+      margin-bottom: 24px;
+    }
+
+    .hero-ctas .btn {
+      padding: 10px 18px;
+      font-size: 14px;
+    }
+
+    .pill-strip {
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px solid var(--border);
+    }
+
+    .pill b {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    /* Full-width Dashboard Showcase Frame */
+    .showcase-section {
+      padding: 8px 0 46px;
+    }
+
+    .showcase-frame {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow:
+        0 24px 64px rgba(0, 0, 0, 0.55),
+        0 0 0 1px rgba(88, 166, 255, 0.08);
+    }
+
+    .showcase-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .window-dots {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .window-dots span {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    .dot-r { background: #f85149; opacity: 0.85; }
+    .dot-y { background: #d29922; opacity: 0.85; }
+    .dot-g { background: #3fb950; opacity: 0.85; }
+
+    .showcase-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .showcase-caption {
+      padding: 11px 18px;
+      font-size: 12.5px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+      text-align: center;
+    }
+
+    /* Section Headings */
+    .section {
+      padding: 38px 0;
+    }
+
+    .section-header {
+      margin-bottom: 24px;
+    }
+
+    .section-kicker {
+      font-family: var(--mono);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      margin-bottom: 6px;
+      font-weight: 600;
+    }
+
+    h2 {
+      margin: 0 0 8px;
+      font-size: clamp(22px, 3vw, 30px);
+      letter-spacing: -0.015em;
+    }
+
+    .section-desc {
+      margin: 0;
+      color: var(--muted);
+      max-width: 780px;
+    }
+
+    /* Feature Grid */
+    .feature-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      transition: border-color 0.16s ease;
+    }
+
+    .card:hover {
+      border-color: #364666;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .card-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 15px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+    }
+
+    .icon-blue { color: var(--accent); border-color: rgba(88, 166, 255, 0.35); background: rgba(88, 166, 255, 0.1); }
+    .icon-green { color: var(--green); border-color: rgba(63, 185, 80, 0.35); background: rgba(63, 185, 80, 0.1); }
+    .icon-purple { color: var(--purple); border-color: rgba(188, 140, 255, 0.35); background: rgba(188, 140, 255, 0.1); }
+
+    .card-tag {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--muted);
+    }
+
+    .card h3 {
+      margin: 0;
+      font-size: 16.5px;
+      line-height: 1.32;
+      color: var(--text);
+    }
+
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13.8px;
+      line-height: 1.55;
+    }
+
+    .chip-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: auto;
+      padding-top: 6px;
+    }
+
+    .chip {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    .chip-green {
+      color: var(--green);
+      border-color: rgba(63, 185, 80, 0.35);
+      background: rgba(63, 185, 80, 0.09);
+    }
+
+    .chip-purple {
+      color: var(--purple);
+      border-color: rgba(188, 140, 255, 0.35);
+      background: rgba(188, 140, 255, 0.09);
+    }
+
+    .chip-blue {
+      color: var(--accent);
+      border-color: rgba(88, 166, 255, 0.35);
+      background: rgba(88, 166, 255, 0.09);
+    }
+
+    /* Quick Start Grid */
+    .quickstart-grid {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 16px;
+      align-items: stretch;
+    }
+
+    .code-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .code-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .code-card-title {
+      font-weight: 650;
+      font-size: 13.5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .copy-btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .copy-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .copy-btn.copied {
+      border-color: var(--green);
+      color: var(--green);
+    }
+
+    pre {
+      margin: 0;
+      padding: 16px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.6;
+      color: #dce7f5;
+      background: #0d1119;
+      flex: 1;
+    }
+
+    pre .comment {
+      color: #6e7c91;
+    }
+
+    .code-card-foot {
+      padding: 12px 16px;
+      font-size: 12.8px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+    }
+
+    /* Pipeline Summary Bar */
+    .pipeline-bar {
+      margin-top: 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .step {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .step-num {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    .step strong {
+      font-size: 14px;
+      color: var(--text);
+    }
+
+    .step span {
+      font-size: 12.8px;
+      color: var(--muted);
+    }
+
+    /* Footer */
+    footer {
+      margin-top: 38px;
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+      padding: 24px 0 32px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .footer-links {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    @media (max-width: 980px) {
+      .feature-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .quickstart-grid {
+        grid-template-columns: 1fr;
+      }
+      .pipeline-bar {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 640px) {
+      .header-inner {
+        padding: 12px 16px;
+      }
+      .container {
+        padding: 0 16px;
+      }
+      .nav-actions {
+        width: 100%;
+      }
+      .nav-actions .btn {
+        flex: 1 1 auto;
+        padding: 7px 10px;
+        font-size: 12.5px;
+      }
+      .hero {
+        padding: 36px 0 24px;
+      }
+      .feature-grid {
+        grid-template-columns: 1fr;
+      }
+      .pipeline-bar {
+        grid-template-columns: 1fr;
+      }
+      .showcase-bar span.url-label {
+        font-size: 11px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="header-inner">
+      <a class="brand" href="./">
+        <img src="assets/favicon.svg" alt="Agent Trace Collector logo" width="34" height="34" />
+        <span>Agent Trace Collector</span>
+        <span class="version-badge"><span class="version-dot"></span>v1.10.3</span>
+      </a>
+      <nav class="nav-actions" aria-label="Project links">
+        <a class="btn btn-primary" href="https://github.com/cguldogan/Agent-Trace-Collector" target="_blank" rel="noopener">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.63 7.63 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+          GitHub Repository
+        </a>
+        <a class="btn btn-emerald" href="https://github.com/cguldogan/Agent-Trace-Collector/releases" target="_blank" rel="noopener">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 7.775V2.75C1 1.784 1.784 1 2.75 1h5.025c.464 0 .91.184 1.238.513l6.25 6.25a1.75 1.75 0 0 1 0 2.474l-5.026 5.026a1.75 1.75 0 0 1-2.474 0l-6.25-6.25A1.752 1.752 0 0 1 1 7.775Zm4.5-2.025a1.25 1.25 0 1 0 0-2.5 1.25 1.25 0 0 0 0 2.5Z"/></svg>
+          Releases
+        </a>
+        <a class="btn btn-purple" href="https://github.com/cguldogan/Agent-Trace-Collector/pkgs/container/agent-trace-collector" target="_blank" rel="noopener">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="m8.878.392 5.25 3.045c.54.314.872.89.872 1.514v6.098a1.75 1.75 0 0 1-.872 1.514l-5.25 3.045a1.75 1.75 0 0 1-1.756 0l-5.25-3.045A1.75 1.75 0 0 1 1 11.049V4.951c0-.624.332-1.201.872-1.514L7.122.392a1.75 1.75 0 0 1 1.756 0ZM8 1.69 3.173 4.49 8 7.29l4.827-2.8L8 1.69Zm-5.5 4.09v5.27c0 .09.048.172.125.216L7.25 13.95V8.585L2.5 5.78Zm6.25 8.17 4.625-2.684a.25.25 0 0 0 .125-.216V5.78L8.75 8.585v5.365Z"/></svg>
+          GHCR Container
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow">
+          <strong>Local-First</strong> &middot; PostgreSQL 16 JSONB Archive &middot; SFT / DPO / GRPO / RL Dataset Builder
+        </div>
+        <h1>
+          Turn Everyday Coding-Agent Sessions into <span class="gradient-accent">Privacy-Safe Post-Training Datasets</span>
+        </h1>
+        <p class="hero-sub">
+          Continuously archives trajectories from <strong>7 coding agents</strong> before CLIs rotate or delete them on disk, scrubs secrets and PII <em>pre-ingest</em> using format-preserving HMAC surrogates, curates quality with an optional <strong>Local LLM Judge</strong> (or 100% LLM-free deterministic heuristics), and exports validated datasets for <strong>NVIDIA CUDA</strong> &amp; <strong>Apple Silicon MLX</strong>.
+        </p>
+        <div class="hero-ctas">
+          <a class="btn btn-primary" href="#quickstart">30-Second Quick Start</a>
+          <a class="btn" href="#features">Explore Capabilities</a>
+          <a class="btn" href="https://github.com/cguldogan/Agent-Trace-Collector" target="_blank" rel="noopener">View Source &amp; Docs</a>
+        </div>
+        <div class="pill-strip">
+          <span class="pill"><b>7 Agents</b> Unified to OpenAI Schema</span>
+          <span class="pill"><b>Pre-Ingest</b> Zero-Leak HMAC Firewall</span>
+          <span class="pill"><b>9 Formats</b> SFT &middot; DPO &middot; GRPO &middot; veRL &middot; MLX</span>
+          <span class="pill"><b>38 Stacks</b> Outcome-Correlated Detector v3</span>
+          <span class="pill"><b>LLM Optional</b> <code>LLM_ENABLED=false</code> Ready</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="showcase-section">
+      <div class="container">
+        <div class="showcase-frame">
+          <div class="showcase-bar">
+            <div class="window-dots" aria-hidden="true">
+              <span class="dot-r"></span>
+              <span class="dot-y"></span>
+              <span class="dot-g"></span>
+            </div>
+            <span class="url-label">https://127.0.0.1:8430 &mdash; Agent Trace Collector &middot; Corpus Overview</span>
+            <span>PostgreSQL 16 JSONB</span>
+          </div>
+          <img
+            src="assets/dashboard-overview.jpg"
+            alt="Agent Trace Collector Corpus Overview Dashboard showing multi-agent trajectory archiving, rescued sessions, SFT-Safe Privacy Firewall status, 1 to 5 star quality distribution, Tech Stack Pins, and API-equivalent cost analytics"
+            width="1600"
+            height="1000"
+            loading="eager"
+          />
+          <div class="showcase-caption">
+            Corpus Overview Dashboard &mdash; multi-agent archiving &amp; CLI cleanup rescue, SFT-Safe Privacy Firewall counters, 1&ndash;5&#9733; quality distribution, clickable Tech Stack Pins, anti-pattern diagnostics, and API-equivalent spend &amp; prompt-cache savings.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker">Architecture &amp; Capabilities</div>
+          <h2>Purpose-Built for High-Signal Agent Post-Training</h2>
+          <p class="section-desc">
+            Raw CLI logs have incompatible schemas, missing tool declarations, leaked `.env` tokens, and ephemeral retention. Agent Trace Collector preserves your full history losslessly and projects clean training splits on demand.
+          </p>
+        </div>
+
+        <div class="feature-grid">
+          <!-- 1. 7 Coding Agents -->
+          <article class="card">
+            <div class="card-head">
+              <span class="card-icon icon-blue">01</span>
+              <span class="card-tag">Never-Delete Archive</span>
+            </div>
+            <h3>7 Coding Agents Supported + Rescued-from-Disk Retention</h3>
+            <p>
+              Ingests JSONL transcripts and SQLite databases across seven coding agents, including delegated subagents. When any CLI rotates or prunes old transcripts on disk, Postgres marks them <strong>Rescued</strong> (<code>source_deleted = TRUE</code>) with monotonic anti-truncation guards and rolling <code>.jsonl.gz</code> snapshots.
+            </p>
+            <div class="chip-list">
+              <span class="chip chip-blue">Claude Code</span>
+              <span class="chip chip-blue">Codex</span>
+              <span class="chip chip-blue">OpenCode</span>
+              <span class="chip chip-blue">Kilo Code</span>
+              <span class="chip chip-blue">Oh-My-Pi (omp)</span>
+              <span class="chip chip-blue">Antigravity / Gemini CLI</span>
+              <span class="chip chip-blue">GitHub Copilot CLI</span>
+            </div>
+          </article>
+
+          <!-- 2. SFT-Safe Privacy Firewall -->
+          <article class="card">
+            <div class="card-head">
+              <span class="card-icon icon-green">02</span>
+              <span class="card-tag">Pre-Ingest + Pre-Export</span>
+            </div>
+            <h3>SFT-Safe Privacy Firewall</h3>
+            <p>
+              Scrubs PII and credentials <em>before</em> Postgres storage using session-consistent keyed-HMAC surrogates (<code>dev1@example.com</code>, <code>10.10.0.x</code>, <code>/workspace/project</code>, test-shaped API tokens) so URLs, JSON arguments, and code syntax stay valid. Blanks <code>.env</code>/<code>.pem</code>/<code>.ssh</code> reads, quarantines credential writes, and enforces a hard pre-export <code>verify_zero_leaks()</code> gate.
+            </p>
+            <div class="chip-list">
+              <span class="chip chip-green">HMAC Surrogates</span>
+              <span class="chip chip-green">.env / .pem Blanking</span>
+              <span class="chip chip-green">verify_zero_leaks()</span>
+            </div>
+          </article>
+
+          <!-- 3. Optional Local LLM Judge OR Heuristic Mode -->
+          <article class="card">
+            <div class="card-head">
+              <span class="card-icon icon-purple">03</span>
+              <span class="card-tag">Zero-LLM Compatible</span>
+            </div>
+            <h3>Optional Local LLM Judge OR 100% LLM-Free Heuristic Mode</h3>
+            <p>
+              Connect any local OpenAI-compatible server (vLLM, TabbyAPI/EXL3, llama.cpp, Ollama, LiteLLM) for multi-axis 1&ndash;5&#9733; scoring and semantic PII auto-scrubbing &mdash; or set <code>LLM_ENABLED=false</code> (or toggle live in the Web UI) for 100% deterministic heuristic scoring from build/test verification and anti-pattern signals.
+            </p>
+            <div class="chip-list">
+              <span class="chip chip-purple">LLM_ENABLED=false</span>
+              <span class="chip">Doom-Loop Detector</span>
+              <span class="chip">1&ndash;5&#9733; Heuristics</span>
+            </div>
+          </article>
+
+          <!-- 4. 9 Post-Training Export Formats -->
+          <article class="card">
+            <div class="card-head">
+              <span class="card-icon icon-blue">04</span>
+              <span class="card-tag">CUDA &amp; Apple Silicon</span>
+            </div>
+            <h3>9 Post-Training Export Formats</h3>
+            <p>
+              Synthesizes OpenAI <code>tools</code> JSON Schemas, enforces strict <code>tool_calls</code> &harr; <code>tool</code> pairing, budgets <code>16k</code>&ndash;<code>128k</code> student context windows, and exports SFT (<code>opencode-sft/v2</code>), Preference (<code>DPO</code>/<code>ORPO</code>/<code>CPO</code>), <code>GRPO</code>, <code>KTO</code>, <code>Online RL</code>, <code>PRM</code>, <code>LLaMA-Factory</code>, <code>veRL</code>, and <code>NeMo SteerLM</code>.
+            </p>
+            <div class="chip-list">
+              <span class="chip chip-blue">TRL</span>
+              <span class="chip chip-blue">Unsloth</span>
+              <span class="chip chip-blue">Axolotl</span>
+              <span class="chip chip-blue">LLaMA-Factory</span>
+              <span class="chip chip-blue">veRL</span>
+              <span class="chip chip-blue">NeMo SteerLM</span>
+              <span class="chip chip-purple">mlx-lm-lora</span>
+            </div>
+          </article>
+
+          <!-- 5. 38-Stack Tech Detector v3 & In-Drawer Stack Lens -->
+          <article class="card">
+            <div class="card-head">
+              <span class="card-icon icon-purple">05</span>
+              <span class="card-tag">Corpus Slicing</span>
+            </div>
+            <h3>38-Stack Outcome-Correlated Tech Detector v3 &amp; In-Drawer Stack Lens</h3>
+            <p>
+              Classifies trajectories across 38 stacks using outcome-correlated tool execution (ignoring failed <code>ENOENT</code> probes and ephemeral <code>python3 -c</code> / <code>node -e</code> one-liners), plus 1-shot LLM verification and manual Stack Pinning. Inside the Trajectory Drawer, clicking any pin lights up matching turns on the minimap &amp; heatmap with exact-line cycling.
+            </p>
+            <div class="chip-list">
+              <span class="chip chip-purple">38 Tech Stacks</span>
+              <span class="chip">Minimap Stack Lens</span>
+              <span class="chip">Line Spotlight 1/N</span>
+            </div>
+          </article>
+
+          <!-- 6. Mobile-First & Browser-Trusted HTTPS -->
+          <article class="card">
+            <div class="card-head">
+              <span class="card-icon icon-green">06</span>
+              <span class="card-tag">Local CA + Tailscale</span>
+            </div>
+            <h3>Mobile-First UI &amp; Browser-Trusted HTTPS</h3>
+            <p>
+              Touch-responsive card layouts and a full-screen <code>100dvh</code> Trace Drawer work cleanly on iPhone and Android without horizontal overflow. Dual HTTP/HTTPS multiplexing supports hot-reloaded 365-day Local Root CA certificates with one-tap iOS <code>.mobileconfig</code> profiles and zero-install Tailscale <code>*.ts.net</code> Let's Encrypt TLS.
+            </p>
+            <div class="chip-list">
+              <span class="chip chip-green">.mobileconfig Root CA</span>
+              <span class="chip chip-green">Tailscale Let's Encrypt</span>
+              <span class="chip">127.0.0.1 Default</span>
+            </div>
+          </article>
+        </div>
+
+        <div class="pipeline-bar" aria-label="6-stage dataset pipeline overview">
+          <div class="step">
+            <span class="step-num">STAGE 01</span>
+            <strong>Ingest &amp; Rescue</strong>
+            <span>Read-only mounts + <code>LISTEN/NOTIFY</code> sub-second wakeups into Postgres 16 <code>JSONB</code>.</span>
+          </div>
+          <div class="step">
+            <span class="step-num">STAGE 02</span>
+            <strong>HMAC Privacy Scrub</strong>
+            <span>Session-consistent surrogates + sensitive credential payload blanking before DB write.</span>
+          </div>
+          <div class="step">
+            <span class="step-num">STAGE 03</span>
+            <strong>Score &amp; Tag 38 Stacks</strong>
+            <span>Deterministic verification &amp; anti-pattern heuristics + optional Local LLM Judge.</span>
+          </div>
+          <div class="step">
+            <span class="step-num">STAGE 04</span>
+            <strong>Zero-Leak Export</strong>
+            <span>Tool-schema synthesis, context budgeting, repo-grouped split &amp; <code>verify_zero_leaks()</code>.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker">Get Started</div>
+          <h2>Up and Archiving in 30 Seconds</h2>
+          <p class="section-desc">
+            Runs locally via Docker Compose with PostgreSQL bound strictly to <code>127.0.0.1:5433</code> and all host agent transcript folders mounted read-only.
+          </p>
+        </div>
+
+        <div class="quickstart-grid">
+          <div class="code-card">
+            <div class="code-card-head">
+              <span class="code-card-title">30-Second Quick Start (Docker Compose)</span>
+              <button class="copy-btn" type="button" data-copy-target="snippet-quickstart">Copy</button>
+            </div>
+            <pre id="snippet-quickstart">git clone https://github.com/cguldogan/Agent-Trace-Collector.git
+cd Agent-Trace-Collector
+cp .env.example .env
+docker compose up -d --build</pre>
+            <div class="code-card-foot">
+              Open <code>http://127.0.0.1:8430</code> (or run <code>./scripts/setup-trusted-ssl.sh --trust-macos</code> / <code>--tailscale</code> for browser-trusted HTTPS). Set <code>LLM_ENABLED=false</code> in <code>.env</code> for zero-LLM heuristic mode.
+            </div>
+          </div>
+
+          <div class="code-card">
+            <div class="code-card-head">
+              <span class="code-card-title">Prebuilt Multi-Arch Image (GHCR)</span>
+              <button class="copy-btn" type="button" data-copy-target="snippet-ghcr">Copy</button>
+            </div>
+            <pre id="snippet-ghcr">docker pull ghcr.io/cguldogan/agent-trace-collector:latest</pre>
+            <div class="code-card-foot">
+              Published automatically for <code>linux/amd64</code> (x86_64 servers / CUDA workstations) and <code>linux/arm64</code> (Apple Silicon Macs / DGX Spark). Stream datasets remotely via <code>POST /api/export</code>.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>
+        <strong>Agent Trace Collector</strong> <code>v1.10.3</code> &middot; Released under the MIT License &middot; Copyright &copy; 2026 Can Guldogan
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/cguldogan/Agent-Trace-Collector" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/cguldogan/Agent-Trace-Collector/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/cguldogan/Agent-Trace-Collector/pkgs/container/agent-trace-collector" target="_blank" rel="noopener">GHCR</a>
+        <a href="https://github.com/cguldogan/Agent-Trace-Collector/blob/main/SECURITY.md" target="_blank" rel="noopener">Security &amp; Privacy</a>
+        <a href="https://github.com/cguldogan/Agent-Trace-Collector/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var buttons = document.querySelectorAll(".copy-btn[data-copy-target]");
+      for (var i = 0; i < buttons.length; i++) {
+        buttons[i].addEventListener("click", function () {
+          var btn = this;
+          var targetId = btn.getAttribute("data-copy-target");
+          var pre = document.getElementById(targetId);
+          if (!pre) return;
+          var text = pre.textContent || "";
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              btn.textContent = "Copied!";
+              btn.classList.add("copied");
+              setTimeout(function () {
+                btn.textContent = "Copy";
+                btn.classList.remove("copied");
+              }, 1800);
+            });
+          }
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

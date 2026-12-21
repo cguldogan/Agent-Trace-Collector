@@ -1,7 +1,30 @@
 {
-  "version": "1.10.2",
+  "version": "1.10.3",
   "released_at": "2026-12-21",
+  "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "1.10.3",
+      "date": "2026-12-21",
+      "title": "Public Release Readiness, Multi-Arch GHCR Container Package, GitHub Pages & Optional Heuristic-Only Mode",
+      "highlights": [
+        {
+          "tag": "Release",
+          "title": "Multi-Arch GHCR Container Package (linux/amd64 + linux/arm64), GitHub Pages & Automated CI",
+          "desc": "Publishes prebuilt multi-architecture container images to ghcr.io/cguldogan/agent-trace-collector alongside a static GitHub Pages showcase site, automated Python + Node VM + OpenSSL CI workflows, MIT LICENSE, SECURITY.md, and pyproject.toml metadata."
+        },
+        {
+          "tag": "Curation",
+          "title": "Optional No-LLM Heuristic-Only Mode & Dataset Builder Score-Source Selector",
+          "desc": "Adds 1-click Heuristic-Only Mode (LLM_ENABLED=false + pre-flight endpoint circuit-breaker + Dataset Builder score_source selector: Auto, Heuristic Only, or LLM Judge Only) so users without a Local/API LLM Judge get full 1–5★ scoring, privacy scrubbing, and exports offline."
+        },
+        {
+          "tag": "Security",
+          "title": "Automatic SSL Setup Popup (with Skip Option) & Custom Multi-Resolution Brand Favicons",
+          "desc": "Prompts users to complete browser-trusted HTTPS setup on plain-HTTP or unconfigured fallback visits (unless skipped via Don't Ask Again), and serves custom dark-mode SVG, multi-size ICO, and 180x180 Apple Touch icons."
+        }
+      ]
+    },
     {
       "version": "1.10.2",
       "date": "2026-12-21",

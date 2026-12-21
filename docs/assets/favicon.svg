@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="2" y1="2" x2="62" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#161f2e"/>
+      <stop offset="55%" stop-color="#111722"/>
+      <stop offset="100%" stop-color="#0d1117"/>
+    </linearGradient>
+    <radialGradient id="glowBlue" cx="18" cy="32" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#58a6ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowGreen" cx="46" cy="32" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3fb950" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#3fb950" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edgeTop" x1="14" y1="32" x2="39" y2="25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58a6ff"/>
+      <stop offset="55%" stop-color="#bc8cff"/>
+      <stop offset="100%" stop-color="#3fb950"/>
+    </linearGradient>
+    <linearGradient id="edgeMid" x1="14" y1="32" x2="38" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58a6ff"/>
+      <stop offset="100%" stop-color="#3fb950"/>
+    </linearGradient>
+    <linearGradient id="edgeBot" x1="14" y1="32" x2="39" y2="39" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58a6ff"/>
+      <stop offset="65%" stop-color="#58a6ff"/>
+      <stop offset="100%" stop-color="#3fb950"/>
+    </linearGradient>
+    <linearGradient id="shieldFill" x1="36.5" y1="19.5" x2="55.5" y2="45.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#152c24"/>
+      <stop offset="100%" stop-color="#0f1d18"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded dark UI card -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)"/>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#glowBlue)"/>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#glowGreen)"/>
+  <rect x="2" y="2" width="60" height="60" rx="14" stroke="#30363d" stroke-width="2"/>
+
+  <!-- Branching multi-agent trajectory DAG -->
+  <path d="M 14 32 C 19.5 32, 20.5 16, 28 16 C 34.5 16, 35.5 25, 39 27"
+        stroke="url(#edgeTop)" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M 14 32 L 38 32"
+        stroke="url(#edgeMid)" stroke-width="2.8" stroke-linecap="round" stroke-opacity="0.85"/>
+  <path d="M 14 32 C 19.5 32, 20.5 48, 28 48 C 34.5 48, 35.5 39, 39 37"
+        stroke="url(#edgeBot)" stroke-width="3.2" stroke-linecap="round"/>
+
+  <!-- SFT-Safe Privacy Firewall & Quality Judge shield -->
+  <path d="M 46 19.5 L 55.5 23 C 55.5 34.5, 51.5 41.5, 46 45.5 C 40.5 41.5, 36.5 34.5, 36.5 23 Z"
+        fill="url(#shieldFill)" stroke="#3fb950" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M 41.8 32.3 L 44.8 35.5 L 50.6 28.7"
+        stroke="#56d364" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Trajectory nodes: root (blue), subagent branch (purple), tool branch (blue) -->
+  <circle cx="14" cy="32" r="7.2" fill="#58a6ff" fill-opacity="0.18"/>
+  <circle cx="14" cy="32" r="5" fill="#58a6ff"/>
+  <circle cx="14" cy="32" r="2.1" fill="#0d1117"/>
+
+  <circle cx="28" cy="16" r="6.4" fill="#bc8cff" fill-opacity="0.18"/>
+  <circle cx="28" cy="16" r="4.4" fill="#bc8cff"/>
+  <circle cx="28" cy="16" r="1.8" fill="#0d1117"/>
+
+  <circle cx="28" cy="48" r="6.4" fill="#58a6ff" fill-opacity="0.18"/>
+  <circle cx="28" cy="48" r="4.4" fill="#58a6ff"/>
+  <circle cx="28" cy="48" r="1.8" fill="#0d1117"/>
+</svg>

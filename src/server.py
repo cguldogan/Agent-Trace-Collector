@@ -111,9 +111,9 @@ def _is_tailscale_host_alias(hostname: str, ts_dns_san: str) -> bool:
 def _resolve_canonical_https_host(raw_host: str, sans: Sequence[str], default_port: int) -> str:
     """Resolve the best HTTPS `Host[:port]` for redirects:
     - Honors explicit `HTTPS_REDIRECT_HOST` override if set.
-    - When the active TLS certificate includes a Tailscale MagicDNS SAN (`*.ts.net`, e.g. `mac-mini.billfish-mora.ts.net`)
+    - When the active TLS certificate includes a Tailscale MagicDNS SAN (`*.ts.net`, e.g. `collector.tailnet-demo.ts.net`)
       and the client connected via a raw Tailscale IP (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) or short MagicDNS name
-      (`mac-mini`), rewrites the redirect target to `<host>.<tailnet>.ts.net[:port]` so Let's Encrypt HTTPS validates cleanly."""
+      (`collector`), rewrites the redirect target to `<host>.<tailnet>.ts.net[:port]` so Let's Encrypt HTTPS validates cleanly."""
     hostname, port = _split_host_and_port(raw_host)
     eff_port = port if port is not None else default_port
 

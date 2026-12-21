@@ -19,7 +19,7 @@ services:
 
   worker:
     build: .
-    image: agent-trace-collector:latest
+    image: ${COLLECTOR_IMAGE:-agent-trace-collector:latest}
     container_name: agent-trace-worker
     command: ["python3", "-m", "src.worker"]
     restart: unless-stopped
@@ -64,8 +64,8 @@ services:
       retries: 3
 
   web:
-    image: agent-trace-collector:latest
-    pull_policy: never
+    build: .
+    image: ${COLLECTOR_IMAGE:-agent-trace-collector:latest}
     container_name: agent-trace-web
     command: ["python3", "-m", "src.server"]
     restart: unless-stopped
