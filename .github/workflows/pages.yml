@@ -21,6 +21,7 @@ concurrency:
 jobs:
   deploy:
     name: Deploy static site from ./docs
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
