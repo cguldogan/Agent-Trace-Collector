@@ -26,6 +26,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-traces}:${POSTGRES_PASSWORD:-traces_local_pw}@db:5432/${POSTGRES_DB:-agent_traces}
       HOST_HOME: ${HOME}
@@ -74,6 +76,8 @@ services:
         condition: service_healthy
     ports:
       - "${BIND_HOST:-0.0.0.0}:8430:8430"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-traces}:${POSTGRES_PASSWORD:-traces_local_pw}@db:5432/${POSTGRES_DB:-agent_traces}
       INGEST_TOKEN: ${INGEST_TOKEN:?set INGEST_TOKEN in .env}

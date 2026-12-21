@@ -925,6 +925,17 @@
           </p>
         </div>
 
+        <div class="code-card" style="margin-bottom: 16px; border-color: rgba(88, 166, 255, 0.42);">
+          <div class="code-card-head">
+            <span class="code-card-title">&#129302; 1-Prompt Install with Any AI Coding Agent (Claude Code / Codex / OpenCode / Antigravity)</span>
+            <button class="copy-btn" type="button" data-copy-target="snippet-agent-prompt">Copy Prompt</button>
+          </div>
+          <pre id="snippet-agent-prompt" style="white-space: pre-wrap;">Install and start https://github.com/cguldogan/Agent-Trace-Collector on my machine by following the "AI Agent Autonomous Install Playbook" in its README.md: verify Docker is running, pre-create user-owned trace directories, generate random secrets in .env, auto-detect if I have a local OpenAI-compatible LLM running (Ollama :11434, LiteLLM :4000, LM Studio :1234/:3456, vLLM :8000) or set LLM_ENABLED=false for Heuristic-Only Mode if none is running, launch the stack, verify /healthz and /api/stats, and share my live dashboard URL.</pre>
+          <div class="code-card-foot">
+            <code>README.md</code> includes a deterministic machine-readable playbook that auto-detects local LLM endpoints, prevents root-owned Linux dotfolders, generates cryptographic tokens, and verifies health automatically.
+          </div>
+        </div>
+
         <div class="quickstart-grid">
           <div class="code-card">
             <div class="code-card-head">

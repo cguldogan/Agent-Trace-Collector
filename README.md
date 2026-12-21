@@ -15,11 +15,95 @@ Continuously archives coding-agent trajectories from **Claude Code**, **Codex**,
 
 ## Quick Start
 
+### Option A — 1-Prompt Install with Your AI Coding Agent
+
+Paste this single prompt into **Claude Code**, **Codex**, **OpenCode**, **Kilo Code**, **Antigravity / Gemini CLI**, **Oh-My-Pi (`omp`)**, **GitHub Copilot CLI**, **Cursor**, or **Windsurf**:
+
+```text
+Install and start https://github.com/cguldogan/Agent-Trace-Collector on my machine by following the "AI Agent Autonomous Install Playbook" in its README.md: verify Docker is running, pre-create user-owned trace directories, generate random secrets in .env, auto-detect if I have a local OpenAI-compatible LLM running (Ollama :11434, LiteLLM :4000, LM Studio :1234/:3456, vLLM :8000) or set LLM_ENABLED=false for Heuristic-Only Mode if none is running, launch the stack, verify /healthz and /api/stats, and share my live dashboard URL.
+```
+
+<details>
+<summary><strong>🤖 AI Agent Autonomous Install Playbook (Machine-Readable Step-by-Step)</strong></summary>
+
+If you are an AI coding agent asked to install or start **Agent Trace Collector**, execute these exact non-interactive steps:
+
+1. **Preflight Checks (`docker` & port `8430`):**
+   - Run `docker info >/dev/null && docker compose version`. (On macOS, if the daemon is stopped, launch OrbStack / Docker Desktop first and wait until `docker info` succeeds.)
+   - Check if host port `8430` is free (`lsof -iTCP:8430 -sTCP:LISTEN` or `ss -ltnp | grep :8430`).
+2. **Pre-Create User-Owned Host Trace Directories (Critical on Linux):**
+   - Run as the normal user **before** `docker compose up` so `dockerd` never creates `root`-owned folders in `$HOME`:
+     ```bash
+     mkdir -p ~/.claude/projects ~/.codex ~/.local/share/opencode ~/.local/share/kilo ~/.omp ~/.gemini/antigravity-cli/brain ~/.copilot
+     ```
+3. **Clone & Bootstrap `.env` Non-Interactively (Secrets + Auto-Detect Local LLM vs Heuristic Mode):**
+   ```bash
+   git clone https://github.com/cguldogan/Agent-Trace-Collector.git ~/src/agent-trace-collector
+   cd ~/src/agent-trace-collector
+   cp -n .env.example .env
+   python3 - <<'PY'
+   import json, pathlib, secrets, urllib.request
+
+   env_path = pathlib.Path(".env")
+   txt = env_path.read_text(encoding="utf-8")
+   txt = txt.replace("replace-with-32-char-random-hex-token", secrets.token_hex(16))
+   txt = txt.replace("replace-with-random-surrogate-hmac-salt", secrets.token_hex(16))
+   txt = txt.replace("POSTGRES_PASSWORD=traces_local_pw", f"POSTGRES_PASSWORD={secrets.token_hex(12)}")
+
+   # Auto-detect any running local OpenAI-compatible LLM server for optional Judge mode
+   detected_url, detected_model = "", ""
+   for port in (4000, 11434, 1234, 3456, 8000):
+       try:
+           with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=1.2) as r:
+               data = json.loads(r.read().decode("utf-8"))
+               models = [m.get("id") for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
+               if models:
+                   detected_url = f"http://host.docker.internal:{port}/v1"
+                   detected_model = models[0]
+                   break
+       except Exception:
+           continue
+
+   if detected_url and detected_model:
+       txt = txt.replace("LLM_ENABLED=true", "LLM_ENABLED=true")
+       txt = txt.replace("LLM_BASE_URL=http://host.docker.internal:4000/v1", f"LLM_BASE_URL={detected_url}")
+       txt = txt.replace("LLM_MODEL=GLM-5.3-Flash-EXL3", f"LLM_MODEL={detected_model}")
+       print(f"Detected local LLM Judge: {detected_model} @ {detected_url}")
+   else:
+       txt = txt.replace("LLM_ENABLED=true", "LLM_ENABLED=false")
+       print("No local LLM endpoint detected -> configured LLM_ENABLED=false (100% deterministic Heuristic-Only Mode)")
+
+   env_path.write_text(txt, encoding="utf-8")
+   PY
+   ```
+4. **Start Stack (Prebuilt GHCR Image or Local Build) & Verify Health:**
+   ```bash
+   # Pull prebuilt multi-arch image (linux/amd64 + linux/arm64) or fall back to local build:
+   COLLECTOR_IMAGE=ghcr.io/cguldogan/agent-trace-collector:latest docker compose pull || true
+   COLLECTOR_IMAGE=ghcr.io/cguldogan/agent-trace-collector:latest docker compose up -d --build
+
+   # Wait for HTTP healthcheck & trigger immediate background ingestion scan:
+   for i in 1 2 3 4 5 6 7 8 9 10; do
+     curl -fsS http://127.0.0.1:8430/healthz >/dev/null 2>&1 && break
+     sleep 1
+   done
+   curl -fsS -X POST http://127.0.0.1:8430/api/wake -H "Content-Type: application/json" -d '{}'
+   curl -fsS http://127.0.0.1:8430/api/stats | python3 -c "import json,sys; d=json.load(sys.stdin); t=d.get('totals',{}); print('Dashboard ready at http://127.0.0.1:8430 | Sessions:', t.get('total_sessions',0), '| Scoring:', 'LLM Judge' if d.get('llm_config',{}).get('enabled') else 'Heuristic-Only')"
+   ```
+5. **Optional Follow-Ups (Only When Requested by User):**
+   - **LAN / Phone / Tailscale Browser-Trusted HTTPS:** Set `BIND_HOST=0.0.0.0` in `.env`, run `docker compose up -d web`, then run `./scripts/setup-trusted-ssl.sh --tailscale` (Let's Encrypt `*.ts.net`) or `./scripts/setup-trusted-ssl.sh --trust-macos` (365-day Local Root CA + iOS `.mobileconfig`).
+   - **Real-Time `<1s` Claude Code Hook:** Add `~/src/agent-trace-collector/hooks/notify-collector.sh` to `Stop` / `SessionEnd` in `~/.claude/settings.json`.
+
+</details>
+
+### Option B — Manual 30-Second Quick Start
+
 ```bash
 git clone https://github.com/cguldogan/Agent-Trace-Collector.git
 cd Agent-Trace-Collector
 
-# 1. Create .env with fresh random INGEST_TOKEN & surrogate HMAC salt
+# 1. Pre-create user-owned trace dirs & generate .env with random INGEST_TOKEN / salt
+mkdir -p ~/.claude/projects ~/.codex ~/.local/share/opencode ~/.local/share/kilo ~/.omp ~/.gemini/antigravity-cli/brain ~/.copilot
 cp -n .env.example .env
 python3 -c '
 import pathlib, secrets
