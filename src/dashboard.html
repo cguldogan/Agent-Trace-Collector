@@ -6,6 +6,9 @@
 <meta name="theme-color" content="#131822" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<link rel="alternate icon" type="image/x-icon" href="/favicon.ico" />
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
 <title>Agent Trace Collector — SFT Dataset Platform</title>
 <style>
   :root {
@@ -1709,6 +1712,70 @@
     background: #0d121a;
     margin-bottom: 12px;
   }
+  .ssl-prompt-callout {
+    border: 1px solid rgba(210, 153, 34, 0.45);
+    background: linear-gradient(180deg, rgba(210, 153, 34, 0.13), rgba(210, 153, 34, 0.05));
+    border-radius: 9px;
+    padding: 11px 14px;
+    margin-bottom: 12px;
+    font-size: 12.3px;
+    line-height: 1.48;
+  }
+  .ssl-reject-btn {
+    font-size: 12px;
+    padding: 5px 10px;
+    color: var(--muted);
+    border-color: rgba(139, 150, 168, 0.36);
+    background: rgba(139, 150, 168, 0.08);
+  }
+  .ssl-reject-btn:hover {
+    color: var(--text);
+    border-color: rgba(248, 81, 73, 0.5);
+    background: rgba(248, 81, 73, 0.12);
+  }
+  .curation-mode-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .curation-mode-card {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 11px 13px;
+    background: #0d121a;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .curation-mode-card:hover {
+    border-color: rgba(88, 166, 255, 0.48);
+  }
+  .curation-mode-card.active-llm {
+    border-color: var(--purple);
+    background: linear-gradient(180deg, rgba(188, 140, 255, 0.13), rgba(188, 140, 255, 0.03));
+  }
+  .curation-mode-card.active-heur {
+    border-color: var(--green);
+    background: linear-gradient(180deg, rgba(63, 185, 80, 0.13), rgba(63, 185, 80, 0.03));
+  }
+  .llm-disabled-dim {
+    opacity: 0.48;
+    transition: opacity 0.15s ease;
+  }
+  .overview-nollm-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    border-radius: 9px;
+    border: 1px solid rgba(88, 166, 255, 0.36);
+    background: linear-gradient(90deg, rgba(88, 166, 255, 0.11), rgba(63, 185, 80, 0.07));
+    font-size: 12.5px;
+  }
   .ssl-san-list {
     display: flex;
     flex-wrap: wrap;
@@ -2718,12 +2785,13 @@
   <button class="tab active" onclick="switchTab('overview', this)"><span class="lbl-desktop">Corpus Overview</span><span class="lbl-mobile">Overview</span></button>
   <button class="tab" onclick="switchTab('explorer', this)"><span class="lbl-desktop">Trajectory Explorer &amp; Privacy Review</span><span class="lbl-mobile">Trajectories</span></button>
   <button class="tab" onclick="switchTab('builder', this)"><span class="lbl-desktop">Dataset Builder (SFT / DPO / GRPO / RL)</span><span class="lbl-mobile">Builder</span></button>
-  <button class="tab" onclick="switchTab('llm', this)"><span class="lbl-desktop">Local LLM Judge &amp; PII Config</span><span class="lbl-mobile">LLM &amp; Privacy</span></button>
+  <button class="tab" id="tabBtnLlm" onclick="switchTab('llm', this)"><span class="lbl-desktop">LLM Judge / Heuristic &amp; PII</span><span class="lbl-mobile">Scoring &amp; PII</span></button>
 </div>
 
 <main>
   <!-- TAB 1: OVERVIEW -->
   <section id="tab-overview">
+    <div id="noLlmOverviewCallout" class="overview-nollm-bar hidden"></div>
     <div class="kpis" id="kpiGrid"></div>
     <div class="grid-2">
       <div class="card">
@@ -2932,12 +3000,20 @@
           <input type="text" id="exModelPrefix" placeholder="All frontier teachers (or e.g. claude-opus, gpt-5)" oninput="previewExportCount(160)" />
         </div>
         <div class="field">
-          <label>Minimum Quality Score (Positive / Chosen) <span class="tip" tabindex="0" data-tip="Uses Local LLM score when available. For Preference (DPO/ORPO/DSLA), ≥ 4 selects 'chosen' trajectories while real failed steps &amp; ≤ 2★ retries automatically supply 'rejected' pairs.">?</span></label>
+          <label>Minimum Quality Score (Positive / Chosen) <span class="tip" tabindex="0" data-tip="Uses Local LLM score when available, or deterministic 1–5★ heuristic score automatically when running without an LLM Judge. For Preference (DPO/ORPO/DSLA), ≥ 4 selects 'chosen' trajectories while real failed steps &amp; ≤ 2★ retries supply 'rejected' pairs.">?</span></label>
           <select id="exMinScore" onchange="previewExportCount()">
             <option value="4" selected>≥ 4 (Completed / Verified — Recommended)</option>
             <option value="5">= 5 (Strictly Verified Only)</option>
             <option value="3">≥ 3 (Plausibly Completed)</option>
             <option value="1">≥ 1 (All Valid Sessions)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Quality Score Source <span class="tip" tabindex="0" data-tip="'Auto' seamlessly uses LLM Judge verdicts when present and falls back to 1–5★ deterministic heuristic scoring (test/build verification, tool outcomes, anti-pattern signals) when you don't run an LLM Judge. Pick 'Heuristic Only' for pure deterministic selection or 'LLM Judge Only' to require an LLM score.">?</span></label>
+          <select id="exScoreSource" onchange="previewExportCount()">
+            <option value="effective" selected>Auto — LLM Judge or Heuristic (Works Without LLM)</option>
+            <option value="heuristic">Heuristic Only — 100% Deterministic (No LLM Judge)</option>
+            <option value="llm_only">LLM Judge Only — Require LLM Verdict</option>
           </select>
         </div>
         <div class="field">
@@ -3024,25 +3100,53 @@
     </div>
   </section>
 
-  <!-- TAB 4: LOCAL LLM JUDGE & PII AUDITOR CONFIG -->
+  <!-- TAB 4: LOCAL LLM JUDGE / HEURISTIC MODE & PII AUDITOR CONFIG -->
   <section id="tab-llm" class="hidden">
     <div class="card" style="margin-bottom:16px">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px">
         <div>
-          <h3 style="margin:0">Local LLM Quality Judge & Semantic PII Auditor Configuration</h3>
+          <h3 style="margin:0">Trajectory Scoring Mode, Local LLM Judge &amp; Privacy Firewall</h3>
           <div style="color:var(--muted);font-size:12px;margin-top:3px">
-            Model-agnostic OpenAI-compatible settings persisted in PostgreSQL. Swap endpoints or upgrade to newer local models anytime without rebuilding containers.
+            Run with an OpenAI-compatible Local/API LLM Judge, or switch to <strong>No LLM Judge (Heuristic-Only Mode)</strong> for 100% offline deterministic scoring &amp; privacy scrubbing.
           </div>
         </div>
         <div class="pill" id="llmProgressBadge">LLM Judged: 0</div>
       </div>
 
+      <div class="curation-mode-grid" role="radiogroup" aria-label="Trajectory Scoring Mode">
+        <div id="modeCardLlm" class="curation-mode-card active-llm" tabindex="0" role="radio" aria-checked="true" onclick="selectCurationMode(true, true)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectCurationMode(true,true);}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <strong style="font-size:13.5px;color:var(--text)">🤖 LLM Judge + Semantic PII Scrubber</strong>
+            <span id="modeBadgeLlm" class="badge b-claude">Active</span>
+          </div>
+          <div style="font-size:11.8px;color:var(--muted);margin-top:5px;line-height:1.45">
+            Connects to any OpenAI-compatible endpoint (<code>LiteLLM</code>, <code>LM Studio</code>, <code>vLLM</code>, <code>Ollama</code>, <code>OpenAI</code>) for 1–5★ multi-axis judging, 1-shot tech-stack verification, and semantic PII auto-scrubbing.
+          </div>
+        </div>
+        <div id="modeCardHeuristic" class="curation-mode-card" tabindex="0" role="radio" aria-checked="false" onclick="selectCurationMode(false, true)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectCurationMode(false,true);}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <strong style="font-size:13.5px;color:var(--text)">⚡ No LLM Judge — Heuristic &amp; Firewall Only</strong>
+            <span id="modeBadgeHeuristic" class="badge b-sig-muted">Click to Use</span>
+          </div>
+          <div style="font-size:11.8px;color:var(--muted);margin-top:5px;line-height:1.45">
+            Don't have a local LLM running? Scores trajectories 1–5★ deterministically via test/build verification, tool error ratios &amp; anti-pattern signals while keeping the SFT Privacy Firewall, Tech Detector v3 &amp; all 9 Dataset Exports active.
+          </div>
+        </div>
+      </div>
+
+      <div id="heuristicModeInfoBanner" class="hidden" style="margin-bottom:14px;padding:10px 13px;border-radius:8px;border:1px solid rgba(63,185,80,0.42);background:rgba(63,185,80,0.09);font-size:12.2px;line-height:1.48">
+        <strong style="color:var(--green)">✓ Heuristic-Only Mode Active (No LLM Judge Required):</strong>
+        <span style="color:var(--muted)">Background LLM calls are disabled. Every ingested trajectory receives a 1–5★ <code>heuristic_score</code>, deterministic SFT Privacy Firewall surrogate scrubbing, and v3 Tech Stack tagging automatically — ready for Dataset Builder exports with zero GPU/API dependency.</span>
+      </div>
+
+      <div id="llmEndpointControlsWrap">
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;align-items:center">
         <span style="font-size:12px;color:var(--muted)">Endpoint Presets:</span>
         <button onclick="setEndpointPreset('http://host.docker.internal:4000/v1')">LiteLLM Gateway (:4000)</button>
         <button onclick="setEndpointPreset('http://host.docker.internal:3456/v1')">LM Studio (:3456)</button>
         <button onclick="setEndpointPreset('http://host.docker.internal:8000/v1')">Local vLLM (:8000)</button>
         <button onclick="setEndpointPreset('http://host.docker.internal:11434/v1')">Ollama (:11434)</button>
+        <button type="button" onclick="selectCurationMode(false, true)" style="border-color:rgba(63,185,80,0.48);color:var(--green)" title="Disable LLM Judge and use 100% deterministic heuristic scoring + privacy firewall">⚡ No LLM (Heuristic Only)</button>
       </div>
 
       <div class="form-grid">
@@ -3138,15 +3242,16 @@
         </div>
         <textarea id="llmSystemPrompt" rows="11" class="mono" spellcheck="false" style="font-size:12px;line-height:1.45;resize:vertical"></textarea>
       </div>
+      </div>
 
       <div class="action-bar">
         <button class="primary" onclick="saveLlmConfig()">Save Configuration</button>
-        <button onclick="testLlmConnection()" id="testLlmBtn">Test Model Connection</button>
-        <button onclick="runLlmBatchNow()" id="runLlmBtn" style="border-color:var(--purple);color:var(--purple)">Run Judge Batch Now in Background</button>
-        <button onclick="triggerAutoScrub(this)" style="border-color:var(--accent);color:var(--accent)">Auto-Scrub Quarantined Sessions Now</button>
-        <button onclick="triggerTechStackLlmVerify(this)" style="border-color:var(--accent);color:var(--accent)" title="Fast 1-shot LLM pass that verifies SFT-relevant tech stacks across all sessions without re-running PII chunks or altering quality scores">Verify Tech Stacks with LLM (Entire Corpus)</button>
-        <button onclick="triggerPartialRescan(this)" style="border-color:var(--purple);color:var(--purple)">Re-Judge Partial Large Sessions Only</button>
-        <button onclick="triggerFullPrivacyRescan(this)" style="border-color:var(--green);color:var(--green)">Re-Scan &amp; Re-Evaluate Privacy (Entire Corpus)</button>
+        <button onclick="testLlmConnection()" id="testLlmBtn" class="llm-action-only">Test Model Connection</button>
+        <button onclick="runLlmBatchNow()" id="runLlmBtn" class="llm-action-only" style="border-color:var(--purple);color:var(--purple)">Run Judge Batch Now in Background</button>
+        <button onclick="triggerAutoScrub(this)" id="autoScrubLlmBtn" class="llm-action-only" style="border-color:var(--accent);color:var(--accent)">Auto-Scrub Quarantined Sessions Now</button>
+        <button onclick="triggerTechStackLlmVerify(this)" id="verifyTechLlmBtn" class="llm-action-only" style="border-color:var(--accent);color:var(--accent)" title="Fast 1-shot LLM pass that verifies SFT-relevant tech stacks across all sessions without re-running PII chunks or altering quality scores">Verify Tech Stacks with LLM (Entire Corpus)</button>
+        <button onclick="triggerPartialRescan(this)" id="partialRescanLlmBtn" class="llm-action-only" style="border-color:var(--purple);color:var(--purple)">Re-Judge Partial Large Sessions Only</button>
+        <button onclick="triggerFullPrivacyRescan(this)" id="fullPrivacyRescanBtn" style="border-color:var(--green);color:var(--green)">Re-Scan &amp; Re-Evaluate Privacy (Entire Corpus)</button>
       </div>
       <div id="llmStatusBox" class="hidden" style="margin-top:14px"></div>
     </div>
@@ -3245,9 +3350,11 @@
     <div class="wn-body" id="sslModalBody">
       <div style="color:var(--muted);padding:12px 2px"><span class="spin-ring"></span>Checking TLS certificate status…</div>
     </div>
-    <div class="wn-foot">
-      <button type="button" onclick="loadSslModalData()" style="font-size:12px;padding:5px 10px">↻ Refresh TLS Status</button>
-      <button type="button" class="primary" onclick="closeSslModal()" style="padding:6px 16px">Done</button>
+    <div class="wn-foot" id="sslModalFoot">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap" id="sslModalFootLeft">
+        <button type="button" onclick="loadSslModalData()" style="font-size:12px;padding:5px 10px">↻ Refresh TLS Status</button>
+      </div>
+      <button type="button" class="primary" id="sslModalClosePrimaryBtn" onclick="closeSslModal()" style="padding:6px 16px">Done</button>
     </div>
   </div>
 </div>
@@ -4416,10 +4523,15 @@ async function loadStats() {
     dot.className = 'dot scanning';
     wtxt.textContent = `Worker: Judging ${w.current_agent || ''}...`;
   } else if (w.last_heartbeat_at) {
-    dot.className = qPending > 0 ? 'dot warn' : 'dot';
-    wtxt.textContent = qPending > 0
-      ? `Worker: Active • ${fmtNum(qPending)} queued • ${fmtNum(t.llm_judged_sessions||0)} judged`
-      : `Worker: Active • ${fmtNum(t.llm_judged_sessions||0)} LLM-judged • ${fmtNum(t.rescued_sessions)} rescued`;
+    const llmOn = lcfg.enabled !== false;
+    dot.className = (llmOn && qPending > 0) ? 'dot warn' : 'dot';
+    if (!llmOn) {
+      wtxt.textContent = `Worker: Active • Heuristic mode • ${fmtNum(t.rescued_sessions || 0)} rescued`;
+    } else if (qPending > 0) {
+      wtxt.textContent = `Worker: Active • ${fmtNum(qPending)} queued • ${fmtNum(t.llm_judged_sessions||0)} judged`;
+    } else {
+      wtxt.textContent = `Worker: Active • ${fmtNum(t.llm_judged_sessions||0)} LLM-judged • ${fmtNum(t.rescued_sessions)} rescued`;
+    }
   } else {
     dot.className = 'dot warn';
     wtxt.textContent = 'Worker: Initializing first scan...';
@@ -4475,7 +4587,36 @@ async function loadStats() {
 
   const progBadge = document.getElementById('llmProgressBadge');
   if (progBadge) {
-    progBadge.innerHTML = `Active Model: <strong class="mono">${esc(lcfg.model || 'none')}</strong> • Judged: <strong>${fmtNum(t.llm_judged_sessions||0)}</strong> / ${fmtNum(t.top_level_sessions||0)} • LLM PII Flags: <strong>${fmtNum(t.llm_pii_flagged_sessions||0)}</strong>`;
+    if (lcfg.enabled === false) {
+      progBadge.innerHTML = `Mode: <strong style="color:var(--green)">⚡ Heuristic-Only (No LLM)</strong> • Prior LLM Judged: <strong>${fmtNum(t.llm_judged_sessions||0)}</strong> / ${fmtNum(t.top_level_sessions||0)}`;
+    } else {
+      progBadge.innerHTML = `Active Model: <strong class="mono">${esc(lcfg.model || 'none')}</strong> • Judged: <strong>${fmtNum(t.llm_judged_sessions||0)}</strong> / ${fmtNum(t.top_level_sessions||0)} • LLM PII Flags: <strong>${fmtNum(t.llm_pii_flagged_sessions||0)}</strong>`;
+    }
+  }
+
+  const noLlmBar = document.getElementById('noLlmOverviewCallout');
+  if (noLlmBar) {
+    let dismissedNoLlm = false;
+    try { dismissedNoLlm = localStorage.getItem('atc_nollm_callout_dismissed') === '1'; } catch (_e) {}
+    const showHint = Boolean(
+      lcfg.enabled !== false &&
+      !dismissedNoLlm &&
+      Number(t.top_level_sessions || 0) > 0 &&
+      Number(t.llm_judged_sessions || 0) === 0 &&
+      w.mode !== 'judging'
+    );
+    if (showHint) {
+      noLlmBar.classList.remove('hidden');
+      noLlmBar.innerHTML =
+        `<div><strong style="color:var(--accent)">💡 Running without a Local LLM Judge?</strong> <span style="color:var(--muted)">Your trajectories are already scored deterministically (1–5★ heuristic + SFT Privacy Firewall + Tech Detector v3).</span></div>` +
+        `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">` +
+          `<button type="button" onclick="switchToHeuristicOnlyMode()" style="font-size:11.8px;padding:4px 10px;border-color:rgba(63,185,80,0.5);color:var(--green)">⚡ Use Heuristic-Only Mode (No LLM)</button>` +
+          `<button type="button" onclick="switchTab('llm', document.getElementById('tabBtnLlm'))" style="font-size:11.8px;padding:4px 10px">Configure LLM Endpoint</button>` +
+          `<button type="button" onclick="dismissNoLlmOverviewCallout()" style="font-size:11.5px;padding:3px 7px;color:var(--muted)" title="Dismiss">✕</button>` +
+        `</div>`;
+    } else {
+      noLlmBar.classList.add('hidden');
+    }
   }
 
   const sel = document.getElementById('intervalSelect');
@@ -4501,9 +4642,11 @@ async function loadStats() {
       <div class="kpi-sub">+ ${fmtNum(t.subagent_sessions)} subagent traces (${fmtNum(t.total_sessions)} total)</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">SFT-Ready (Score ≥ 4, Clean) <span class="tip" tabindex="0" data-tip="High-quality completed trajectories (Score 4★ or 5★) that passed the SFT-Safe Privacy Firewall and are ready to export for fine-tuning.">?</span></div>
+      <div class="kpi-label">SFT-Ready (Score ≥ 4, Clean) <span class="tip" tabindex="0" data-tip="High-quality completed trajectories (Score 4★ or 5★ from LLM Judge or deterministic heuristic scorer) that passed the SFT-Safe Privacy Firewall and are ready to export for fine-tuning.">?</span></div>
       <div class="kpi-val" style="color:var(--green)">${fmtNum(t.sft_ready_sessions)}</div>
-      <div class="kpi-sub">${fmtNum(t.llm_judged_sessions||0)} LLM-judged • ${fmtNum(t.verified_sessions)} test-verified</div>
+      <div class="kpi-sub">${(lcfg.enabled === false && Number(t.llm_judged_sessions || 0) === 0)
+        ? `Heuristic-scored (No LLM) • ${fmtNum(t.verified_sessions)} test-verified`
+        : `${fmtNum(t.llm_judged_sessions||0)} LLM-judged • ${fmtNum(t.verified_sessions)} test-verified`}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Estimated SFT Corpus Tokens <span class="tip" tabindex="0" data-tip="Total approximate token count (characters ÷ 4) across archived trajectories after smart tool-output truncation.">?</span></div>
@@ -4924,6 +5067,8 @@ async function loadSessions(offset) {
         `<span class="badge" style="background:rgba(139,150,168,0.16);color:var(--muted)" title="Skipped from automatic background LLM re-judging">Skipped</span>` +
         `<button onclick="queueSingleRejudge(event, '${encId}', this)" style="white-space:nowrap;padding:2px 7px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Unskip and queue ONLY this session for Local LLM Re-Judge">↻ LLM</button>` +
         `</div>`;
+    } else if (statsCache && statsCache.llm_config && statsCache.llm_config.enabled === false) {
+      actBtnHtml = `<span class="badge b-sig-muted" title="Heuristic-Only Mode active (no LLM Judge configured)">Heuristic</span>`;
     } else {
       actBtnHtml = `<button onclick="queueSingleRejudge(event, '${encId}', this)" style="white-space:nowrap;padding:2px 8px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session for uncapped 2-pass Local LLM Re-Judge &amp; PII scan">↻ LLM</button>`;
     }
@@ -4986,7 +5131,7 @@ async function loadSessions(offset) {
       <td class="mono sc-proj" style="font-size:12px;color:var(--muted)">${esc(s.project)}</td>
       <td class="sc-title"><div>${esc((s.title || '').slice(0, 78))} ${s.task_type ? `<span class="badge" style="background:rgba(88,166,255,0.12);color:var(--accent)">${esc(s.task_type)}</span>` : ''} ${s.source_deleted ? '<span class="badge b-rescued">Rescued</span>' : ''} ${rowWarnBadges.join(' ')}</div>${rowTechHtml}</td>
       <td class="mono sc-counts">${s.message_count}m / ${s.tool_call_count}t</td>
-      <td class="sc-score">${scoreBadge(s.effective_score)} ${s.llm_score != null ? '<span style="font-size:10px;color:var(--purple)" title="Scored by Local LLM">LLM</span>' : ''}</td>
+      <td class="sc-score">${scoreBadge(s.effective_score)} ${s.llm_score != null ? '<span style="font-size:10px;color:var(--purple)" title="Scored by Local LLM">LLM</span>' : '<span style="font-size:10px;color:var(--muted)" title="Scored deterministically by heuristic verifier (tests/builds, tool outcomes, anti-pattern signals)">Heur</span>'}</td>
       <td class="sc-priv">${privacyBadge(s, act)}</td>
       <td class="mono sc-tok">${fmtTokens(s.estimated_sft_tokens)}${costSubHtml}</td>
       <td class="sc-date" style="color:var(--muted);font-size:12px">${esc((s.started_at || '').slice(0, 16).replace('T', ' '))}</td>
@@ -8003,12 +8148,13 @@ async function reloadDrawer() {
         </span>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${(statsCache && statsCache.llm_config && statsCache.llm_config.enabled === false) ? `<span class="badge b-clean" title="Scored deterministically without an LLM Judge — switch modes in LLM Judge / Heuristic &amp; PII tab anytime">⚡ Heuristic-Only Mode</span>` : `
         <button onclick="queueSingleRejudge(event, activeSessionId, this)" style="border-color:var(--purple);color:var(--purple)" title="Queue ONLY this session at Priority #1 on the background worker (uncapped chunks, non-blocking)">Queue LLM Re-Judge (All Chunks)</button>
         <button onclick="rejudgeActiveSession(this)" title="Run Local LLM synchronously now and refresh Drawer immediately">Run Sync Now</button>
         ${(Boolean((s.metadata || {}).judge_skipped) || s.judged_by_model === 'skipped_by_user')
           ? `<button onclick="skipSessionJudge(event, activeSessionId, false, this)" title="Re-enable automatic background LLM judging on future updates">Unskip Auto-Judge</button>`
           : `<button onclick="skipSessionJudge(event, activeSessionId, true, this)" style="border-color:rgba(248,81,73,0.45);color:var(--red)" title="Skip automatic background LLM scans on this trajectory (and abort any in-flight chunks)">Skip Auto-Judge</button>`
-        }
+        }`}
         ${s.privacy_quarantine ? (
           s.privacy_approved
             ? `<button onclick="togglePrivacyApproval(false)">Move Back to Quarantine</button>`
@@ -8064,11 +8210,13 @@ let exportPreviewController = null;
 
 function getBuilderFilters() {
   const techStackRaw = (document.getElementById('exTechStack') ? document.getElementById('exTechStack').value : '').trim();
+  const scoreSourceVal = document.getElementById('exScoreSource') ? document.getElementById('exScoreSource').value : 'effective';
   return {
     agent: document.getElementById('exAgent').value,
     task_type: document.getElementById('exTaskType').value,
     tech_stack: techStackRaw || undefined,
     model_prefix: document.getElementById('exModelPrefix').value.trim(),
+    score_source: scoreSourceVal || 'effective',
     min_score: Number(document.getElementById('exMinScore').value),
     min_tool_calls: Number(document.getElementById('exMinTools').value || 0),
     exclude_quarantined: document.getElementById('exExcludeQuarantined').checked,
@@ -8102,6 +8250,7 @@ async function runExportPreviewFetch() {
     task_type: f.task_type,
     tech_stack: f.tech_stack || '',
     model_prefix: f.model_prefix,
+    score_source: f.score_source || 'effective',
     min_score: f.min_score,
     min_tool_calls: f.min_tool_calls,
     exclude_quarantined: f.exclude_quarantined ? '1' : '0',
@@ -9139,6 +9288,10 @@ function renderWhatsNewModal(priorSeenOverride) {
   document.getElementById('whatsNewBody').innerHTML = html || '<div style="color:var(--muted)">No release notes found.</div>';
 }
 
+let _pendingSslAutoPrompt = false;
+let _resolveWhatsNewReady = null;
+const _whatsNewReadyPromise = new Promise(resolve => { _resolveWhatsNewReady = resolve; });
+
 function openWhatsNewModal(priorSeenOverride) {
   renderWhatsNewModal(priorSeenOverride);
   document.getElementById('whatsNewBackdrop').classList.remove('hidden');
@@ -9152,6 +9305,12 @@ function dismissWhatsNew() {
       versionPayloadCache.update_available ? (versionPayloadCache.latest_version || '') : ''
     );
     updateWhatsNewHeaderBadge();
+  }
+  if (_pendingSslAutoPrompt) {
+    _pendingSslAutoPrompt = false;
+    if (needsSslSetupPrompt(tlsStatusCache) && !isSslPromptRejected(tlsStatusCache) && !isSslPromptSnoozed()) {
+      openSslModal({ autoPrompt: true });
+    }
   }
 }
 
@@ -9201,13 +9360,154 @@ async function checkRemoteUpdatesNow(btn) {
       }
       updateWhatsNewHeaderBadge();
     }
-  } catch (_e) {}
+  } catch (_e) {
+  } finally {
+    if (_resolveWhatsNewReady) _resolveWhatsNewReady();
+  }
 })();
 
 // =========================================================================
-// BROWSER-TRUSTED HTTPS & PHONE ACCESS MODAL
+// BROWSER-TRUSTED HTTPS & PHONE ACCESS MODAL + AUTO-SETUP PROMPT
 // =========================================================================
 let tlsStatusCache = null;
+const SSL_REJECT_STORAGE_KEY = 'atc_ssl_prompt_rejected';
+const SSL_SNOOZE_SESSION_KEY = 'atc_ssl_prompt_snoozed';
+
+function isSslPromptRejected(d) {
+  const data = d || tlsStatusCache || null;
+  let lsRej = false;
+  try { lsRej = localStorage.getItem(SSL_REJECT_STORAGE_KEY) === '1'; } catch (_e) {}
+  const ckRej = readSeenCookie('atc_ssl_rejected') === '1';
+  const dbRej = Boolean(data && data.ssl_prompt_rejected);
+  return Boolean(lsRej || ckRej || dbRej);
+}
+
+function isSslPromptSnoozed() {
+  try {
+    return typeof sessionStorage !== 'undefined' && sessionStorage && sessionStorage.getItem(SSL_SNOOZE_SESSION_KEY) === '1';
+  } catch (_e) {
+    return false;
+  }
+}
+
+function needsSslSetupPrompt(d) {
+  const data = d || tlsStatusCache || {};
+  const isHttpsPage = (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:') || Boolean(data.is_tls_request);
+  if (!isHttpsPage) return true;
+  if (!data.present) return true;
+  if (data.auto_fallback) return true;
+  const mode = String(data.mode || '').toLowerCase();
+  if (mode === 'none' || mode === 'self_signed') return true;
+  if (data.apple_398d_compliant === false) return true;
+  if (data.host_covered_by_san === false) return true;
+  return false;
+}
+
+function persistSslPromptRejected(rejected) {
+  const isRej = Boolean(rejected);
+  try {
+    if (isRej) localStorage.setItem(SSL_REJECT_STORAGE_KEY, '1');
+    else localStorage.removeItem(SSL_REJECT_STORAGE_KEY);
+  } catch (_e) {}
+  try {
+    if (isRej) {
+      document.cookie = 'atc_ssl_rejected=1; max-age=31536000; path=/; SameSite=Lax';
+    } else {
+      document.cookie = 'atc_ssl_rejected=0; max-age=0; path=/; SameSite=Lax';
+    }
+  } catch (_e) {}
+  if (tlsStatusCache && typeof tlsStatusCache === 'object') {
+    tlsStatusCache.ssl_prompt_rejected = isRej;
+  }
+  fetch('/api/tls/prompt-preference', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rejected: isRej }),
+  }).catch(() => {});
+}
+
+function rejectSslSetupPrompt() {
+  persistSslPromptRejected(true);
+  const bd = document.getElementById('sslModalBackdrop');
+  if (bd) bd.classList.add('hidden');
+  updateSslHeaderControls(tlsStatusCache);
+  showMiniToast('HTTPS setup prompt disabled — click 🔒 HTTPS anytime to configure');
+}
+
+function enableSslSetupPrompt() {
+  try {
+    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+      sessionStorage.removeItem(SSL_SNOOZE_SESSION_KEY);
+    }
+  } catch (_e) {}
+  persistSslPromptRejected(false);
+  renderSslModalBody(tlsStatusCache);
+  updateSslHeaderControls(tlsStatusCache);
+  showMiniToast('HTTPS setup reminder & auto-redirect re-enabled');
+}
+
+function computeCandidateHttpsUrl(d) {
+  if (!d || !d.present || typeof window === 'undefined' || !window.location || !window.location.host) {
+    return null;
+  }
+  const searchStr = window.location.search || '';
+  const cleanSearch = searchStr
+    .replace(/([?&])no_https=[^&]*(&|$)/i, (_m, p1, p2) => (p1 === '?' && p2 === '&' ? '?' : (p2 === '&' ? p1 : '')))
+    .replace(/[?&]$/, '');
+  const curHostname = String(window.location.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  const curPort = window.location.port ? `:${window.location.port}` : '';
+  const tsDomain = String(d.tailscale_https_domain || '').trim();
+  const tsShort = tsDomain ? tsDomain.toLowerCase().split('.')[0] : '';
+  const isTailscaleIpOrShort = Boolean(
+    tsDomain && (
+      /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(curHostname) ||
+      curHostname.startsWith('fd7a:115c:a1e0:') ||
+      (tsShort && curHostname === tsShort)
+    )
+  );
+  if (isTailscaleIpOrShort) {
+    const targetHost = `${tsDomain}${curPort}`;
+    return {
+      targetHost,
+      url: 'https://' + targetHost + (window.location.pathname || '/') + cleanSearch + (window.location.hash || ''),
+      covered: true,
+      isTailscaleRewrite: true,
+    };
+  }
+  if (d.host_covered_by_san !== false) {
+    return {
+      targetHost: window.location.host,
+      url: 'https://' + window.location.host + (window.location.pathname || '/') + cleanSearch + (window.location.hash || ''),
+      covered: true,
+      isTailscaleRewrite: false,
+    };
+  }
+  if (tsDomain) {
+    const targetHost = `${tsDomain}${curPort}`;
+    return {
+      targetHost,
+      url: 'https://' + targetHost + (window.location.pathname || '/') + cleanSearch + (window.location.hash || ''),
+      covered: false,
+      fallbackTrustedUrl: 'https://' + targetHost + (window.location.pathname || '/') + cleanSearch + (window.location.hash || ''),
+    };
+  }
+  return null;
+}
+
+async function probeBrowserHttpsTrust(targetHost) {
+  if (!targetHost || typeof fetch !== 'function') return false;
+  let timer = null;
+  try {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (ctrl) timer = setTimeout(() => ctrl.abort(), 1500);
+    const r = await fetch(`https://${targetHost}/api/tls/status`, ctrl ? { signal: ctrl.signal, mode: 'cors' } : { mode: 'cors' });
+    return Boolean(r && r.ok);
+  } catch (_e) {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 async function fetchTlsStatusSafe() {
   try {
@@ -9261,15 +9561,21 @@ function updateSslHeaderControls(d) {
   const btn = document.getElementById('sslModalBtn');
   const box = document.getElementById('sslHeaderBadge');
   const isHttpsPage = (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:') || Boolean(d && d.is_tls_request);
+  const rejected = isSslPromptRejected(d);
+  const needsSetup = needsSslSetupPrompt(d);
   if (btn) {
     if (d && d.present && d.apple_398d_compliant === false) {
       btn.className = 'ssl-btn ssl-warn';
       btn.innerHTML = '⚠ <span class="lbl-desktop">HTTPS / Phone</span><span class="lbl-mobile">HTTPS</span>';
       btn.title = `Certificate validity (${d.validity_days || '?'}d) exceeds Apple/Chrome 398-day limit — click to upgrade`;
-    } else if (d && d.present && isHttpsPage) {
+    } else if (!needsSetup && isHttpsPage) {
       btn.className = 'ssl-btn ssl-ok';
       btn.innerHTML = '🔒 <span class="lbl-desktop">HTTPS / Phone</span><span class="lbl-mobile">HTTPS</span>';
       btn.title = 'HTTPS active — click for iPhone/Mac CA profile, LAN URLs & Tailscale setup';
+    } else if (needsSetup && !rejected) {
+      btn.className = 'ssl-btn ssl-warn';
+      btn.innerHTML = '⚠ <span class="lbl-desktop">HTTPS Setup</span><span class="lbl-mobile">HTTPS</span>';
+      btn.title = 'HTTPS is not active or trusted for this URL yet — click to configure or skip';
     } else {
       btn.className = 'ssl-btn';
       btn.innerHTML = '🔒 <span class="lbl-desktop">HTTPS / Phone</span><span class="lbl-mobile">HTTPS</span>';
@@ -9279,32 +9585,39 @@ function updateSslHeaderControls(d) {
   if (d && d.present && typeof window !== 'undefined' && window.location && window.location.host) {
     const searchStr = window.location.search || '';
     const noHttpsOptOut = /(?:^|[?&])no_https=(?:1|true|yes)\b/i.test(searchStr);
-    const curHostname = String(window.location.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
-    const curPort = window.location.port ? `:${window.location.port}` : '';
-    const tsDomain = String(d.tailscale_https_domain || '').trim();
-    const tsShort = tsDomain ? tsDomain.toLowerCase().split('.')[0] : '';
-    const isTailscaleIpOrShort = Boolean(
-      tsDomain && (
-        /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(curHostname) ||
-        curHostname.startsWith('fd7a:115c:a1e0:') ||
-        (tsShort && curHostname === tsShort)
+    const cand = computeCandidateHttpsUrl(d);
+    const modeLow = String(d.mode || '').toLowerCase();
+    const isPublicCa = modeLow === 'public_ca' || modeLow === 'tailscale' || modeLow === 'public' || modeLow === 'letsencrypt';
+    const canImmediateRedirect = Boolean(
+      cand &&
+      cand.covered &&
+      !rejected &&
+      !noHttpsOptOut &&
+      d.https_redirect !== false &&
+      !d.auto_fallback &&
+      d.apple_398d_compliant !== false &&
+      modeLow !== 'self_signed' &&
+      (isPublicCa || (isHttpsPage && cand.isTailscaleRewrite))
+    );
+    const needsUpgrade = Boolean(
+      cand && (
+        !isHttpsPage ||
+        (cand.isTailscaleRewrite && cand.targetHost.toLowerCase() !== String(window.location.host).toLowerCase())
       )
     );
-    const targetHost = isTailscaleIpOrShort ? `${tsDomain}${curPort}` : window.location.host;
-    const httpsUrl = 'https://' + targetHost + (window.location.pathname || '/') + searchStr + (window.location.hash || '');
-    const needsUpgrade = !isHttpsPage || (isTailscaleIpOrShort && targetHost.toLowerCase() !== String(window.location.host).toLowerCase());
-    if (needsUpgrade && d.https_redirect !== false && !noHttpsOptOut && typeof window.location.replace === 'function') {
-      window.location.replace(httpsUrl);
-      return;
+    if (needsUpgrade && canImmediateRedirect && typeof window.location.replace === 'function') {
+      window.location.replace(cand.url);
+      return true;
     }
-    if (box && needsUpgrade) {
-      box.innerHTML = `<a href="${esc(httpsUrl)}" class="badge" style="text-decoration:none;background:rgba(88,166,255,0.15);color:var(--accent)" title="Switch to encrypted TLS/HTTPS">Use HTTPS</a>`;
+    if (box && needsUpgrade && !rejected && cand) {
+      box.innerHTML = `<a href="${esc(cand.url)}" class="badge" style="text-decoration:none;background:rgba(88,166,255,0.15);color:var(--accent)" title="Switch to encrypted TLS/HTTPS">Use HTTPS</a>`;
     } else if (box) {
       box.innerHTML = '';
     }
   } else if (box) {
     box.innerHTML = '';
   }
+  return false;
 }
 
 function copySslText(txt, btn) {
@@ -9318,22 +9631,51 @@ function copySslText(txt, btn) {
   });
 }
 
+function renderSslModalFooter(d) {
+  const footLeft = document.getElementById('sslModalFootLeft');
+  const closePrimary = document.getElementById('sslModalClosePrimaryBtn');
+  const data = d || tlsStatusCache || {};
+  const rejected = isSslPromptRejected(data);
+  const needsSetup = needsSslSetupPrompt(data);
+  if (footLeft) {
+    let leftHtml = `<button type="button" onclick="loadSslModalData()" style="font-size:12px;padding:5px 10px">↻ Refresh TLS Status</button>`;
+    if (rejected) {
+      leftHtml += `<span class="badge b-sig-muted" title="Automatic SSL setup popup and HTTP->HTTPS redirect are muted">🔕 Auto-prompt muted</span>`;
+      leftHtml += `<button type="button" onclick="enableSslSetupPrompt()" style="font-size:12px;padding:5px 10px;border-color:rgba(88,166,255,0.45);color:var(--accent)">Re-enable HTTPS Prompt</button>`;
+    } else if (needsSetup) {
+      leftHtml += `<button type="button" id="sslRejectPromptBtn" class="ssl-reject-btn" onclick="rejectSslSetupPrompt()" title="Keep using HTTP and stop showing this SSL setup popup automatically">Don't Ask Again (Skip SSL)</button>`;
+    }
+    footLeft.innerHTML = leftHtml;
+  }
+  if (closePrimary) {
+    closePrimary.textContent = (needsSetup && !rejected) ? 'Remind Me Later' : 'Done';
+  }
+}
+
 function renderSslModalBody(d) {
   const body = document.getElementById('sslModalBody');
   const topBadge = document.getElementById('sslModalStatusBadge');
+  renderSslModalFooter(d);
   if (!body) return;
   const data = d || {};
   const mode = String(data.mode || 'none').toLowerCase();
   const present = Boolean(data.present);
+  const autoFallback = Boolean(data.auto_fallback);
   const compliant = data.apple_398d_compliant;
   const valDays = data.validity_days != null ? Number(data.validity_days) : null;
   const daysRem = data.days_remaining != null ? Number(data.days_remaining) : null;
+  const isHttpsPage = (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:') || Boolean(data.is_tls_request);
+  const needsSetup = needsSslSetupPrompt(data);
+  const rejected = isSslPromptRejected(data);
 
   let badgeCls = 'b-sig-muted';
   let badgeTxt = 'HTTP Only';
-  if (present && (mode === 'tailscale' || mode === 'public' || mode === 'letsencrypt')) {
+  if (present && (mode === 'tailscale' || mode === 'public' || mode === 'public_ca' || mode === 'letsencrypt')) {
     badgeCls = 'b-clean';
     badgeTxt = '✓ Tailscale / Public CA';
+  } else if (present && autoFallback) {
+    badgeCls = 'b-processing';
+    badgeTxt = '⚙ Unconfigured Fallback Cert';
   } else if (present && compliant === false) {
     badgeCls = 'b-quarantined';
     badgeTxt = `⚠ ${valDays || '>397'}d Cert (Exceeds 398d Apple Limit)`;
@@ -9353,6 +9695,41 @@ function renderSslModalBody(d) {
     .map(s => String(s || '').replace(/^(?:DNS|IP|IP Address):/i, '').trim())
     .filter(s => s && s !== '::1' && !s.startsWith('*'))
     .map(host => `https://${host.includes(':') ? '[' + host + ']' : host}${portSuffix}`);
+
+  let promptBannerHtml = '';
+  if (needsSetup) {
+    const cand = computeCandidateHttpsUrl(data);
+    let reasonTitle = 'Set up Browser-Trusted HTTPS for Mac, LAN & Phone Access';
+    let reasonDesc = 'Configure Option A (Local Wi-Fi / Root CA) or Option B (Tailscale Let\'s Encrypt) below for encrypted, zero-warning HTTPS — or click <strong>Don\'t Ask Again (Skip SSL)</strong> below to stay on HTTP.';
+    let switchBtnHtml = '';
+    if (autoFallback || !present) {
+      reasonTitle = 'HTTPS Certificate Setup Recommended';
+      reasonDesc = 'This collector has not been provisioned with a trusted certificate yet. Run <strong>Option A</strong> (Local Wi-Fi + iPhone/Mac profile) or <strong>Option B</strong> (Tailscale zero-install Let\'s Encrypt) on your host — the server hot-reloads new certs in ~2s without restarting Docker.';
+    } else if (compliant === false) {
+      reasonTitle = 'Certificate Renewal Required (398-Day Browser Limit)';
+      reasonDesc = 'Your active certificate exceeds Apple &amp; Chrome\'s 398-day maximum lifetime. Re-run the setup command below to issue a compliant 365-day certificate.';
+    } else if (!isHttpsPage && cand && !autoFallback) {
+      const curHostDisp = (typeof window !== 'undefined' && window.location) ? window.location.hostname : 'current host';
+      if (data.host_covered_by_san === false) {
+        reasonTitle = `Viewing over plain HTTP (${esc(curHostDisp)} is not in the active TLS certificate)`;
+        reasonDesc = `A trusted HTTPS certificate is already active on this server. Switch directly to your trusted HTTPS endpoint below, or run Option A to include <code>${esc(curHostDisp)}</code> in a multi-SAN Local CA cert.`;
+      } else {
+        reasonTitle = 'You are viewing over unencrypted HTTP';
+        reasonDesc = 'If this device has not trusted the Root CA yet, install the profile in Option A first, then switch to HTTPS — or click <strong>Don\'t Ask Again (Skip SSL)</strong> if you prefer HTTP.';
+      }
+      switchBtnHtml = `<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">` +
+        `<a href="${esc(cand.url)}" class="ssl-dl-btn primary-dl" style="text-decoration:none;padding:6px 12px;font-size:12px">🔒 Switch to ${esc(cand.url)}</a>` +
+      `</div>`;
+    }
+    promptBannerHtml = `<div class="ssl-prompt-callout">` +
+      `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">` +
+        `<strong style="color:var(--yellow);font-size:13px">⚠ ${reasonTitle}</strong>` +
+        (rejected ? `<span class="badge b-sig-muted">Auto-prompt muted</span>` : '') +
+      `</div>` +
+      `<div style="color:var(--muted);margin-top:4px">${reasonDesc}</div>` +
+      switchBtnHtml +
+    `</div>`;
+  }
 
   const metaBits = [];
   if (data.subject) metaBits.push(`Subject: <span class="mono" style="color:var(--text)">${esc(data.subject)}</span>`);
@@ -9424,7 +9801,7 @@ function renderSslModalBody(d) {
     `</div>` +
   `</div>`;
 
-  body.innerHTML = statusHtml + optionAHtml + optionBHtml;
+  body.innerHTML = promptBannerHtml + statusHtml + optionAHtml + optionBHtml;
 }
 
 async function loadSslModalData() {
@@ -9437,22 +9814,65 @@ async function loadSslModalData() {
   renderSslModalBody(d);
 }
 
-function openSslModal() {
+function openSslModal(opts) {
   const bd = document.getElementById('sslModalBackdrop');
   if (bd) bd.classList.remove('hidden');
   if (tlsStatusCache) renderSslModalBody(tlsStatusCache);
-  loadSslModalData();
+  if (!(opts && opts.autoPrompt && tlsStatusCache)) {
+    loadSslModalData();
+  }
 }
 
 function closeSslModal() {
   const bd = document.getElementById('sslModalBackdrop');
   if (bd) bd.classList.add('hidden');
+  if (needsSslSetupPrompt(tlsStatusCache) && !isSslPromptRejected(tlsStatusCache)) {
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+        sessionStorage.setItem(SSL_SNOOZE_SESSION_KEY, '1');
+      }
+    } catch (_e) {}
+  }
 }
 
 (async function initSslBadge() {
   try {
     const d = await fetchTlsStatusSafe();
-    updateSslHeaderControls(d);
+    if (d && d.ssl_prompt_rejected) {
+      try { localStorage.setItem(SSL_REJECT_STORAGE_KEY, '1'); } catch (_e) {}
+    }
+    const redirected = updateSslHeaderControls(d);
+    if (redirected) return;
+
+    const isHttpsPage = (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:') || Boolean(d && d.is_tls_request);
+    const searchStr = (typeof window !== 'undefined' && window.location) ? (window.location.search || '') : '';
+    const noHttpsOptOut = /(?:^|[?&])no_https=(?:1|true|yes)\b/i.test(searchStr);
+
+    // If on plain HTTP with a configured Local CA cert covering this host, silently probe browser trust
+    // before redirecting so trusted Macs/phones auto-upgrade to HTTPS while untrusted phones get the setup popup.
+    if (!isHttpsPage && !noHttpsOptOut && !isSslPromptRejected(d) && d && d.present && !d.auto_fallback && d.https_redirect !== false && d.apple_398d_compliant !== false) {
+      const cand = computeCandidateHttpsUrl(d);
+      if (cand && cand.covered && typeof window !== 'undefined' && window.location && typeof window.location.replace === 'function') {
+        const trusted = await probeBrowserHttpsTrust(cand.targetHost);
+        if (trusted) {
+          window.location.replace(cand.url);
+          return;
+        }
+      }
+    }
+
+    if (needsSslSetupPrompt(d) && !isSslPromptRejected(d) && !isSslPromptSnoozed()) {
+      await Promise.race([
+        _whatsNewReadyPromise,
+        new Promise(resolve => setTimeout(resolve, 1500)),
+      ]);
+      const wn = document.getElementById('whatsNewBackdrop');
+      if (wn && !wn.classList.contains('hidden')) {
+        _pendingSslAutoPrompt = true;
+      } else if (!isSslPromptRejected(d) && !isSslPromptSnoozed()) {
+        openSslModal({ autoPrompt: true });
+      }
+    }
   } catch (_e) {}
 })();
 let _autoPollInFlight = false;
@@ -9490,8 +9910,82 @@ document.addEventListener('visibilitychange', () => {
 scheduleNextAutoPoll(3000);
 
 function setEndpointPreset(url) {
+  const chk = document.getElementById('llmEnabled');
+  if (chk && !chk.checked) {
+    chk.checked = true;
+    syncCurationModeUi();
+  }
   document.getElementById('llmBaseUrl').value = url;
   fetchEndpointModels();
+}
+
+function syncCurationModeUi() {
+  const chk = document.getElementById('llmEnabled');
+  const llmOn = chk ? Boolean(chk.checked) : true;
+  const cardLlm = document.getElementById('modeCardLlm');
+  const cardHeur = document.getElementById('modeCardHeuristic');
+  const badgeLlm = document.getElementById('modeBadgeLlm');
+  const badgeHeur = document.getElementById('modeBadgeHeuristic');
+  const heurBanner = document.getElementById('heuristicModeInfoBanner');
+  const wrap = document.getElementById('llmEndpointControlsWrap');
+  if (cardLlm) {
+    cardLlm.classList.toggle('active-llm', llmOn);
+    cardLlm.setAttribute('aria-checked', llmOn ? 'true' : 'false');
+  }
+  if (cardHeur) {
+    cardHeur.classList.toggle('active-heur', !llmOn);
+    cardHeur.setAttribute('aria-checked', !llmOn ? 'true' : 'false');
+  }
+  if (badgeLlm) {
+    badgeLlm.className = llmOn ? 'badge b-claude' : 'badge b-sig-muted';
+    badgeLlm.textContent = llmOn ? 'Active' : 'Click to Use';
+  }
+  if (badgeHeur) {
+    badgeHeur.className = !llmOn ? 'badge b-clean' : 'badge b-sig-muted';
+    badgeHeur.textContent = !llmOn ? '✓ Active (No LLM)' : 'Click to Use';
+  }
+  if (heurBanner) {
+    heurBanner.classList.toggle('hidden', llmOn);
+  }
+  if (wrap) {
+    wrap.classList.toggle('llm-disabled-dim', !llmOn);
+  }
+  document.querySelectorAll('.llm-action-only').forEach(el => {
+    el.disabled = !llmOn;
+    if (!llmOn) {
+      el.title = 'Enable LLM Judge mode above to run LLM actions';
+    }
+  });
+}
+
+async function selectCurationMode(enableLlm, autoSave) {
+  const chk = document.getElementById('llmEnabled');
+  if (chk) chk.checked = Boolean(enableLlm);
+  syncCurationModeUi();
+  if (autoSave) {
+    await saveLlmConfig();
+  }
+}
+
+async function switchToHeuristicOnlyMode() {
+  try {
+    const r = await fetch('/api/llm/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    if (r.ok) {
+      if (llmFormLoaded) await loadLlmConfig(false);
+      await loadStats();
+      showMiniToast('Switched to Heuristic-Only Mode (No LLM Judge required)');
+    }
+  } catch (_e) {}
+}
+
+function dismissNoLlmOverviewCallout() {
+  try { localStorage.setItem('atc_nollm_callout_dismissed', '1'); } catch (_e) {}
+  const bar = document.getElementById('noLlmOverviewCallout');
+  if (bar) bar.classList.add('hidden');
 }
 
 let defaultJudgePrompt = '';
@@ -9554,6 +10048,8 @@ async function loadLlmConfig(autoFetchModels) {
   document.getElementById('llmConcurrency').value = String(c.concurrency || 2);
   document.getElementById('llmBatchSize').value = String(c.batch_size || 25);
   document.getElementById('llmEnabled').checked = Boolean(c.enabled);
+  document.getElementById('llmEnabled').onchange = () => syncCurationModeUi();
+  syncCurationModeUi();
   document.getElementById('llmPiiAudit').checked = Boolean(c.enable_pii_audit);
   document.getElementById('llmAutoScrubPii').checked = c.auto_scrub_pii !== false;
   document.getElementById('llmQuarantinePii').checked = Boolean(c.quarantine_on_llm_pii);
@@ -9607,7 +10103,11 @@ async function saveLlmConfig() {
     if (!r.ok) throw new Error(d.error || 'Save failed');
     await loadLlmConfig(false);
     loadStats();
-    showLlmBanner(`<span style="color:var(--green)">✓ Saved LLM configuration (Active model: <strong class="mono">${esc(d.llm_config.model)}</strong>).</span>`, false);
+    if (d.llm_config && d.llm_config.enabled === false) {
+      showLlmBanner(`<span style="color:var(--green)">✓ Saved Heuristic-Only Mode — background LLM Judge is disabled; deterministic 1–5★ heuristic scoring &amp; SFT Privacy Firewall remain active.</span>`, false);
+    } else {
+      showLlmBanner(`<span style="color:var(--green)">✓ Saved LLM configuration (Active model: <strong class="mono">${esc(d.llm_config.model)}</strong>).</span>`, false);
+    }
   } catch (err) {
     showLlmBanner(`<span style="color:var(--red)">Save error: ${esc(err.message)}</span>`, true);
   }

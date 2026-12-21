@@ -24,8 +24,13 @@
         },
         {
           "tag": "Security",
-          "title": "Automatic HTTP -> HTTPS Redirect & Tailscale *.ts.net Certificate Canonicalization",
-          "desc": "Automatically redirects plain-HTTP dashboard traffic to HTTPS when TLS is active and canonicalizes Tailscale CGNAT IP / short MagicDNS hosts onto the active certificate's *.ts.net Let's Encrypt FQDN while keeping /healthz, CA bootstrap downloads, and /api/ingest hooks accessible."
+          "title": "Automatic SSL Setup Popup (with Skip Option), HTTP -> HTTPS Redirect & Tailscale *.ts.net Canonicalization",
+          "desc": "Prompts users to complete trusted HTTPS setup via an automatic popup when browsing over plain HTTP or an unconfigured fallback cert (unless skipped via Don't Ask Again), while SAN-safely redirecting configured HTTPS traffic and canonicalizing Tailscale IPs onto *.ts.net."
+        },
+        {
+          "tag": "Curation",
+          "title": "Optional No-LLM Heuristic-Only Mode, Dataset Score-Source Control & Custom Brand Favicons",
+          "desc": "Adds 1-click Heuristic-Only Mode (LLM_ENABLED=false + pre-flight endpoint circuit-breaker + Dataset Builder score_source selector) for deployments without a Local/API LLM Judge, plus custom multi-resolution SVG/ICO/Apple-Touch brand favicons."
         }
       ]
     },

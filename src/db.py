@@ -1257,10 +1257,22 @@ ALTER TABLE worker_heartbeats ADD COLUMN IF NOT EXISTS active_items JSONB NOT NU
 """
 
 
+def _parse_llm_enabled_env() -> bool:
+    raw_en = os.environ.get("LLM_ENABLED")
+    if raw_en is not None and raw_en.strip() != "":
+        return raw_en.strip().lower() not in ("0", "false", "no", "off", "disabled", "none")
+    raw_url = os.environ.get("LLM_BASE_URL")
+    if raw_url is not None and raw_url.strip().lower() in ("", "none", "off", "disabled"):
+        return False
+    return True
+
+
 def default_llm_config() -> Dict[str, Any]:
+    raw_url = os.environ.get("LLM_BASE_URL", "http://host.docker.internal:4000/v1")
+    clean_url = "" if raw_url.strip().lower() in ("none", "off", "disabled") else raw_url
     return {
-        "enabled": True,
-        "base_url": os.environ.get("LLM_BASE_URL", "http://host.docker.internal:4000/v1"),
+        "enabled": _parse_llm_enabled_env(),
+        "base_url": clean_url,
         "api_key": os.environ.get("LLM_API_KEY", ""),
         "model": os.environ.get("LLM_MODEL", "GLM-5.3-Flash-EXL3"),
         "reasoning_effort": "low",
@@ -1663,6 +1675,35 @@ class PostgresTraceStore:
             "seen_version": merged["version"],
             "seen_remote_version": merged["remote_version"],
         }
+
+    def get_ssl_prompt_state(self) -> Dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM worker_config WHERE key = 'ui_ssl_prompt'"
+            ).fetchone()
+        val = row["value"] if (row and isinstance(row.get("value"), dict)) else {}
+        return {
+            "rejected": bool(val.get("rejected")),
+            "updated_at": str(val.get("updated_at") or ""),
+        }
+
+    def set_ssl_prompt_state(self, rejected: bool) -> Dict[str, Any]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "rejected": bool(rejected),
+            "updated_at": now_iso,
+        }
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO worker_config (key, value, updated_at)
+                VALUES ('ui_ssl_prompt', %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                """,
+                (self._Jsonb(payload),),
+            )
+            conn.commit()
+        return payload
 
     def notify_wake(self, reason: str = "manual_scan") -> None:
         with self.connect(autocommit=True) as conn:
@@ -2097,14 +2138,23 @@ class PostgresTraceStore:
                 clauses.append("primary_model NOT ILIKE %s")
                 params.append(pat)
 
+        score_source = str(filters.get("score_source") or "effective").strip().lower()
+        if score_source == "heuristic":
+            score_col = "heuristic_score"
+        elif score_source in ("llm", "llm_only"):
+            score_col = "llm_score"
+            clauses.append("llm_score IS NOT NULL")
+        else:
+            score_col = "effective_score"
+
         min_score = filters.get("min_score")
         if min_score is not None and str(min_score) != "":
-            clauses.append("effective_score >= %s")
+            clauses.append(f"{score_col} >= %s")
             params.append(int(min_score))
 
         max_score = filters.get("max_score")
         if max_score is not None and str(max_score) != "":
-            clauses.append("effective_score <= %s")
+            clauses.append(f"{score_col} <= %s")
             params.append(int(max_score))
 
         outcome = filters.get("outcome")
@@ -3391,6 +3441,7 @@ class PostgresTraceStore:
                 FROM sessions
                 """
             ).fetchone() or {}
+            llm_cfg = self.get_llm_config(mask_secret=True, conn=conn)
 
         total_n = int(r.get("total_sessions") or 0)
         top_n = int(r.get("top_level_sessions") or 0)
@@ -3463,22 +3514,32 @@ class PostgresTraceStore:
             ),
         })
 
-        # 5. unjudged_backlog
+        # 5. unjudged_backlog (respects Heuristic-Only Mode when LLM Judge is disabled)
         unj_cnt = int(r.get("unjudged_backlog_count") or 0)
         unj_pct = round((unj_cnt / top_n) * 100.0, 1) if top_n > 0 else 0.0
-        unj_status = "ok" if unj_cnt == 0 else ("warn" if unj_cnt >= 50 else "info")
-        checks.append({
-            "id": "unjudged_backlog",
-            "label": "Unjudged Clean Backlog",
-            "status": unj_status,
-            "count": unj_cnt,
-            "pct": unj_pct,
-            "message": (
-                f"{unj_cnt} clean top-level session(s) awaiting LLM Judge scoring"
-                if unj_cnt > 0
-                else "All clean top-level sessions have been scored"
-            ),
-        })
+        if not llm_cfg.get("enabled", True):
+            checks.append({
+                "id": "unjudged_backlog",
+                "label": "Heuristic Scoring Mode",
+                "status": "ok",
+                "count": 0,
+                "pct": 0.0,
+                "message": "Heuristic-only mode active (LLM Judge disabled) — trajectories scored deterministically",
+            })
+        else:
+            unj_status = "ok" if unj_cnt == 0 else ("warn" if unj_cnt >= 50 else "info")
+            checks.append({
+                "id": "unjudged_backlog",
+                "label": "Unjudged Clean Backlog",
+                "status": unj_status,
+                "count": unj_cnt,
+                "pct": unj_pct,
+                "message": (
+                    f"{unj_cnt} clean top-level session(s) awaiting LLM Judge scoring"
+                    if unj_cnt > 0
+                    else "All clean top-level sessions have been scored"
+                ),
+            })
 
         # 6. worker_alive
         has_hb = int(r.get("has_worker_hb") or 0) > 0

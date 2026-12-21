@@ -1,6 +1,9 @@
 # Agent Trace Collector — Multi-Agent SFT Dataset Platform
 
-Continuously archives coding-agent trajectories from **Claude Code**, **Codex**, **OpenCode**, **Kilo Code**, **Oh-My-Pi (`omp`)**, **Antigravity / Gemini CLI**, and **GitHub Copilot CLI** into **PostgreSQL 16 (`JSONB`)** via a dedicated background worker — scrubbing PII/secrets *before* database storage using format-preserving surrogates, curating with a web-configurable **Local LLM Judge & Semantic PII Auto-Scrubber**, and exporting validated `opencode-sft/v2` (`train.jsonl` + `valid.jsonl`) datasets ready for **NVIDIA CUDA (TRL / Unsloth / Axolotl / LLaMA-Factory)** and **Apple Silicon (`mlx_lm.lora`)**.
+Continuously archives coding-agent trajectories from **Claude Code**, **Codex**, **OpenCode**, **Kilo Code**, **Oh-My-Pi (`omp`)**, **Antigravity / Gemini CLI**, and **GitHub Copilot CLI** into **PostgreSQL 16 (`JSONB`)** via a dedicated background worker — scrubbing PII/secrets *before* database storage using format-preserving surrogates, curating with an optional web-configurable **Local LLM Judge & Semantic PII Auto-Scrubber** *(or running 100% LLM-free in deterministic heuristic mode)*, and exporting validated `opencode-sft/v2` (`train.jsonl` + `valid.jsonl`) datasets ready for **NVIDIA CUDA (TRL / Unsloth / Axolotl / LLaMA-Factory)** and **Apple Silicon (`mlx_lm.lora`)**.
+
+![Agent Trace Collector — Corpus Overview Dashboard](docs/assets/dashboard-overview.jpg)
+*Corpus Overview Dashboard — multi-agent trajectory archiving & CLI cleanup rescue, SFT-Safe Privacy Firewall scrubbing, 1–5★ quality distribution, clickable Tech Stack Pins, anti-pattern health checks, and API-equivalent spend & prompt-cache savings.*
 
 ---
 
@@ -17,6 +20,24 @@ open http://127.0.0.1:8430
 
 ---
 
+## Running Without an LLM Judge (Heuristic-Only Mode)
+
+An external or local LLM Judge endpoint is **completely optional**. If you do not run a local OpenAI-compatible server (vLLM, TabbyAPI/EXL3, llama.cpp, Ollama, LiteLLM) or prefer zero background model inference:
+
+1. **Via `.env`:** Set `LLM_ENABLED=false` in `.env` before starting `docker compose up -d`.
+2. **Live in the Web UI:** Open the **`Local LLM Judge & PII Config`** tab and toggle **No LLM Judge — Heuristic & Deterministic Firewall Only** (persisted immediately without restarting containers).
+
+When `LLM_ENABLED=false`, background LLM calls are disabled while every deterministic pipeline subsystem continues at full fidelity:
+- **1–5★ Deterministic Heuristic Trajectory Scoring:** Scores every session automatically from build/test/lint verification signals, paired tool-call success/error ratios, turn completion, and anti-pattern penalties (`unverified_edits`, `edit_without_read`, `redundant_reads`, `doom_loop`, `tool_thrash`).
+- **SFT-Safe Privacy Firewall (`src/privacy.py`):** Full pre-ingest format-preserving surrogate scrubbing, credential-file blanking/quarantine, and export-time zero-leak verification (`verify_zero_leaks()`).
+- **Tech-Stack Detector v3 (38 Stacks):** Automatic stack classification and clickable Tech Stack Pins across Corpus Overview, Trajectory Explorer, and Dataset Builder.
+- **All Dataset Builder Export Formats:** Every SFT, preference (`DPO`/`ORPO`/`CPO`), `GRPO`, `KTO`, `veRL`, `LLaMA-Factory`, `PRM`, `NeMo SteerLM`, and `Online RL` exporter works out of the box via `filters.score_source`:
+  - `"effective"` *(default)* — Uses `llm_score` when available and falls back seamlessly to deterministic heuristic `quality_score`.
+  - `"heuristic"` — Evaluates `min_score` and export labels strictly from deterministic heuristic `quality_score`.
+  - `"llm_only"` — Includes only trajectories explicitly scored by an LLM Judge (`llm_score IS NOT NULL`).
+
+---
+
 ## System Architecture
 
 1. **`agent-trace-db` (`postgres:16-alpine`):**
@@ -30,8 +51,8 @@ open http://127.0.0.1:8430
    - Runs **on ingest before Postgres `INSERT`** using session-consistent, format-preserving surrogates (`dev1@example.com`, `10.10.0.10`, `/workspace/project`, `dev`, `local_dev_pw`, test-shaped vendor tokens) so URLs, JSON arguments, and code syntax remain valid for the learner model.
    - Blanks `.env*`, `*.pem`, `*.key`, `.ssh/*`, `auth.json`, and credential file reads while preserving git SHAs, UUIDs, and lockfile hashes.
    - Quarantines genuine credential-file writes (`privacy_quarantine = TRUE`), while promoting incidental surrogate-scrubbed coding sessions to `Scrubbed`.
-4. **Web-Configurable Local LLM Judge & Semantic PII Auto-Scrubber (`src/curation.py`):**
-   - Connects to any OpenAI-compatible local endpoint (`/v1/models` discovery, model switcher, editable system prompt + one-click factory reset).
+4. **Optional Web-Configurable Local LLM Judge & Semantic PII Auto-Scrubber (`src/curation.py`):**
+   - Connects to any OpenAI-compatible local endpoint (`/v1/models` discovery, model switcher, editable system prompt + one-click factory reset), or can be disabled anytime via `LLM_ENABLED=false` / the Web UI toggle for pure deterministic heuristic mode.
    - Scores trajectories `1–5★`, labels `task_type` and `difficulty`, and extracts `{find, replace}` surrogate spans for semantic PII (real personal/company/domain names) to auto-scrub and promote quarantined trajectories in-place.
 
 ---
@@ -61,7 +82,8 @@ Raw CLI logs across 7 different agents have incompatible event schemas, missing 
 | `filters.agent` | `"all"` | `"all"` or one of `claude-code`, `codex`, `opencode`, `kilo`, `omp`, `antigravity`, `copilot-cli` |
 | `filters.model_prefix` | `""` | Filter teacher prefix or comma-separated prefixes (e.g. `"claude-opus, claude-sonnet, gpt-5, gpt-6"`) |
 | `filters.exclude_local_models` | `true` (UI) | Excludes local/quantized student runs (`GLM-*`, `litellm/*`, `*-exl3*`, `*-4bit*`, `7B–35B`) |
-| `filters.min_score` | `4` | Minimum `effective_score` (`1–5`, uses LLM Judge score when available) |
+| `filters.min_score` | `4` | Minimum trajectory score (`1–5`) evaluated using `filters.score_source` |
+| `filters.score_source` | `"effective"` | `"effective"` (`llm_score` when present, else deterministic heuristic `quality_score`), `"heuristic"` (heuristic score only), or `"llm_only"` (requires LLM judgment) |
 | `filters.min_tool_calls` | `1` | Minimum paired tool calls per session (`≥ 1` skips plain Q&A chat) |
 | `filters.exclude_quarantined` | `true` | Excludes unapproved `privacy_quarantine = TRUE` sessions (`Clean` & `Scrubbed` are included) |
 | `filters.include_subagents` | `false` | Whether to include delegated subagent trajectories |

@@ -34,6 +34,7 @@ services:
       SCAN_INTERVAL_SEC: ${SCAN_INTERVAL_SEC:-3600}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-3}
       TRACE_IGNORE_PROJECTS: ${TRACE_IGNORE_PROJECTS:-}
+      LLM_ENABLED: ${LLM_ENABLED:-true}
       LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:4000/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-GLM-5.3-Flash-EXL3}
@@ -79,6 +80,7 @@ services:
       HOST_HOME: ${HOME}
       HOST_USER: ${USER}
       REDACT_SALT: ${REDACT_SALT:-local-sft-surrogate-salt}
+      LLM_ENABLED: ${LLM_ENABLED:-true}
       LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:4000/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-GLM-5.3-Flash-EXL3}

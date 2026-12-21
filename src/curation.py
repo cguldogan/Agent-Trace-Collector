@@ -1259,6 +1259,22 @@ class JudgeClient:
             h["Authorization"] = f"Bearer {self.api_key}"
         return h
 
+    def probe_reachable(self, timeout_sec: float = 2.0) -> Tuple[bool, str]:
+        """Fast non-destructive HTTP/TCP preflight against `/models` so background sweeps skip cleanly
+        when no Local/API LLM Judge server is running instead of failing every session in a batch."""
+        if not self.base_url or self.base_url.strip().lower() in ("none", "off", "disabled"):
+            return False, "empty or disabled base_url"
+        req = urllib.request.Request(self.models_url, headers=self._headers(), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=max(0.5, float(timeout_sec))) as resp:
+                _ = getattr(resp, "status", 200)
+            return True, ""
+        except urllib.error.HTTPError:
+            # Server accepted TCP + HTTP (e.g. 401/404 on /models while /chat/completions is active)
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
     def list_models(self) -> List[Dict[str, Any]]:
         req = urllib.request.Request(self.models_url, headers=self._headers(), method="GET")
         with urllib.request.urlopen(req, timeout=10) as resp:

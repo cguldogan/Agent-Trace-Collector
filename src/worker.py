@@ -357,6 +357,16 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
         if not pending:
             break
 
+        if _round == 0:
+            ok_reach, reach_err = client.probe_reachable(timeout_sec=2.0)
+            if not ok_reach:
+                log.info(
+                    "LLM Judge endpoint (%s) not reachable (%s); skipping LLM batch (deterministic heuristic scores remain active)",
+                    cfg.get("base_url"),
+                    reach_err,
+                )
+                return {"scored": 0, "failed": 0, "unreachable": 1}
+
         total_remaining = (
             store.count_pending_llm_sessions(
                 target_model=target_model,
@@ -676,13 +686,35 @@ def run_tech_tag_verification(store: Any, force_all: bool = False) -> Dict[str, 
     if not cfg.get("base_url") or not cfg.get("model"):
         return {"verified": 0, "failed": 0}
 
+    client = JudgeClient.from_config(cfg)
+    initial_total = (
+        store.count_unverified_tech_tag_sessions(include_subagents=bool(cfg.get("include_subagents", True)))
+        if hasattr(store, "count_unverified_tech_tag_sessions")
+        else 0
+    )
+    if not force_all and initial_total <= 0:
+        return {"verified": 0, "failed": 0}
+
+    ok_reach, reach_err = client.probe_reachable(timeout_sec=2.0)
+    if not ok_reach:
+        log.info(
+            "LLM Tech-Verifier endpoint (%s) not reachable (%s); keeping deterministic tech tags v3",
+            cfg.get("base_url"),
+            reach_err,
+        )
+        return {"verified": 0, "failed": 0, "unreachable": 1}
+
     if force_all and hasattr(store, "reset_tech_tag_verification"):
         reset_n = store.reset_tech_tag_verification()
         log.info("Reset tech_tags_verified_version on %d sessions for full LLM tech-stack verification", reset_n)
+        initial_total = (
+            store.count_unverified_tech_tag_sessions(include_subagents=bool(cfg.get("include_subagents", True)))
+            if hasattr(store, "count_unverified_tech_tag_sessions")
+            else reset_n
+        )
 
     interval_sec = store.get_scan_interval(int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
     include_subagents = bool(cfg.get("include_subagents", True))
-    client = JudgeClient.from_config(cfg)
     model_label = str(cfg.get("model") or "llm")
     # 1-shot tech verification uses ~1.2K tokens/call; run 2x configured concurrency (up to 6 streams) for fast drain
     workers = max(2, min(6, int(cfg.get("concurrency") or 2) * 2))
@@ -690,11 +722,6 @@ def run_tech_tag_verification(store: Any, force_all: bool = False) -> Dict[str, 
     verified_total = 0
     failed_total = 0
     attempted: Set[str] = set()
-    initial_total = (
-        store.count_unverified_tech_tag_sessions(include_subagents=include_subagents)
-        if hasattr(store, "count_unverified_tech_tag_sessions")
-        else 0
-    )
     if initial_total <= 0:
         return {"verified": 0, "failed": 0}
 
@@ -874,8 +901,9 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                     if wake_for_privacy_rescan:
                         try:
                             cfg_now = store.get_llm_config(mask_secret=False)
+                            llm_on = bool(cfg_now.get("enabled", True))
                             stats_res = store.rescrub_all_stored_sessions(
-                                queue_llm_rejudge=True,
+                                queue_llm_rejudge=llm_on,
                                 force_rejudge_all=False,
                                 include_subagents=bool(cfg_now.get("include_subagents", False)),
                                 progress_cb=lambda done_n, tot_n, cur_title, cur_sid="": store.update_heartbeat(
@@ -899,7 +927,8 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                                 stats_res["newly_quarantined"],
                                 stats_res["queued_for_llm"],
                             )
-                            run_llm_judge_batch(store, force_run=True, drain_backlog=True)
+                            if llm_on:
+                                run_llm_judge_batch(store, force_run=True, drain_backlog=True)
                         except Exception as rexc:
                             log.warning("full-corpus privacy rescan failed: %s", rexc)
                         store.update_heartbeat(
