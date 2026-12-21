@@ -326,8 +326,6 @@
     padding: 10px 12px;
     margin-bottom: 10px;
     background: var(--panel-2);
-    content-visibility: auto;
-    contain-intrinsic-size: auto 110px;
     transition: border-color 0.14s ease, background 0.14s ease;
   }
   .turn.is-formatted {
@@ -1603,6 +1601,57 @@
     border-radius: 6px;
     background: #090d14;
   }
+  .drawer-tech-lens-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-family: var(--mono);
+    font-weight: 600;
+    border-radius: 999px;
+    border: 1px solid rgba(139, 150, 168, 0.38);
+    background: rgba(139, 150, 168, 0.12);
+    color: var(--muted);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+  }
+  .drawer-tech-lens-btn:hover {
+    color: var(--text);
+    border-color: var(--accent);
+    background: rgba(88, 166, 255, 0.16);
+  }
+  .drawer-tech-lens-btn.is-explore {
+    border-color: rgba(88, 166, 255, 0.42);
+    color: var(--accent);
+    background: rgba(88, 166, 255, 0.10);
+  }
+  .drawer-tech-lens-btn.is-explore:hover {
+    background: rgba(88, 166, 255, 0.22);
+    border-color: var(--accent);
+  }
+  @keyframes techHitPulse {
+    0% { box-shadow: 0 0 0 6px rgba(88, 166, 255, 0.55); }
+    65% { box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.32); }
+    100% { box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.24); }
+  }
+  .tech-hit-mark {
+    background: rgba(88, 166, 255, 0.22);
+    color: #fff;
+    border-bottom: 1.5px solid var(--hit-color, #58a6ff);
+    border-radius: 3px;
+    padding: 0 2px;
+  }
+  .tech-hit-mark.is-current {
+    background: var(--hit-color, #58a6ff);
+    color: #080b10;
+    font-weight: 700;
+    box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.32);
+    border-radius: 3px;
+    padding: 0 3px;
+    animation: techHitPulse 1.1s ease-out;
+  }
 
   /* Collapsible Mobile Filter Controls (Desktop = inline flow via display:contents) */
   .filters-primary,
@@ -1800,6 +1849,7 @@
     .tech-pin.compact { font-size: 10.5px; min-height: 24px; padding: 2px 7px; }
     .tech-pin-aux { min-height: 28px; min-width: 26px; padding: 2px 7px; }
     .drawer-tech-add-btn { font-size: 12px; min-height: 30px; padding: 3px 10px; }
+    .drawer-tech-lens-btn { font-size: 11.5px; min-height: 28px; padding: 3px 9px; }
     .drawer-tech-add-form input { font-size: 16px; min-height: 36px; width: 100%; }
     .turn-fmt-btn { font-size: 11.5px; min-height: 28px; padding: 2px 9px; }
     .fmt-copy-btn { font-size: 11px; min-height: 26px; padding: 2px 8px; }
@@ -2246,6 +2296,7 @@
   html.is-mobile .tech-pin.compact { font-size: 10.5px; min-height: 24px; padding: 2px 7px; }
   html.is-mobile .tech-pin-aux { min-height: 28px; min-width: 26px; padding: 2px 7px; }
   html.is-mobile .drawer-tech-add-btn { font-size: 12px; min-height: 30px; padding: 3px 10px; }
+  html.is-mobile .drawer-tech-lens-btn { font-size: 11.5px; min-height: 28px; padding: 3px 9px; }
   html.is-mobile .drawer-tech-add-form input { font-size: 16px; min-height: 36px; width: 100%; }
   html.is-mobile .turn-fmt-btn { font-size: 11.5px; min-height: 28px; padding: 2px 9px; }
   html.is-mobile .fmt-copy-btn { font-size: 11px; min-height: 26px; padding: 2px 8px; }
@@ -3093,6 +3144,7 @@
         <button onclick="testLlmConnection()" id="testLlmBtn">Test Model Connection</button>
         <button onclick="runLlmBatchNow()" id="runLlmBtn" style="border-color:var(--purple);color:var(--purple)">Run Judge Batch Now in Background</button>
         <button onclick="triggerAutoScrub(this)" style="border-color:var(--accent);color:var(--accent)">Auto-Scrub Quarantined Sessions Now</button>
+        <button onclick="triggerTechStackLlmVerify(this)" style="border-color:var(--accent);color:var(--accent)" title="Fast 1-shot LLM pass that verifies SFT-relevant tech stacks across all sessions without re-running PII chunks or altering quality scores">Verify Tech Stacks with LLM (Entire Corpus)</button>
         <button onclick="triggerPartialRescan(this)" style="border-color:var(--purple);color:var(--purple)">Re-Judge Partial Large Sessions Only</button>
         <button onclick="triggerFullPrivacyRescan(this)" style="border-color:var(--green);color:var(--green)">Re-Scan &amp; Re-Evaluate Privacy (Entire Corpus)</button>
       </div>
@@ -3522,6 +3574,239 @@ const TECH_PIN_META = {
   'terraform-iac':  { label: 'Terraform / IaC', color: '#a78bfa', bg: 'rgba(167,139,250,0.14)', border: 'rgba(167,139,250,0.38)' },
 };
 
+const TECH_DETECTOR_PATTERNS = {
+  // 27 Backend auto-detected patterns (exact JS parity with src/db.py _TECH_TAG_PATTERNS v2)
+  python: /(?:(?<=[a-z0-9_/*-])\.(?:py|pyi|ipynb)(?![a-z0-9_.\-(/?])|\b(?:pyproject\.toml|requirements(?:-[a-z0-9_]+)?\.txt|Pipfile|uv\.lock|poetry\.lock|setup\.py|pytest|pyright|mypy|ruff|fastapi|uvicorn|pydantic|alembic)\b|\bpython3?\b|\bpip3?\s+install\b|\buv\s+(?:pip|run|sync|add|venv)\b)/i,
+  mlx: /(?:\bmlx\b|\bmlx[_-]lm\b|\bmlx[_-]vlm\b|\bmflux\b|\bcoreml\b)/i,
+  pytorch: /(?:\bimport\s+torch\b|\bfrom\s+torch(?:\.[a-z0-9_]+)?\s+import\b|\btorch\.(?:nn|cuda|tensor|optim|autograd|compile|distributed|device|load|save|no_grad|inference_mode|backends)\b|\b(?:torchvision|torchaudio|torchrun|pytorch)\b|\b(?:from\s+transformers\s+import|import\s+transformers|import\s+vllm|vllm\s+serve)\b)/i,
+  swift: /(?:(?<=[a-z0-9_/*-])\.swift(?![a-z0-9_.\-(/?])|\bPackage\.swift\b|(?<=[a-z0-9_/*-])\.(?:xcodeproj|xcworkspace)(?![a-z0-9_.\-(?])|\bxcodebuild\b|\bxcrun\s+simctl\b|\bswift\s+(?:build|test|package|run)\b|\b(?:swiftui|uikit|appkit|avkit|swiftdata|widgetkit|storekit|realitykit|spritekit)\b)/i,
+  'android-kotlin': /(?:(?<=[a-z0-9_/*-])\.kts?(?![a-z0-9_.\-(/?])|\bbuild\.gradle(?:\.kts)?\b|\bsettings\.gradle(?:\.kts)?\b|\bgradlew\b|\bjetpack\s+compose\b|\bandroidmanifest\.xml\b|\bandroidx\.)/i,
+  java: /(?:(?<=[a-z0-9_/*-])\.java(?![a-z0-9_.\-(/?])|\bpom\.xml\b|\bmvn\s+(?:test|package|compile|verify|install)\b|\bspring\s*boot\b)/i,
+  dotnet: /(?:(?<=[a-z0-9_/*-])\.(?:cs|csproj|sln|slnx|fsproj|razor)(?![a-z0-9_.\-(/?])|(?<=[a-z0-9_-]{2})\.fs(?![a-z0-9_.\-(/?])|\bDirectory\.Build\.props\b|\bdotnet\s+(?:build|test|run|restore|publish|ef|add|new|watch)\b|\bdotnet\b|\b(?:xunit|nunit|mstest|efcore|aspnet|asp\.net\w*|entityframeworkcore|mediatr|blazor)\b|(?<![a-z0-9_./-])\.net(?:\s+(?:\d+|core|sdk|framework|asp))?\b)/i,
+  react: /(?:(?<=[a-z0-9_/*-])\.[tj]sx(?![a-z0-9_.\-(/?])|\b(?:nextjs|next\.js|next\.config|react-dom|react-router|react-native|create-react-app)\b|@vitejs\/plugin-react\b|from\s+['"]react['"]|\buse(?:State|Effect|Memo|Callback|Ref|Context)\s*\(|(?<!\bcan\s)(?<!\bcould\s)(?<!\bshould\s)(?<!\bwould\s)(?<!\bcannot\s)(?<!\bpost,\s)(?<!\be\.g\.,\s)(?<!\be\.g\.\s)\breact(?![\s,]+(?:to|when|if|on|upon|with|well|badly|properly|gracefully|quickly|immediately|accordingly|differently|inspect|or\s+change)\b)\b)/i,
+  typescript: /(?:(?<=[a-z0-9_/*-])\.tsx?(?![a-z0-9_.\-(/?])|\btsconfig(?:\.[a-z0-9_-]+)?\.json\b|\btsc\b|\bvitest\b|\btypescript\b)/i,
+  javascript: /(?:(?<=[a-z0-9_/*-])\.(?:mjs|cjs|js)(?![a-z0-9_.\-(/?])|\bpackage\.json\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|install|build|exec|create|ci)\b|\bnode\s+(?:-[ec]\b|--check\b|--test\b|[a-z0-9_./-]+\.m?c?js\b)|\bvite(?:\.config)?\b|\bplaywright(?:\s+test)?\b|\beslint\.config\b)/i,
+  'web-html-css': /(?:(?<=[a-z0-9_/*-])\.(?:html|css|scss|vue|svelte)(?![a-z0-9_.\-(/?])|\btailwind\w*)/i,
+  rust: /(?:(?<!:\/\/[a-z0-9-]{1,40})(?<=[a-z0-9_/*-])\.rs(?![a-z0-9_.\-(/?])|\bCargo\.(?:toml|lock)\b|\bcargo\s+(?:build|test|check|clippy|run|bench)\b|\brustc\b)/i,
+  go: /(?:\bgo\.(?:mod|sum)\b|(?<!no-)(?<!no\s)\bgo\s+(?:build|test|run|mod|vet|generate)\b|(?<=[a-z0-9_/*-])\.go(?![a-z0-9_.\-(/?])|\bgolang\b)/i,
+  'cpp-c': /(?:(?<!\bllama)(?<!\bwhisper)(?<=[a-z0-9_/*-])\.(?:cpp|cxx|hpp|hxx)(?![a-z0-9_.\-(/?])|(?<!:\/\/[a-z0-9-]{1,40})(?<=[a-z0-9_-]{2})\.(?:cc|mm)(?![a-z0-9_.\-(/?])|#include\s*[<"][a-z0-9_./-]+\.h[>"]|\bCMakeLists\.txt\b|\bcmake\b|\b(?:clang\+\+|g\+\+)\b)/i,
+  godot: /(?:(?<=[a-z0-9_/*-])\.(?:gd|tscn|tres)(?![a-z0-9_.\-(/?])|\bproject\.godot\b|\bgdscript\b|\bgodot(?!\.app\b)\b)/i,
+  'blender-3d': /(?:\bmcp__blender\w*\b|\bbpy\.[a-z_]+|(?<=[a-z0-9_/*-])\.blend(?![a-z0-9_.\-(/?])|\bblender(?!\.app\b|:connected\b)\b)/i,
+  unity: /(?:\bUnityEngine\b|(?<=[a-z0-9_/*-])\.unity(?![a-z0-9_.\-(/?])|\bMonoBehaviour\b)/i,
+  'flutter-dart': /(?:(?<=[a-z0-9_/*-])\.dart(?![a-z0-9_.\-(/?])|\bpubspec\.yaml\b|\bflutter\s+(?:test|build|run|pub)\b)/i,
+  ruby: /(?:(?<=[a-z0-9_/*-])\.rb(?![a-z0-9_.\-(/?])|\bGemfile(?:\.lock)?\b|\bbundle\s+exec\b|\brspec\b)/i,
+  php: /(?:(?<=[a-z0-9_/*-])\.php(?![a-z0-9_.\-(/?])|\bcomposer\.json\b|\bphpunit\b|\blaravel\b|<\?php\b)/i,
+  elixir: /(?:(?<=[a-z0-9_-]{2})\.exs(?![a-z0-9_.\-(/?])|\/[a-z0-9_-]+\.ex(?![a-z0-9_.\-(/?])|\bmix\.exs\b|\bmix\s+(?:test|compile|deps|phx)\b)/i,
+  zig: /(?:(?<=[a-z0-9_/*-])\.zig(?![a-z0-9_.\-(/?])|\bbuild\.zig\b|\bzig\s+(?:build|test|cc)\b)/i,
+  lua: /(?:(?<!context)(?<!\.block)(?<=[a-z0-9_-]{2})\.lua(?![a-z0-9_.\-(/?])|\bluajit\b)/i,
+  'shaders-gpu': /(?:(?<=[a-z0-9_/*-])\.(?:metal|wgsl|glsl|hlsl|cu|cuh)(?![a-z0-9_.\-(/?])|\bnvcc\b)/i,
+  'terraform-iac': /(?:(?<=[a-z0-9_/*-])\.(?:tf|tfvars)(?![a-z0-9_.\-(/?])|\bterraform\s+(?:plan|apply|init|validate|destroy)\b)/i,
+  'docker-devops': /(?:\bDockerfile(?:\.[a-z0-9_-]+)?\b|\bdocker[- ]compose(?:\.[a-z0-9_-]+)?\b|\bdocker\s+(?:build|compose)\b|\.github\/workflows\b|\bkubectl\b)/i,
+  'sql-db': /(?:\b(?:postgresql|psycopg2?|psycopg_pool|sqlite3?|npgsql|sqlalchemy)\b|(?<=[a-z0-9_/*-])\.sql(?![a-z0-9_.\-(/?]))/i,
+  // Backend _DYNAMIC_EXT_TO_TAG extensions
+  'r-lang': /(?:(?<=[a-z0-9_-]{2})\.(?:rmd)(?![a-z0-9_.\-(/?])|\bRscript\b|\bggplot2\b|\btidyverse\b)/i,
+  scala: /(?:(?<=[a-z0-9_/*-])\.scala(?![a-z0-9_.\-(/?])|\bsbt\b|\bscala\b)/i,
+  clojure: /(?:(?<=[a-z0-9_/*-])\.cljc?s?(?![a-z0-9_.\-(/?])|\bdeps\.edn\b|\bproject\.clj\b|\bclojure\b)/i,
+  haskell: /(?:(?<=[a-z0-9_/*-])\.hs(?![a-z0-9_.\-(/?])|\bcabal\b|\bstack\.yaml\b|\bhaskell\b)/i,
+  julia: /(?:(?<=[a-z0-9_/*-])\.jl(?![a-z0-9_.\-(/?])|\bjulia\b)/i,
+  solidity: /(?:(?<=[a-z0-9_/*-])\.sol(?![a-z0-9_.\-(/?])|\bsolidity\b|\bforge\s+(?:build|test)\b|\bhardhat\b)/i,
+  astro: /(?:(?<=[a-z0-9_/*-])\.astro(?![a-z0-9_.\-(/?])|\bastro\.config\b|\bastro\b)/i,
+  svelte: /(?:(?<=[a-z0-9_/*-])\.svelte(?![a-z0-9_.\-(/?])|\bsvelte\.config\b|\bsveltekit\b|\bsvelte\b)/i,
+  vue: /(?:(?<=[a-z0-9_/*-])\.vue(?![a-z0-9_.\-(/?])|\bvue\.config\b|\bnuxt\b|\bvue\b)/i,
+  nim: /(?:(?<=[a-z0-9_/*-])\.nim(?![a-z0-9_.\-(/?])|\bnimble\b|\bnim\s+(?:c|compile|test)\b)/i,
+  ocaml: /(?:(?<=[a-z0-9_-]{2})\.(?:ml|mli)(?![a-z0-9_.\-(/?])|\bdune\b|\bopam\b|\bocaml\b)/i,
+  // Common manual pin slugs
+  nextjs: /(?:\bnext\.config\b|\bnextjs\b|\bnext\.js\b|\bnext\s+(?:dev|build|start)\b|\bapp\/layout\.tsx\b)/i,
+  tailwind: /(?:\btailwind\.config\b|\btailwindcss\b|\btailwind\b)/i,
+  nodejs: /(?:\bnode\.js\b|\bnodejs\b|\bpackage\.json\b|\bnode\s+[a-z0-9._\/-]+\.m?c?js\b|\brequire\()/i,
+  node: /(?:\bnode\.js\b|\bnodejs\b|\bpackage\.json\b|\bnode\s+[a-z0-9._\/-]+\.m?c?js\b|\brequire\()/i,
+  postgres: /(?:\bpostgresql\b|\bpostgres\b|\bpsycopg\w*\b|\bpsql\b|\bpg_dump\b)/i,
+  postgresql: /(?:\bpostgresql\b|\bpostgres\b|\bpsycopg\w*\b|\bpsql\b|\bpg_dump\b)/i,
+  sql: /(?:\.sql\b|\b(?:postgresql|postgres|sqlite3?|mysql|psycopg\w*)\b|\b(?:CREATE|ALTER)\s+TABLE\b)/i,
+  sqlite: /(?:\bsqlite3?\b|\.sqlite3?\b|\.db\b)/i,
+  redis: /(?:\bredis\b|\bredis-cli\b|\bioredis\b)/i,
+  mongodb: /(?:\bmongodb\b|\bmongoose\b|\bmongosh\b|\bmongo\b)/i,
+  kubernetes: /(?:\bkubectl\b|\bkubernetes\b|\bk8s\b|\bhelm\s+(?:install|upgrade|template)\b)/i,
+  k8s: /(?:\bkubectl\b|\bkubernetes\b|\bk8s\b|\bhelm\s+(?:install|upgrade|template)\b)/i,
+  docker: /(?:\bDockerfile\b|\bdocker[- ]compose\b|\bdocker\s+(?:build|run|compose|ps|exec|push|pull)\b|\bdocker\b)/i,
+  cpp: /(?:\.(?:cpp|cc|cxx|hpp|hh)\b|\bCMakeLists\.txt\b|\bcmake\b|\bclang\+\+|\bg\+\+|\bc\+\+(?=\s|$|[.,;:])|\bstd::)/i,
+  'c++': /(?:\.(?:cpp|cc|cxx|hpp|hh)\b|\bCMakeLists\.txt\b|\bcmake\b|\bclang\+\+|\bg\+\+|\bc\+\+(?=\s|$|[.,;:])|\bstd::)/i,
+  c: /(?:\.(?:c|h)\b|\bgcc\b|\bclang\b|\bMakefile\b|#include\s*<)/i,
+  csharp: /(?:\.(?:cs|csproj|sln|razor)\b|\bcsharp\b|\bc#(?=\s|$|[.,;:])|\bdotnet\b)/i,
+  fsharp: /(?:\.(?:fs|fsx|fsproj)\b|\bfsharp\b|\bf#(?=\s|$|[.,;:]))/i,
+  swiftui: /(?:\bswiftui\b|\bimport\s+SwiftUI\b|\b@State\b|\b@Observable\b|\bNavigationStack\b)/i,
+  ios: /(?:\bios\b|\bUIKit\b|\bSwiftUI\b|\.xcodeproj\b|\bxcrun\s+simctl\b|\bxcodebuild\b)/i,
+  xcode: /(?:\.xcodeproj\b|\.xcworkspace\b|\bxcodebuild\b|\bxcrun\b|\bxcode\b)/i,
+  fastapi: /(?:\bfastapi\b|\buvicorn\b|\bAPIRouter\b)/i,
+  django: /(?:\bdjango\b|\bmanage\.py\b|\bdjango-admin\b)/i,
+  flask: /(?:\bflask\b|\bBlueprint\b|\bwerkzeug\b)/i,
+  graphql: /(?:\.graphql\b|\.gql\b|\bgraphql\b|\bapollo\b)/i,
+  terraform: /(?:\.tf\b|\.tfvars\b|\bterraform\s+(?:plan|apply|init|destroy)\b|\bterraform\b)/i,
+  aws: /(?:\baws\s+[a-z0-9-]+\b|\bboto3\b|\baws-sdk\b|\bcloudformation\b|\bs3:\/\/)/i,
+  gcp: /(?:\bgcloud\b|\bgsutil\b|\bgoogle-cloud\b|\bbigquery\b|\bgcp\b)/i,
+  azure: /(?:\baz\s+[a-z0-9-]+\b|\bazure\b|\bazurerm\b|@azure\/)/i,
+  shell: /(?:\.(?:sh|bash|zsh)\b|#!\/(?:usr\/bin\/env\s+|bin\/)(?:ba|z)?sh\b|\bbash\s+-)/i,
+  bash: /(?:\.(?:sh|bash)\b|#!\/(?:usr\/bin\/env\s+|bin\/)bash\b|\bbash\b)/i,
+  prisma: /(?:\bschema\.prisma\b|\.prisma\b|\bprisma\b)/i,
+  supabase: /(?:\bsupabase\b)/i,
+  vite: /(?:\bvite\.config\b|\bvite\b|\bvitest\b)/i,
+  trpc: /(?:\btrpc\b|@trpc\/)/i,
+  golang: /(?:\bgo\.mod\b|\bgo\s+(?:build|test|run)\b|\.go\b)/i,
+  kotlin: /(?:\.kts?\b|\bbuild\.gradle\b|\bgradlew\b|\bjetpack\s+compose\b|\bkotlin\b)/i,
+  angular: /(?:\bangular\.json\b|@angular\/|\bng\s+(?:serve|build|test)\b|\bangular\b)/i,
+  'react-native': /(?:\breact-native\b|\bexpo\b|\bmetro\.config\b)/i,
+};
+
+const TECH_SLUG_ALIASES = {
+  '.net': 'dotnet',
+  'c#': 'csharp',
+  'f#': 'fsharp',
+  'asp.net': 'dotnet',
+  aspnet: 'dotnet',
+  'next.js': 'nextjs',
+  'node.js': 'nodejs',
+  'vue.js': 'vue',
+  'react.js': 'react',
+  'tailwind css': 'tailwind',
+  tailwindcss: 'tailwind',
+};
+
+function escapeRegExp(str) {
+  return String(str == null ? '' : str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function getTechStackMatchRegex(rawSlug) {
+  const norm = normalizeTechSlug(rawSlug);
+  if (!norm) return null;
+  const key = TECH_SLUG_ALIASES[norm] || norm;
+  const known = TECH_DETECTOR_PATTERNS[key];
+  if (known) {
+    const src = typeof known.source === 'string' ? known.source : String(known);
+    return new RegExp(src, 'gi');
+  }
+  const startsWord = /^[a-z0-9_]/i.test(norm);
+  const endsWord = /[a-z0-9_]$/i.test(norm);
+  let core;
+  if (startsWord && endsWord) {
+    const parts = norm.split(/[-_.]+/).filter(Boolean).map(escapeRegExp);
+    core = parts.length ? parts.join('[-_.\\s]*') : escapeRegExp(norm);
+  } else {
+    core = escapeRegExp(norm);
+  }
+  const src = (startsWord ? '\\b' : '') + core + (endsWord ? '\\b' : '');
+  try {
+    return new RegExp(src, 'gi');
+  } catch (_e) {
+    return null;
+  }
+}
+
+const DRAWER_MAX_TECH_HITS_PER_TURN = 3;
+
+function computeDrawerTechHits(msgs, rawSlug) {
+  const slug = normalizeTechSlug(rawSlug);
+  const list = Array.isArray(msgs) ? msgs : [];
+  const hits = [];
+  const turnSet = new Set();
+  if (!slug || !list.length) return { slug, hits, turnSet };
+  const rx = getTechStackMatchRegex(slug);
+  if (!rx) return { slug, hits, turnSet };
+
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m || typeof m !== 'object') continue;
+    const blocks = [];
+    if (typeof m.reasoning_content === 'string' && m.reasoning_content) blocks.push(m.reasoning_content);
+    if (typeof m.content === 'string' && m.content) blocks.push(m.content);
+    const tcs = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+    for (let j = 0; j < tcs.length; j++) {
+      const fn = (tcs[j] && tcs[j].function) || {};
+      if (fn.name) blocks.push(String(fn.name));
+      if (fn.arguments != null) {
+        const argStr = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments);
+        if (argStr) blocks.push(argStr);
+      }
+    }
+    if (typeof m.name === 'string' && m.name) blocks.push(m.name);
+    if (!blocks.length) continue;
+
+    // Fast pre-check before splitting lines (keeps 5,000-turn indexing instant)
+    let anyMatch = false;
+    for (let b = 0; b < blocks.length; b++) {
+      rx.lastIndex = 0;
+      if (rx.test(blocks[b])) {
+        anyMatch = true;
+        break;
+      }
+    }
+    if (!anyMatch) continue;
+
+    turnSet.add(i);
+    let domOccCounter = 0;
+    let recordedInTurn = 0;
+    let runningLineNum = 0;
+
+    for (let b = 0; b < blocks.length && recordedInTurn < DRAWER_MAX_TECH_HITS_PER_TURN; b++) {
+      const lines = blocks[b].split('\n');
+      for (let li = 0; li < lines.length && recordedInTurn < DRAWER_MAX_TECH_HITS_PER_TURN; li++) {
+        runningLineNum++;
+        const lineText = lines[li];
+        if (!lineText) continue;
+        rx.lastIndex = 0;
+        let firstMatch = null;
+        let firstOccIdx = domOccCounter;
+        let rm;
+        while ((rm = rx.exec(lineText)) !== null) {
+          if (rm[0].length === 0) {
+            rx.lastIndex++;
+            continue;
+          }
+          if (firstMatch === null) {
+            firstMatch = rm[0];
+            firstOccIdx = domOccCounter;
+          }
+          domOccCounter++;
+        }
+        if (firstMatch !== null) {
+          hits.push({
+            turnIdx: i,
+            occInTurn: firstOccIdx,
+            lineNum: runningLineNum,
+            matchText: firstMatch,
+            linePreview: lineText.trim().slice(0, 96),
+          });
+          recordedInTurn++;
+        }
+      }
+    }
+  }
+  return { slug, hits, turnSet };
+}
+
+function getDrawerTechIndex(msgs) {
+  const list = Array.isArray(msgs) ? msgs : (activeDrawerMsgs || []);
+  if (drawerTechIndexCache && drawerTechIndexMsgsRef === list) {
+    return drawerTechIndexCache;
+  }
+  drawerTechIndexCache = new Map();
+  drawerTechIndexMsgsRef = list;
+  return drawerTechIndexCache;
+}
+
+function getTechHitsForSlug(rawSlug, msgsOverride) {
+  const slug = normalizeTechSlug(rawSlug);
+  const list = Array.isArray(msgsOverride) ? msgsOverride : (activeDrawerMsgs || []);
+  if (!slug || !list.length) return { slug, hits: [], turnSet: new Set() };
+  if (!msgsOverride) {
+    const cache = getDrawerTechIndex(list);
+    if (cache.has(slug)) return cache.get(slug);
+    const res = computeDrawerTechHits(list, slug);
+    cache.set(slug, res);
+    return res;
+  }
+  return computeDrawerTechHits(list, slug);
+}
+
 const PINNED_TECH_STORAGE_KEY = 'atc_pinned_tech_stacks';
 
 function normalizeTechSlug(raw) {
@@ -3659,7 +3944,9 @@ function renderTechPin(tag, opts) {
   const compactCls = o.compact ? ' compact' : '';
   const activeCls = active ? ' active' : '';
   const pinPrefix = o.manualPinned ? '<span title="Manually pinned stack" style="font-size:10px;line-height:1">📌</span>' : `<span class="tech-pin-dot"></span>`;
-  const cntHtml = o.count != null ? `<span class="tech-pin-cnt">${fmtNum(o.count)}</span>` : '';
+  const cntHtml = o.countText != null
+    ? `<span class="tech-pin-cnt">${esc(o.countText)}</span>`
+    : (o.count != null ? `<span class="tech-pin-cnt">${fmtNum(o.count)}</span>` : '');
   const tokHtml = (o.tokens != null && Number(o.tokens) > 0) ? `<span class="tech-pin-tok">• ${fmtTokens(o.tokens)}</span>` : '';
   const clickExpr = o.onclickOverride || `filterByTechPin('${escJsSingle(slug)}', event)`;
   const tipTxt = o.title || (active ? `Showing ${meta.label} — click to show All Tech Stacks` : `Filter Trajectory Explorer by ${meta.label}`);
@@ -3829,32 +4116,135 @@ function renderDrawerTechPinsSection(s) {
     if (sl && !seen.has(sl)) { seen.add(sl); allSlugs.push(sl); }
   });
 
-  const active = getActiveTechFilter();
+  const hasMsgs = Array.isArray(activeDrawerMsgs) && activeDrawerMsgs.length > 0;
   const pinsHtml = allSlugs.length
     ? allSlugs.map(slug => {
         const isManual = pinnedSet.has(slug);
-        return renderTechPin(slug, {
-          active: active === slug,
+        const info = hasMsgs ? getTechHitsForSlug(slug) : { hits: [], turnSet: new Set() };
+        const turnCount = info.turnSet.size;
+        const isActiveLens = activeDrawerTechSlug === slug;
+        const meta = getTechPinMeta(slug);
+        const countOpts = {};
+        if (isActiveLens && info.hits.length > 0 && activeDrawerTechCursor >= 0) {
+          countOpts.countText = `${activeDrawerTechCursor + 1}/${info.hits.length}`;
+        } else if (hasMsgs) {
+          countOpts.count = turnCount;
+        }
+        return renderTechPin(slug, Object.assign({
+          active: isActiveLens,
           manualPinned: isManual,
           removable: isManual,
           sessionId: sid,
+          onclickOverride: `onDrawerTechPinClick('${escJsSingle(slug)}', event)`,
           title: isManual
-            ? `Manually pinned ${getTechPinMeta(slug).label} — click to filter in Explorer, or × to unpin`
-            : `Auto-detected ${getTechPinMeta(slug).label} — click to filter in Explorer`,
-        });
+            ? `Manually pinned ${meta.label} (${fmtNum(turnCount)} matching ${turnCount === 1 ? 'turn' : 'turns'}) — click to light up minimap & jump to line (Shift+click filters Explorer, × unpins)`
+            : `Auto-detected ${meta.label} (${fmtNum(turnCount)} matching ${turnCount === 1 ? 'turn' : 'turns'}) — click to light up minimap & jump to line (Shift+click filters Explorer)`,
+        }, countOpts));
       }).join('')
     : '<span style="font-size:11.5px;color:var(--muted)">None detected yet</span>';
 
+  const activeLensControls = activeDrawerTechSlug
+    ? `<button type="button" id="dClearTechLensBtn" class="drawer-tech-lens-btn" onclick="clearDrawerTechLens()" title="Clear active tech stack minimap highlight">× Clear lens</button>` +
+      `<button type="button" id="dFilterExplorerTechBtn" class="drawer-tech-lens-btn is-explore" onclick="filterByTechPin('${escJsSingle(activeDrawerTechSlug)}', event)" title="Close drawer and filter Trajectory Explorer by ${esc(getTechPinMeta(activeDrawerTechSlug).label)}">↗ Filter Explorer</button>`
+    : '';
+
+  const isLlmVerified = Array.isArray((sess.metadata || {}).llm_tech_tags);
+  const verifyChipTitle = isLlmVerified
+    ? `LLM-verified tech stacks (${esc((sess.metadata || {}).tech_tags_verified_by || 'LLM')}) — click to re-verify SFT relevance`
+    : 'Verify SFT-relevant tech stacks for this trajectory using the configured Local LLM';
   return `<div class="drawer-tech-strip">` +
     `<strong style="font-size:12px;color:var(--muted);white-space:nowrap">Tech Stack:</strong>` +
     `${pinsHtml}` +
+    `${activeLensControls}` +
     `<button type="button" id="dAddTechBtn" class="drawer-tech-add-btn" onclick="toggleDrawerAddTechForm(true)" title="Manually pin a tech stack tag onto this trajectory">+ Pin Stack</button>` +
+    `<button type="button" id="dVerifyTechLlmBtn" class="drawer-tech-add-btn" style="border-color:rgba(188,140,255,0.4);color:var(--purple)" onclick="verifyDrawerSessionTechTags(this)" title="${verifyChipTitle}">${isLlmVerified ? '✓ LLM Verified' : '✦ LLM Verify'}</button>` +
     `<span id="dAddTechForm" class="drawer-tech-add-form hidden">` +
       `<input type="text" id="dAddTechInput" list="knownTechStacksList" placeholder="e.g. dotnet, react, swift" onkeydown="if(event.key==='Enter'){event.preventDefault();submitDrawerAddTechTag();}else if(event.key==='Escape'){event.stopPropagation();toggleDrawerAddTechForm(false);}" />` +
       `<button type="button" class="primary" style="padding:3px 10px;font-size:11.5px" onclick="submitDrawerAddTechTag()">Add</button>` +
       `<button type="button" style="padding:3px 8px;font-size:11.5px" onclick="toggleDrawerAddTechForm(false)">Cancel</button>` +
     `</span>` +
   `</div>`;
+}
+
+function refreshDrawerTechPinsHost() {
+  const host = typeof document !== 'undefined' && document.getElementById('dTechPinsHost');
+  if (host && activeDrawerSession) {
+    host.innerHTML = renderDrawerTechPinsSection(activeDrawerSession);
+  }
+}
+
+function onDrawerTechPinClick(slug, ev) {
+  if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+  const normSlug = normalizeTechSlug(slug);
+  if (!normSlug) return;
+  if (ev && ev.shiftKey) {
+    filterByTechPin(normSlug, ev);
+    return;
+  }
+  if (drawerSearchQuery) {
+    drawerSearchQuery = '';
+    drawerSearchMatches = [];
+    drawerSearchMatchSet = new Set();
+    drawerSearchCursor = -1;
+    const inp = typeof document !== 'undefined' && document.getElementById('dTurnSearchInput');
+    if (inp) inp.value = '';
+  }
+
+  const info = getTechHitsForSlug(normSlug);
+  const meta = getTechPinMeta(normSlug);
+  if (!info.hits.length) {
+    activeDrawerTechSlug = (activeDrawerTechSlug === normSlug) ? '' : normSlug;
+    activeDrawerTechCursor = -1;
+    clearTurnTechHighlights();
+    const sess = activeDrawerSession || {};
+    const metaBlob = [sess.project, sess.cwd, sess.title, (sess.judge || {}).topic].filter(Boolean).join('\n');
+    const rx = getTechStackMatchRegex(normSlug);
+    const inMeta = Boolean(rx && metaBlob && rx.test(metaBlob));
+    const msg = inMeta
+      ? `${meta.label} detected from project/title metadata — 0 literal turn lines`
+      : `Pinned stack '${meta.label}' has 0 literal matches in turns`;
+    showMiniToast(msg);
+    const hov = typeof document !== 'undefined' && document.getElementById('dMinimapHoverTxt');
+    if (hov) hov.textContent = msg;
+    refreshDrawerTechPinsHost();
+    updateDrawerSearchUi();
+    drawDrawerMinimap();
+    return;
+  }
+
+  if (activeDrawerTechSlug !== normSlug) {
+    activeDrawerTechSlug = normSlug;
+    activeDrawerTechCursor = 0;
+  } else {
+    activeDrawerTechCursor = (activeDrawerTechCursor + 1) % info.hits.length;
+  }
+  refreshDrawerTechPinsHost();
+  updateDrawerSearchUi();
+  jumpToDrawerTechHit(normSlug, info.hits[activeDrawerTechCursor], activeDrawerTechCursor, info.hits.length);
+}
+
+function clearDrawerTechLens() {
+  activeDrawerTechSlug = '';
+  activeDrawerTechCursor = -1;
+  clearTurnTechHighlights();
+  refreshDrawerTechPinsHost();
+  updateDrawerSearchUi();
+  drawDrawerMinimap();
+  const hov = typeof document !== 'undefined' && document.getElementById('dMinimapHoverTxt');
+  if (hov) hov.textContent = `Click or drag minimap to jump (${fmtNum((activeDrawerMsgs || []).length)} turns)`;
+}
+
+function stepDrawerTechLens(dir) {
+  if (!activeDrawerTechSlug) return;
+  const info = getTechHitsForSlug(activeDrawerTechSlug);
+  const total = info.hits.length;
+  if (!total) return;
+  const d = dir < 0 ? -1 : 1;
+  const base = activeDrawerTechCursor < 0 ? 0 : activeDrawerTechCursor;
+  activeDrawerTechCursor = (base + d + total) % total;
+  refreshDrawerTechPinsHost();
+  updateDrawerSearchUi();
+  jumpToDrawerTechHit(activeDrawerTechSlug, info.hits[activeDrawerTechCursor], activeDrawerTechCursor, total);
 }
 
 function toggleDrawerAddTechForm(show) {
@@ -3930,6 +4320,13 @@ async function removeSessionTechTag(sessionId, tag, ev) {
       activeDrawerSession.metadata = Object.assign({}, activeDrawerSession.metadata || {}, {
         pinned_tech_tags: Array.isArray(d.pinned_tech_tags) ? d.pinned_tech_tags : [],
       });
+      if (activeDrawerTechSlug === slug && !(activeDrawerSession.tech_tags || []).map(normalizeTechSlug).includes(slug)) {
+        activeDrawerTechSlug = '';
+        activeDrawerTechCursor = -1;
+        clearTurnTechHighlights();
+        updateDrawerSearchUi();
+        drawDrawerMinimap();
+      }
       const host = document.getElementById('dTechPinsHost');
       if (host) host.innerHTML = renderDrawerTechPinsSection(activeDrawerSession);
     }
@@ -4629,6 +5026,11 @@ let drawerHeatmapMode = false;
 let activeJumpTurnIdx = null;
 let pendingJumpTurnIdx = null;
 let drawerMinimapResizeAttached = false;
+let drawerTechIndexCache = null;
+let drawerTechIndexMsgsRef = null;
+let activeDrawerTechSlug = '';
+let activeDrawerTechCursor = -1;
+let prevTechHighlightedTurnIdx = null;
 
 function ensureDrawerScrollListener() {
   if (drawerScrollListenerAttached) return;
@@ -4679,6 +5081,11 @@ async function openSession(encodedId, targetTurnIdx) {
     drawerSearchMatchSet = new Set();
     drawerSearchCursor = -1;
     activeJumpTurnIdx = null;
+    drawerTechIndexCache = null;
+    drawerTechIndexMsgsRef = null;
+    activeDrawerTechSlug = '';
+    activeDrawerTechCursor = -1;
+    prevTechHighlightedTurnIdx = null;
     const bodyEl = document.getElementById('dBody');
     if (bodyEl) bodyEl.scrollTop = 0;
   }
@@ -4715,6 +5122,11 @@ function closeDrawer() {
   drawerSearchCursor = -1;
   activeJumpTurnIdx = null;
   pendingJumpTurnIdx = null;
+  drawerTechIndexCache = null;
+  drawerTechIndexMsgsRef = null;
+  activeDrawerTechSlug = '';
+  activeDrawerTechCursor = -1;
+  prevTechHighlightedTurnIdx = null;
   renderedTurnStart = 0;
   renderedTurnLimit = DRAWER_INITIAL_TURNS;
   try {
@@ -6691,6 +7103,30 @@ function updateDrawerWindowDom() {
   }
 }
 
+function scrollDrawerElementIntoView(targetEl, extraOffsetRatio) {
+  if (!targetEl) return;
+  const bodyEl = typeof document !== 'undefined' && document.getElementById('dBody');
+  const navEl = typeof document !== 'undefined' && document.getElementById('dNavToolbar');
+  if (!bodyEl || typeof targetEl.getBoundingClientRect !== 'function' || typeof bodyEl.getBoundingClientRect !== 'function') {
+    if (typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ block: 'center' });
+    }
+    return;
+  }
+  const alignOnce = () => {
+    const navH = navEl ? (navEl.offsetHeight + 12) : 96;
+    const bodyRect = bodyEl.getBoundingClientRect();
+    const elRect = targetEl.getBoundingClientRect();
+    const extraPad = extraOffsetRatio ? Math.min(110, (bodyRect.height || 500) * extraOffsetRatio) : 0;
+    const targetTop = Math.max(0, bodyEl.scrollTop + (elRect.top - bodyRect.top) - navH - extraPad);
+    bodyEl.scrollTop = targetTop;
+  };
+  alignOnce();
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => alignOnce());
+  }
+}
+
 function jumpToDrawerTurn(turnIdx, highlightTerm) {
   const msgs = activeDrawerMsgs || [];
   const total = msgs.length;
@@ -6705,17 +7141,7 @@ function jumpToDrawerTurn(turnIdx, highlightTerm) {
   }
   const el = document.getElementById('turn-card-' + idx);
   if (el) {
-    const bodyEl = document.getElementById('dBody');
-    const navEl = document.getElementById('dNavToolbar');
-    if (bodyEl) {
-      const navH = navEl ? navEl.offsetHeight + 12 : 96;
-      const bodyRect = bodyEl.getBoundingClientRect();
-      const elRect = el.getBoundingClientRect();
-      const targetTop = bodyEl.scrollTop + (elRect.top - bodyRect.top) - navH;
-      bodyEl.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
-    } else if (typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
+    scrollDrawerElementIntoView(el, 0);
     el.classList.remove('turn-jump-flash');
     void el.offsetWidth;
     el.classList.add('turn-jump-flash');
@@ -6809,23 +7235,195 @@ function ensureDrawerTurnSearchIndex() {
   return arr;
 }
 
+function clearTurnTechHighlights() {
+  if (prevTechHighlightedTurnIdx != null && prevTechHighlightedTurnIdx >= 0 && prevTechHighlightedTurnIdx < (activeDrawerMsgs || []).length) {
+    const prevEl = typeof document !== 'undefined' && document.getElementById('turn-card-' + prevTechHighlightedTurnIdx);
+    if (prevEl) {
+      prevEl.outerHTML = renderSingleTurnCardHtml(activeDrawerMsgs[prevTechHighlightedTurnIdx], prevTechHighlightedTurnIdx);
+    }
+  }
+  prevTechHighlightedTurnIdx = null;
+}
+
+function highlightTurnTechMatch(turnIdx, slug, targetOccInTurn) {
+  clearTurnTechHighlights();
+  if (typeof document === 'undefined') return null;
+  const turnCardEl = document.getElementById('turn-card-' + turnIdx);
+  if (!turnCardEl) return null;
+  prevTechHighlightedTurnIdx = turnIdx;
+
+  if (
+    typeof document.createTreeWalker !== 'function' ||
+    typeof document.createDocumentFragment !== 'function' ||
+    typeof document.createTextNode !== 'function'
+  ) {
+    return null;
+  }
+
+  const rx = getTechStackMatchRegex(slug);
+  if (!rx) return null;
+  const techColor = getTechPinMeta(slug).color || '#58a6ff';
+
+  const walker = document.createTreeWalker(turnCardEl, 4);
+  const textNodes = [];
+  let node;
+  while ((node = walker.nextNode())) {
+    if (!node.nodeValue || !node.nodeValue.trim()) continue;
+    const parent = node.parentElement;
+    if (!parent) continue;
+    if (typeof parent.closest === 'function' && parent.closest('.turn-head, button, script, style, .tech-hit-mark')) {
+      continue;
+    }
+    textNodes.push(node);
+  }
+
+  const MAX_MARKS = 200;
+  const allMarks = [];
+  for (let i = 0; i < textNodes.length && allMarks.length < MAX_MARKS; i++) {
+    const tn = textNodes[i];
+    const txt = tn.nodeValue;
+    rx.lastIndex = 0;
+    if (!rx.test(txt)) continue;
+    rx.lastIndex = 0;
+    const frag = document.createDocumentFragment();
+    let lastIdx = 0;
+    let rm;
+    while ((rm = rx.exec(txt)) !== null && allMarks.length < MAX_MARKS) {
+      if (rm[0].length === 0) {
+        rx.lastIndex++;
+        continue;
+      }
+      if (rm.index > lastIdx) {
+        frag.appendChild(document.createTextNode(txt.slice(lastIdx, rm.index)));
+      }
+      const mark = document.createElement('mark');
+      mark.className = 'tech-hit-mark';
+      if (mark.style && typeof mark.style.setProperty === 'function') {
+        mark.style.setProperty('--hit-color', techColor);
+      } else if (mark.style) {
+        mark.style.borderBottomColor = techColor;
+      }
+      mark.textContent = rm[0];
+      frag.appendChild(mark);
+      allMarks.push(mark);
+      lastIdx = rm.index + rm[0].length;
+    }
+    if (lastIdx < txt.length) {
+      frag.appendChild(document.createTextNode(txt.slice(lastIdx)));
+    }
+    if (tn.parentNode && typeof tn.parentNode.replaceChild === 'function') {
+      tn.parentNode.replaceChild(frag, tn);
+    }
+  }
+
+  if (!allMarks.length) return null;
+  const pickIdx = (targetOccInTurn != null && targetOccInTurn >= 0 && targetOccInTurn < allMarks.length)
+    ? targetOccInTurn
+    : 0;
+  const currentMark = allMarks[pickIdx];
+  if (currentMark.classList && typeof currentMark.classList.add === 'function') {
+    currentMark.classList.add('is-current');
+  }
+  let anc = currentMark.parentElement;
+  while (anc && anc !== turnCardEl) {
+    if (anc.tagName === 'DETAILS' && !anc.open) {
+      anc.open = true;
+    }
+    anc = anc.parentElement;
+  }
+  return currentMark;
+}
+
+function jumpToDrawerTechHit(slug, hit, cursorIdx, totalHits) {
+  const msgs = activeDrawerMsgs || [];
+  const total = msgs.length;
+  if (!total || !hit) return;
+  const idx = Math.max(0, Math.min(total - 1, Math.floor(Number(hit.turnIdx) || 0)));
+  activeJumpTurnIdx = idx;
+
+  const bounds = getDrawerRenderBounds(total);
+  if (idx < bounds.start || idx >= bounds.end || !(typeof document !== 'undefined' && document.getElementById('turn-card-' + idx))) {
+    renderedTurnStart = Math.max(0, idx - 25);
+    renderedTurnLimit = Math.min(total, idx + 95);
+    prevTechHighlightedTurnIdx = null;
+    updateDrawerWindowDom();
+  }
+
+  const markEl = highlightTurnTechMatch(idx, slug, hit.occInTurn);
+  const turnCardEl = typeof document !== 'undefined' && document.getElementById('turn-card-' + idx);
+
+  if (markEl) {
+    scrollDrawerElementIntoView(markEl, 0.18);
+    const preEl = typeof markEl.closest === 'function' ? markEl.closest('pre, .fmt-code-pre, .fmt-ln-body') : null;
+    if (preEl && preEl.scrollWidth > preEl.clientWidth && typeof preEl.getBoundingClientRect === 'function' && typeof markEl.getBoundingClientRect === 'function') {
+      const preRect = preEl.getBoundingClientRect();
+      const markRect = markEl.getBoundingClientRect();
+      const relLeft = markRect.left - preRect.left;
+      if (relLeft < 16 || relLeft > preRect.width - 40) {
+        preEl.scrollLeft = Math.max(0, preEl.scrollLeft + relLeft - Math.min(80, preRect.width * 0.25));
+      }
+    }
+  } else if (turnCardEl) {
+    scrollDrawerElementIntoView(turnCardEl, 0);
+    if (turnCardEl.classList) {
+      turnCardEl.classList.remove('turn-jump-flash');
+      void turnCardEl.offsetWidth;
+      turnCardEl.classList.add('turn-jump-flash');
+      setTimeout(() => {
+        if (turnCardEl && turnCardEl.classList) turnCardEl.classList.remove('turn-jump-flash');
+      }, 1600);
+    }
+  }
+
+  drawDrawerMinimap();
+  const hov = typeof document !== 'undefined' && document.getElementById('dMinimapHoverTxt');
+  if (hov) {
+    const meta = getTechPinMeta(slug);
+    const tok = String(hit.matchText || '').slice(0, 28);
+    hov.textContent = `${meta.label} ${(cursorIdx || 0) + 1}/${fmtNum(totalHits || 1)} → Turn #${idx + 1}, Line ${hit.lineNum || 1} ("${tok}")`;
+  }
+}
+
 function updateDrawerSearchUi() {
   const cntEl = document.getElementById('dSearchCount');
   const prevBtn = document.getElementById('dSearchPrevBtn');
   const nextBtn = document.getElementById('dSearchNextBtn');
-  const total = drawerSearchMatches.length;
-  if (cntEl) {
-    if (!drawerSearchQuery) cntEl.textContent = '';
-    else if (!total) cntEl.textContent = '0 / 0';
-    else cntEl.textContent = `${drawerSearchCursor + 1} / ${fmtNum(total)}`;
+  if (drawerSearchQuery) {
+    const total = drawerSearchMatches.length;
+    if (cntEl) {
+      cntEl.textContent = !total ? '0 / 0' : `${drawerSearchCursor + 1} / ${fmtNum(total)}`;
+    }
+    if (prevBtn) prevBtn.disabled = total === 0;
+    if (nextBtn) nextBtn.disabled = total === 0;
+    return;
   }
-  if (prevBtn) prevBtn.disabled = total === 0;
-  if (nextBtn) nextBtn.disabled = total === 0;
+  if (activeDrawerTechSlug) {
+    const info = getTechHitsForSlug(activeDrawerTechSlug);
+    const total = info.hits.length;
+    const meta = getTechPinMeta(activeDrawerTechSlug);
+    if (cntEl) {
+      cntEl.textContent = !total
+        ? `${meta.label} 0/0`
+        : `${meta.label} ${Math.max(0, activeDrawerTechCursor) + 1}/${fmtNum(total)}`;
+    }
+    if (prevBtn) prevBtn.disabled = total === 0;
+    if (nextBtn) nextBtn.disabled = total === 0;
+    return;
+  }
+  if (cntEl) cntEl.textContent = '';
+  if (prevBtn) prevBtn.disabled = true;
+  if (nextBtn) nextBtn.disabled = true;
 }
 
 function runDrawerTurnSearch(rawQuery) {
   const q = String(rawQuery == null ? '' : rawQuery).trim();
   drawerSearchQuery = q;
+  if (q && activeDrawerTechSlug) {
+    activeDrawerTechSlug = '';
+    activeDrawerTechCursor = -1;
+    clearTurnTechHighlights();
+    refreshDrawerTechPinsHost();
+  }
   if (!q) {
     drawerSearchMatches = [];
     drawerSearchMatchSet = new Set();
@@ -6873,6 +7471,10 @@ function onDrawerSearchKeydown(ev) {
 }
 
 function stepDrawerSearch(dir) {
+  if (!drawerSearchQuery && activeDrawerTechSlug) {
+    stepDrawerTechLens(dir);
+    return;
+  }
   const total = drawerSearchMatches.length;
   if (!total) return;
   const d = dir < 0 ? -1 : 1;
@@ -6923,6 +7525,22 @@ function drawDrawerMinimap() {
     return;
   }
 
+  const techInfo = activeDrawerTechSlug ? getTechHitsForSlug(activeDrawerTechSlug) : null;
+  const techTurnSet = (techInfo && techInfo.turnSet && techInfo.turnSet.size > 0) ? techInfo.turnSet : null;
+  const techColor = activeDrawerTechSlug ? (getTechPinMeta(activeDrawerTechSlug).color || '#58a6ff') : '';
+
+  const techLegEl = typeof document !== 'undefined' && document.getElementById('dMinimapTechLeg');
+  if (techLegEl) {
+    if (activeDrawerTechSlug && techInfo) {
+      const tMeta = getTechPinMeta(activeDrawerTechSlug);
+      techLegEl.innerHTML = `<span class="d-leg-dot" style="background:${esc(techColor)}"></span><strong style="color:${esc(techColor)}">${esc(tMeta.label)}</strong> (${fmtNum(techInfo.turnSet.size)})`;
+      techLegEl.classList.remove('hidden');
+    } else {
+      techLegEl.innerHTML = '';
+      techLegEl.classList.add('hidden');
+    }
+  }
+
   const cols = Math.min(cssW, total);
   const colW = cssW / cols;
   const bins = new Array(cols);
@@ -6938,6 +7556,7 @@ function drawDrawerMinimap() {
     let hasUser = false;
     let hasAssistant = false;
     let hasSearch = false;
+    let hasTech = false;
     let maxChars = 0;
     let sumChars = 0;
     for (let i = t0; i < t1; i++) {
@@ -6949,12 +7568,13 @@ function drawDrawerMinimap() {
       if (m.isUser) hasUser = true;
       if (m.role === 'assistant') hasAssistant = true;
       if (drawerSearchMatchSet.size && drawerSearchMatchSet.has(i)) hasSearch = true;
+      if (techTurnSet && techTurnSet.has(i)) hasTech = true;
       if (m.chars > maxChars) maxChars = m.chars;
       sumChars += m.chars;
     }
     if (maxChars > globalMaxChars) globalMaxChars = maxChars;
     if (sumChars > globalMaxBinSum) globalMaxBinSum = sumChars;
-    bins[b] = { hasError, hasVerify, hasEdit, hasUser, hasAssistant, hasSearch, maxChars, sumChars };
+    bins[b] = { hasError, hasVerify, hasEdit, hasUser, hasAssistant, hasSearch, hasTech, maxChars, sumChars };
   }
 
   const logDenom = Math.log1p(globalMaxChars) || 1;
@@ -6985,13 +7605,30 @@ function drawDrawerMinimap() {
       else if (bin.hasAssistant) fill = '#bc8cff';
       else fill = '#52627a';
     }
-    ctx.fillStyle = fill;
-    ctx.fillRect(x, cssH - barH, drawW, barH);
+    if (techTurnSet) {
+      if (bin.hasTech) {
+        ctx.globalAlpha = 1.0;
+        ctx.fillStyle = techColor;
+        const techBarH = drawerHeatmapMode ? Math.max(6, barH) : Math.max(8, barH);
+        ctx.fillRect(x, cssH - techBarH, drawW, techBarH);
+        ctx.fillRect(x, 0, Math.max(2.5, drawW), 4.5);
+      } else {
+        ctx.globalAlpha = 0.24;
+        ctx.fillStyle = fill;
+        ctx.fillRect(x, cssH - barH, drawW, barH);
+        ctx.globalAlpha = 1.0;
+      }
+    } else {
+      ctx.fillStyle = fill;
+      ctx.fillRect(x, cssH - barH, drawW, barH);
+    }
     if (bin.hasSearch) {
+      ctx.globalAlpha = 1.0;
       ctx.fillStyle = '#e6edf3';
       ctx.fillRect(x, 0, Math.max(2, drawW), 4);
     }
   }
+  ctx.globalAlpha = 1.0;
 
   // Translucent rendered viewport rectangle [renderedTurnStart .. renderedTurnLimit]
   const bounds = getDrawerRenderBounds(total);
@@ -7028,6 +7665,40 @@ function bindDrawerMinimapEvents() {
     return Math.max(0, Math.min(total - 1, Math.floor((relX / rect.width) * total)));
   };
 
+  const snapAndJumpMinimapTech = (idx) => {
+    if (!activeDrawerTechSlug) return false;
+    const total = (activeDrawerMsgs || []).length;
+    if (!total) return false;
+    const techInfo = getTechHitsForSlug(activeDrawerTechSlug);
+    if (!techInfo.turnSet.size) return false;
+    const cssW = Math.max(120, Math.floor(canvas.clientWidth || 600));
+    const cols = Math.min(cssW, total);
+    const b0 = Math.floor((idx * cols) / total);
+    const bStart = Math.max(0, b0 - 2);
+    const bEnd = Math.min(cols - 1, b0 + 2);
+    const tStart = Math.floor((bStart * total) / cols);
+    const tEnd = Math.min(total, Math.max(tStart + 1, Math.floor(((bEnd + 1) * total) / cols)));
+    let bestTurn = -1;
+    let bestDist = Infinity;
+    for (let t = tStart; t < tEnd; t++) {
+      if (techInfo.turnSet.has(t)) {
+        const d = Math.abs(t - idx);
+        if (d < bestDist) {
+          bestDist = d;
+          bestTurn = t;
+        }
+      }
+    }
+    if (bestTurn < 0) return false;
+    const hitIdx = techInfo.hits.findIndex(h => h.turnIdx === bestTurn);
+    if (hitIdx < 0) return false;
+    activeDrawerTechCursor = hitIdx;
+    refreshDrawerTechPinsHost();
+    updateDrawerSearchUi();
+    jumpToDrawerTechHit(activeDrawerTechSlug, techInfo.hits[hitIdx], hitIdx, techInfo.hits.length);
+    return true;
+  };
+
   const showHover = (idx) => {
     const total = (activeDrawerMsgs || []).length;
     const m = drawerTurnMeta[idx];
@@ -7039,6 +7710,12 @@ function bindDrawerMinimapEvents() {
       if (m.isVerify) flags.push('verify');
       if (m.isEdit) flags.push('edit');
     }
+    if (activeDrawerTechSlug) {
+      const techInfo = getTechHitsForSlug(activeDrawerTechSlug);
+      if (techInfo.turnSet.has(idx)) {
+        flags.push(getTechPinMeta(activeDrawerTechSlug).label);
+      }
+    }
     hov.textContent = `Turn #${idx + 1}/${fmtNum(total)} (${m ? m.role : ''}${flags.length ? ' • ' + flags.join(',') : ''}${m ? ' • ' + fmtNum(m.chars) + 'ch' : ''})`;
   };
 
@@ -7047,15 +7724,21 @@ function bindDrawerMinimapEvents() {
     try { canvas.setPointerCapture(ev.pointerId); } catch (_e) {}
     const idx = idxFromEvent(ev);
     lastDragIdx = idx;
-    showHover(idx);
-    jumpToDrawerTurn(idx);
+    if (!snapAndJumpMinimapTech(idx)) {
+      showHover(idx);
+      jumpToDrawerTurn(idx);
+    }
   });
   canvas.addEventListener('pointermove', ev => {
     const idx = idxFromEvent(ev);
-    showHover(idx);
     if (dragging && idx !== lastDragIdx) {
       lastDragIdx = idx;
-      jumpToDrawerTurn(idx);
+      if (!snapAndJumpMinimapTech(idx)) {
+        showHover(idx);
+        jumpToDrawerTurn(idx);
+      }
+    } else if (!dragging) {
+      showHover(idx);
     }
   });
   const endDrag = () => { dragging = false; lastDragIdx = -1; };
@@ -7101,6 +7784,7 @@ function renderDrawerNavToolbarHtml(total) {
         `<span><span class="d-leg-dot" style="background:#d29922"></span>Edit</span>` +
         `<span><span class="d-leg-dot" style="background:#58a6ff"></span>User</span>` +
         `<span><span class="d-leg-dot" style="background:#bc8cff"></span>Asst</span>` +
+        `<span id="dMinimapTechLeg" class="hidden"></span>` +
       `</span>` +
       `<span id="dMinimapHoverTxt" class="mono">Click or drag minimap to jump (${fmtNum(total)} turns)</span>` +
     `</div>` +
@@ -7174,6 +7858,14 @@ function toggleTurnFormat(idx) {
   const el = document.getElementById('turn-card-' + idx);
   if (el) {
     el.outerHTML = renderSingleTurnCardHtml(activeDrawerMsgs[idx], idx);
+    if (activeDrawerTechSlug && activeDrawerTechCursor >= 0) {
+      const info = getTechHitsForSlug(activeDrawerTechSlug);
+      const curHit = info.hits[activeDrawerTechCursor];
+      if (curHit && curHit.turnIdx === idx) {
+        prevTechHighlightedTurnIdx = null;
+        highlightTurnTechMatch(idx, activeDrawerTechSlug, curHit.occInTurn);
+      }
+    }
   }
   updateFormatAllButtonState();
 }
@@ -7192,6 +7884,14 @@ function toggleFormatAllTurns() {
   const box = document.getElementById('dTurnsContainer');
   if (box) {
     box.innerHTML = renderAllDrawerTurnsHtml();
+    if (activeDrawerTechSlug && activeDrawerTechCursor >= 0) {
+      const info = getTechHitsForSlug(activeDrawerTechSlug);
+      const curHit = info.hits[activeDrawerTechCursor];
+      if (curHit) {
+        prevTechHighlightedTurnIdx = null;
+        highlightTurnTechMatch(curHit.turnIdx, activeDrawerTechSlug, curHit.occInTurn);
+      }
+    }
   }
   updateFormatAllButtonState();
 }
@@ -7265,6 +7965,29 @@ async function reloadDrawer() {
   const showJudgeBanner = Boolean(jv.reason || multiAxisHtml || signalPillsHtml);
   const lineageHtml = renderSessionLineageHtml(data.family);
 
+  const msgs = mode === 'archive' ? (s.messages || []) : (((data.sft_preview || {}).messages) || s.messages || []);
+  activeDrawerMsgs = msgs;
+  activeToolCallById = buildToolCallIndex(msgs);
+  drawerTurnSearchTexts = null;
+  drawerTechIndexCache = null;
+  drawerTechIndexMsgsRef = null;
+  prevTechHighlightedTurnIdx = null;
+  if (activeDrawerTechSlug) {
+    const info = getTechHitsForSlug(activeDrawerTechSlug);
+    if (!info.hits.length) {
+      activeDrawerTechCursor = -1;
+    } else if (activeDrawerTechCursor < 0 || activeDrawerTechCursor >= info.hits.length) {
+      activeDrawerTechCursor = 0;
+    }
+  }
+  buildDrawerTurnMeta(msgs, sigDetail);
+  if (drawerFormatAllActive) {
+    formattedTurnIndices = new Set(msgs.map((_, i) => i));
+  } else {
+    formattedTurnIndices = new Set(Array.from(formattedTurnIndices).filter(i => i >= 0 && i < msgs.length));
+  }
+  updateFormatAllButtonState();
+
   drawerWasBusy = Boolean(getActiveItemForSession(s.id)) || s.judged_by_model === 'pending_single_rejudge' || s.judged_by_model === 'pending_privacy_rescan';
   let auditHtml = `<div id="dLiveBannerBox">${renderDrawerLiveBannerHtml(s.id, s)}</div>${lineageHtml}<div class="card" style="margin-bottom:14px;background:#0d121a">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
@@ -7308,18 +8031,6 @@ async function reloadDrawer() {
     </div>` : ''}
   </div>`;
 
-  const msgs = mode === 'archive' ? (s.messages || []) : (((data.sft_preview || {}).messages) || s.messages || []);
-  activeDrawerMsgs = msgs;
-  activeToolCallById = buildToolCallIndex(msgs);
-  drawerTurnSearchTexts = null;
-  buildDrawerTurnMeta(msgs, sigDetail);
-  if (drawerFormatAllActive) {
-    formattedTurnIndices = new Set(msgs.map((_, i) => i));
-  } else {
-    formattedTurnIndices = new Set(Array.from(formattedTurnIndices).filter(i => i >= 0 && i < msgs.length));
-  }
-  updateFormatAllButtonState();
-
   const navToolbarHtml = renderDrawerNavToolbarHtml(msgs.length);
   document.getElementById('dBody').innerHTML = auditHtml + navToolbarHtml + `<div id="dTurnsContainer">${renderAllDrawerTurnsHtml()}</div>`;
   ensureDrawerScrollListener();
@@ -7329,6 +8040,13 @@ async function reloadDrawer() {
   } else {
     updateDrawerSearchUi();
     drawDrawerMinimap();
+    if (activeDrawerTechSlug && activeDrawerTechCursor >= 0) {
+      const info = getTechHitsForSlug(activeDrawerTechSlug);
+      const curHit = info.hits[activeDrawerTechCursor];
+      if (curHit) {
+        highlightTurnTechMatch(curHit.turnIdx, activeDrawerTechSlug, curHit.occInTurn);
+      }
+    }
   }
   if (pendingJumpTurnIdx != null && msgs.length > 0) {
     const targetIdx = pendingJumpTurnIdx;
@@ -8558,9 +9276,32 @@ function updateSslHeaderControls(d) {
       btn.title = 'Browser-trusted HTTPS & iPhone/Mac Wi-Fi or Tailscale setup';
     }
   }
-  if (box && d && d.present && !isHttpsPage && typeof window !== 'undefined' && window.location && window.location.host) {
-    const httpsUrl = 'https://' + window.location.host + (window.location.pathname || '/') + (window.location.search || '');
-    box.innerHTML = `<a href="${esc(httpsUrl)}" class="badge" style="text-decoration:none;background:rgba(88,166,255,0.15);color:var(--accent)" title="Switch to encrypted TLS/HTTPS on this port">Use HTTPS</a>`;
+  if (d && d.present && typeof window !== 'undefined' && window.location && window.location.host) {
+    const searchStr = window.location.search || '';
+    const noHttpsOptOut = /(?:^|[?&])no_https=(?:1|true|yes)\b/i.test(searchStr);
+    const curHostname = String(window.location.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+    const curPort = window.location.port ? `:${window.location.port}` : '';
+    const tsDomain = String(d.tailscale_https_domain || '').trim();
+    const tsShort = tsDomain ? tsDomain.toLowerCase().split('.')[0] : '';
+    const isTailscaleIpOrShort = Boolean(
+      tsDomain && (
+        /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(curHostname) ||
+        curHostname.startsWith('fd7a:115c:a1e0:') ||
+        (tsShort && curHostname === tsShort)
+      )
+    );
+    const targetHost = isTailscaleIpOrShort ? `${tsDomain}${curPort}` : window.location.host;
+    const httpsUrl = 'https://' + targetHost + (window.location.pathname || '/') + searchStr + (window.location.hash || '');
+    const needsUpgrade = !isHttpsPage || (isTailscaleIpOrShort && targetHost.toLowerCase() !== String(window.location.host).toLowerCase());
+    if (needsUpgrade && d.https_redirect !== false && !noHttpsOptOut && typeof window.location.replace === 'function') {
+      window.location.replace(httpsUrl);
+      return;
+    }
+    if (box && needsUpgrade) {
+      box.innerHTML = `<a href="${esc(httpsUrl)}" class="badge" style="text-decoration:none;background:rgba(88,166,255,0.15);color:var(--accent)" title="Switch to encrypted TLS/HTTPS">Use HTTPS</a>`;
+    } else if (box) {
+      box.innerHTML = '';
+    }
   } else if (box) {
     box.innerHTML = '';
   }
@@ -8964,6 +9705,75 @@ async function triggerPartialRescan(btn) {
     scheduleNextAutoPoll(800);
   } catch (err) {
     alert('Partial rescan error: ' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function verifyDrawerSessionTechTags(btn) {
+  if (!activeDrawerSession || !activeDrawerSession.id) return;
+  const sid = activeDrawerSession.id;
+  const orig = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Verifying…';
+  }
+  try {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/verify-tech-tags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    if (activeDrawerSession && String(activeDrawerSession.id) === String(sid)) {
+      activeDrawerSession.tech_tags = Array.isArray(d.tech_tags) ? d.tech_tags : [];
+      activeDrawerSession.metadata = Object.assign({}, activeDrawerSession.metadata || {}, {
+        llm_tech_tags: Array.isArray(d.llm_tech_tags) ? d.llm_tech_tags : [],
+        pinned_tech_tags: Array.isArray(d.pinned_tech_tags) ? d.pinned_tech_tags : ((activeDrawerSession.metadata || {}).pinned_tech_tags || []),
+      });
+      if (activeDrawerTechSlug && !activeDrawerSession.tech_tags.map(normalizeTechSlug).includes(activeDrawerTechSlug)) {
+        clearDrawerTechLens();
+      }
+      refreshDrawerTechPinsHost();
+    }
+    const labels = (d.tech_tags || []).map(t => getTechPinMeta(t).label).join(', ') || 'None (non-coding / operational)';
+    showMiniToast(`✓ LLM Tech Verify: ${labels}`);
+    loadStats().catch(() => {});
+    const expTab = document.getElementById('tab-explorer');
+    if (expTab && !expTab.classList.contains('hidden')) {
+      loadSessions(currentOffset).catch(() => {});
+    }
+  } catch (err) {
+    showMiniToast('LLM Tech Verify failed: ' + err.message);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+}
+
+async function triggerTechStackLlmVerify(btn) {
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Starting LLM Tech Verification...';
+  try {
+    const r = await fetch('/api/tech-tags/verify', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ force: true }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Failed to trigger LLM tech-stack verification');
+    showLlmBanner(
+      `<span style="color:var(--green)">✓ Fast 1-shot LLM Tech-Stack Verification started across <strong>${fmtNum(d.pending_count || 0)}</strong> trajectories! ` +
+      `Hover over the top-right <strong>Worker Pill</strong> to watch live <code>[Tech Verify]</code> progress.</span>`,
+      false
+    );
+    scheduleNextAutoPoll(700);
+  } catch (err) {
+    showLlmBanner(`<span style="color:var(--red)">Tech-stack verification error: ${esc(err.message)}</span>`, true);
   } finally {
     btn.disabled = false;
     btn.textContent = orig;

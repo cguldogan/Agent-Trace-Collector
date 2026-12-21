@@ -40,6 +40,92 @@ CERTS_DIR = Path(os.environ.get("CERTS_DIR", "/app/certs"))
 INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
 MAX_POST_BODY_BYTES = int(os.environ.get("MAX_POST_BODY_BYTES", str(64 * 1024 * 1024)))
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_VALID_HOST_HEADER_RE = re.compile(r"^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\])(?::\d{1,5})?$")
+_TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_HTTP_BOOTSTRAP_EXEMPT_PATHS = frozenset({
+    "/healthz",
+    "/ping",
+    "/api/tls/ca.crt",
+    "/api/ssl/ca.crt",
+    "/api/tls/ca.mobileconfig",
+    "/api/tls/status",
+    "/api/ssl/status",
+})
+
+
+def _split_host_and_port(raw_host: str) -> tuple[str, Optional[int]]:
+    h = (raw_host or "").strip()
+    if not h:
+        return "", None
+    if h.startswith("["):
+        end_b = h.find("]")
+        if end_b != -1:
+            host_only = h[1:end_b]
+            rest = h[end_b + 1 :]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return host_only, int(rest[1:])
+            return host_only, None
+    if ":" in h:
+        host_only, port_s = h.rsplit(":", 1)
+        if port_s.isdigit():
+            return host_only, int(port_s)
+    return h, None
+
+
+def _extract_tailscale_dns_san(sans: Sequence[str]) -> str:
+    for entry in sans or ():
+        s = str(entry or "").strip()
+        if s.upper().startswith("DNS:"):
+            dns_val = s[4:].strip().rstrip(".")
+            if dns_val.lower().endswith(".ts.net") and not dns_val.startswith("*."):
+                return dns_val
+    return ""
+
+
+def _is_tailscale_host_alias(hostname: str, ts_dns_san: str) -> bool:
+    clean = (hostname or "").strip().rstrip(".")
+    if not clean:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+        if ip_obj.version == 4 and ip_obj in _TAILSCALE_IPV4_NET:
+            return True
+        if ip_obj.version == 6 and ip_obj in _TAILSCALE_IPV6_NET:
+            return True
+        return False
+    except ValueError:
+        pass
+    if ts_dns_san:
+        short_prefix = ts_dns_san.lower().split(".", 1)[0]
+        if short_prefix and clean.lower() == short_prefix:
+            return True
+    return False
+
+
+def _resolve_canonical_https_host(raw_host: str, sans: Sequence[str], default_port: int) -> str:
+    """Resolve the best HTTPS `Host[:port]` for redirects:
+    - Honors explicit `HTTPS_REDIRECT_HOST` override if set.
+    - When the active TLS certificate includes a Tailscale MagicDNS SAN (`*.ts.net`, e.g. `mac-mini.billfish-mora.ts.net`)
+      and the client connected via a raw Tailscale IP (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) or short MagicDNS name
+      (`mac-mini`), rewrites the redirect target to `<host>.<tailnet>.ts.net[:port]` so Let's Encrypt HTTPS validates cleanly."""
+    hostname, port = _split_host_and_port(raw_host)
+    eff_port = port if port is not None else default_port
+
+    env_override = os.environ.get("HTTPS_REDIRECT_HOST", "").strip()
+    if env_override and _VALID_HOST_HEADER_RE.match(env_override):
+        ov_host, ov_port = _split_host_and_port(env_override)
+        final_p = ov_port if ov_port is not None else port
+        if final_p and final_p not in (80, 443):
+            fmt_h = f"[{ov_host}]" if ":" in ov_host else ov_host
+            return f"{fmt_h}:{final_p}"
+        return env_override
+
+    ts_san = _extract_tailscale_dns_san(sans)
+    if ts_san and _is_tailscale_host_alias(hostname, ts_san):
+        return f"{ts_san}:{eff_port}" if (port is not None and eff_port not in (80, 443)) else ts_san
+
+    return raw_host
 CHANGELOG_PATH = os.path.join(APP_DIR, "changelog.json")
 _REMOTE_CHANGELOG_LOCK = threading.Lock()
 _REMOTE_CHANGELOG_CACHE: Dict[str, Any] = {"fetched_at": 0.0, "data": None}
@@ -689,6 +775,15 @@ class DualProtocolHTTPServer(ThreadingHTTPServer):
         self._tls_reload_lock = threading.Lock()
         self._tls_last_check: float = 0.0
         self._tls_sig: Optional[tuple[int, int]] = self._read_tls_sig()
+        self.tls_sans: List[str] = self._read_tls_sans()
+
+    def _read_tls_sans(self) -> List[str]:
+        if self.certs_dir is None:
+            return []
+        try:
+            return list(inspect_tls_certificate(self.certs_dir).get("sans") or [])
+        except Exception:
+            return []
 
     def _read_tls_sig(self) -> Optional[tuple[int, int]]:
         if self.certs_dir is None:
@@ -721,6 +816,7 @@ class DualProtocolHTTPServer(ThreadingHTTPServer):
                     fresh_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
                     self.ssl_context = fresh_ctx
                     self._tls_sig = cur_sig
+                    self.tls_sans = self._read_tls_sans()
                     log.info("Hot-reloaded TLS certificate from %s", self.certs_dir)
                 except Exception as exc:
                     log.warning("TLS hot-reload skipped (keeping active context): %s", exc)
@@ -905,6 +1001,63 @@ def create_handler(store: PostgresTraceStore):
         def _send_json(self, code: int, payload: Any) -> None:
             self._send(code, _to_json_bytes(payload), "application/json; charset=utf-8")
 
+        def _is_tls_request(self) -> bool:
+            if isinstance(self.connection, ssl.SSLSocket):
+                return True
+            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+            return xfp == "https"
+
+        def _maybe_redirect_to_https(self, path: str, qs: Dict[str, Any]) -> bool:
+            """Redirect plain-HTTP browser/dashboard requests (and raw Tailscale-IP HTTPS requests when a
+            `*.ts.net` certificate SAN is active) to `https://<canonical_host><path>` (`307`), while preserving
+            plain-HTTP access for `/healthz`, Root CA bootstrap downloads (`/api/tls/ca.*`), and CLI hooks."""
+            if getattr(self.server, "ssl_context", None) is None:
+                return False
+            if not _parse_bool(os.environ.get("HTTPS_REDIRECT"), True):
+                return False
+            if path in _HTTP_BOOTSTRAP_EXEMPT_PATHS:
+                return False
+            if _parse_bool((qs.get("no_https") or ["0"])[0], False):
+                return False
+
+            srv_addr = getattr(self.server, "server_address", ("localhost", PORT))
+            srv_port = int(srv_addr[1]) if isinstance(srv_addr, tuple) and len(srv_addr) > 1 else PORT
+            raw_host = (self.headers.get("Host") or "").strip()
+            if not raw_host or not _VALID_HOST_HEADER_RE.match(raw_host):
+                raw_host = f"localhost:{srv_port}" if srv_port not in (80, 443) else "localhost"
+
+            cert_sans = getattr(self.server, "tls_sans", None) or ()
+            target_host = _resolve_canonical_https_host(raw_host, cert_sans, srv_port)
+            is_tls = self._is_tls_request()
+            if is_tls and target_host.lower() == raw_host.lower():
+                return False
+
+            is_ui_or_nav = (
+                path in ("/", "/index.html")
+                or not path.startswith("/api/")
+                or (self.headers.get("Sec-Fetch-Mode") or "").strip().lower() == "navigate"
+                or "text/html" in (self.headers.get("Accept") or "").lower()
+            )
+            redirect_api = (not is_tls) and _parse_bool(os.environ.get("HTTPS_REDIRECT_API"), False) and path not in ("/api/wake", "/api/ingest")
+            if not (is_ui_or_nav or redirect_api):
+                return False
+
+            safe_rel = "/" + (self.path or "/").lstrip("/")
+            location = f"https://{target_host}{safe_rel}"
+            body = (
+                f'<!doctype html><html><head><meta http-equiv="refresh" content="0;url={location}"></head>'
+                f'<body>Redirecting to <a href="{location}">{location}</a></body></html>'
+            ).encode("utf-8")
+            self.send_response(307, "Temporary Redirect")
+            self.send_header("Location", location)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if not getattr(self, "_head_only", False):
+                self.wfile.write(body)
+            return True
+
         def do_HEAD(self) -> None:
             self._head_only = True
             try:
@@ -918,6 +1071,9 @@ def create_handler(store: PostgresTraceStore):
             qs = parse_qs(parsed.query)
 
             try:
+                if self._maybe_redirect_to_https(path, qs):
+                    return
+
                 if path in ("/", "/index.html"):
                     html_path = os.path.join(APP_DIR, "dashboard.html")
                     raw_html, gz_html = _get_dashboard_html_cached(html_path)
@@ -966,10 +1122,13 @@ def create_handler(store: PostgresTraceStore):
                     active_certs_dir = getattr(self.server, "certs_dir", None) or CERTS_DIR
                     has_tls = getattr(self.server, "ssl_context", None) is not None
                     tls_info = inspect_tls_certificate(active_certs_dir)
+                    ts_dns = _extract_tailscale_dns_san(tls_info.get("sans") or ())
                     self._send_json(200, {
                         **tls_info,
                         "https_available": has_tls,
-                        "is_tls_request": isinstance(self.connection, ssl.SSLSocket),
+                        "https_redirect": bool(has_tls and _parse_bool(os.environ.get("HTTPS_REDIRECT"), True)),
+                        "tailscale_https_domain": ts_dns,
+                        "is_tls_request": self._is_tls_request(),
                         "has_local_ca": tls_info["ca_present"],
                         "ca_crt_url": "/api/tls/ca.crt",
                         "mobileconfig_url": "/api/tls/ca.mobileconfig",
@@ -1309,6 +1468,26 @@ def create_handler(store: PostgresTraceStore):
                     self._send_json(200, {"ok": True, "notified": "auto_scrub_quarantined"})
                     return
 
+                if path == "/api/tech-tags/verify":
+                    force_all = bool(body.get("force", False))
+                    if force_all and hasattr(store, "reset_tech_tag_verification"):
+                        store.reset_tech_tag_verification()
+                    cfg_now = store.get_llm_config(mask_secret=False) if hasattr(store, "get_llm_config") else {}
+                    inc_sub = bool(cfg_now.get("include_subagents", True))
+                    pending_cnt = (
+                        store.count_unverified_tech_tag_sessions(include_subagents=inc_sub)
+                        if hasattr(store, "count_unverified_tech_tag_sessions")
+                        else 0
+                    )
+                    store.notify_wake(reason="verify_tech_tags")
+                    self._send_json(200, {
+                        "ok": True,
+                        "notified": "verify_tech_tags",
+                        "pending_count": pending_cnt,
+                        "force": force_all,
+                    })
+                    return
+
                 if path == "/api/privacy/rescan-partial":
                     exclude_ids = body.get("exclude_ids") if isinstance(body.get("exclude_ids"), list) else []
                     include_sub = bool(body.get("include_subagents", False))
@@ -1377,6 +1556,9 @@ def create_handler(store: PostgresTraceStore):
                             tool_error_count=int(row.get("tool_error_count") or 0),
                             chunk_workers=max(1, min(4, int(cfg.get("concurrency") or 2))),
                             progress_cb=_on_sync_chunk,
+                            project=str(row.get("project") or ""),
+                            cwd=str(row.get("cwd") or ""),
+                            title=str(row.get("title") or ""),
                         )
                     finally:
                         with sync_lock:
@@ -1398,11 +1580,46 @@ def create_handler(store: PostgresTraceStore):
                         "id": sid,
                         "now_clean": now_clean,
                         "judge": updated.get("judge"),
+                        "tech_tags": updated.get("tech_tags"),
                         "privacy_risk": updated.get("privacy_risk"),
                         "privacy_quarantine": updated.get("privacy_quarantine"),
                         "task_type": updated.get("task_type"),
                         "llm_score": updated.get("llm_score"),
                     })
+                    return
+
+                if path.startswith("/api/sessions/") and path.endswith("/verify-tech-tags"):
+                    sid = unquote(path[len("/api/sessions/") : -len("/verify-tech-tags")])
+                    row = store.get_session(sid)
+                    if not row:
+                        self._send_json(404, {"error": "session not found"})
+                        return
+                    cfg = store.get_llm_config(mask_secret=False)
+                    client = JudgeClient.from_config(cfg)
+                    judge_obj = row.get("judge") if isinstance(row.get("judge"), dict) else {}
+                    res = client.verify_tech_stacks(
+                        row.get("messages") or [],
+                        project=str(row.get("project") or ""),
+                        cwd=str(row.get("cwd") or ""),
+                        title=str(row.get("title") or ""),
+                        topic=str(judge_obj.get("topic") or ""),
+                        judge_reason=str(judge_obj.get("reason") or ""),
+                        task_type=str(row.get("task_type") or judge_obj.get("task_type") or ""),
+                        current_tags=list(row.get("tech_tags") or []),
+                    )
+                    if res is None:
+                        self._send_json(502, {"error": "LLM Tech-Stack Verifier returned invalid JSON"})
+                        return
+                    saved = store.save_verified_tech_tags(
+                        sid,
+                        res.get("tech_stacks") or [],
+                        model_name=str(cfg.get("model") or "llm"),
+                        reason=str(res.get("reason") or ""),
+                    )
+                    if saved is None:
+                        self._send_json(404, {"error": "session not found"})
+                        return
+                    self._send_json(200, {"ok": True, **saved})
                     return
 
                 if path.startswith("/api/sessions/") and path.endswith("/tech-tags"):

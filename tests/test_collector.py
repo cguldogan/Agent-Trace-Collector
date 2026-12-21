@@ -1776,8 +1776,12 @@ class CollectorTestSuite(unittest.TestCase):
             with client_ctx.wrap_socket(c_raw, server_hostname="localhost") as tls_client:
                 tls_client.sendall(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 raw_tls = b""
-                while chunk := tls_client.recv(4096):
-                    raw_tls += chunk
+                try:
+                    while chunk := tls_client.recv(4096):
+                        raw_tls += chunk
+                except BrokenPipeError:
+                    if b"\r\n\r\n" not in raw_tls:
+                        raise
             t2.join(timeout=5)
             srv.server_close()
             data_tls = json.loads(raw_tls.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
@@ -3629,6 +3633,38 @@ class CollectorTestSuite(unittest.TestCase):
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tls/ca.mobileconfig", timeout=5) as r_mc:
                         self.assertIn("application/x-apple-aspen-config", r_mc.headers.get("Content-Type", ""))
                         self.assertEqual(plistlib.loads(r_mc.read())["PayloadType"], "Configuration")
+                    # Plain HTTP GET / redirects 307 -> https://<host>/ when TLS is enabled (unless ?no_https=1)
+                    class _NoFollowRedirect(urllib.request.HTTPRedirectHandler):
+                        def redirect_request(self, req, fp, code, msg, headers, newurl):
+                            return None
+
+                    no_redir_opener = urllib.request.build_opener(_NoFollowRedirect)
+                    with self.assertRaises(urllib.error.HTTPError) as redir_cm:
+                        no_redir_opener.open(f"http://127.0.0.1:{port}/?tab=explorer", timeout=5)
+                    self.assertEqual(redir_cm.exception.code, 307)
+                    self.assertEqual(
+                        redir_cm.exception.headers.get("Location"),
+                        f"https://127.0.0.1:{port}/?tab=explorer",
+                    )
+                    redir_cm.exception.close()
+
+                    with no_redir_opener.open(f"http://127.0.0.1:{port}/?no_https=1", timeout=5) as r_optout:
+                        self.assertEqual(r_optout.status, 200)
+
+                    # Tailscale IP (100.126.2.24) or MagicDNS short name (mac-mini) redirects straight to *.ts.net SAN!
+                    for ts_host_hdr in (f"100.126.2.24:{port}", f"mac-mini:{port}"):
+                        req_ts = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/?tab=llm",
+                            headers={"Host": ts_host_hdr},
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as ts_cm:
+                            no_redir_opener.open(req_ts, timeout=5)
+                        self.assertEqual(ts_cm.exception.code, 307)
+                        self.assertEqual(
+                            ts_cm.exception.headers.get("Location"),
+                            f"https://mac-mini.billfish-mora.ts.net:{port}/?tab=llm",
+                        )
+                        ts_cm.exception.close()
                     req_pin = urllib.request.Request(
                         f"http://127.0.0.1:{port}/api/sessions/codex%3Apin-1/tech-tags",
                         data=json.dumps({"add": [".NET", "React"]}).encode("utf-8"),
@@ -3717,6 +3753,579 @@ class CollectorTestSuite(unittest.TestCase):
             """
             proc_pin = subprocess.run([node_bin, "-e", js_pin_test], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=15)
             self.assertEqual(proc_pin.returncode, 0, msg=proc_pin.stderr or proc_pin.stdout)
+
+    def test_v1102_drawer_tech_lens_minimap_and_line_navigation(self) -> None:
+        import re
+        import shutil
+        import subprocess
+        from src.db import _DYNAMIC_EXT_TO_TAG, _TECH_TAG_PATTERNS
+        from src.server import load_local_changelog
+
+        # 1. Verify changelog bump to v1.10.2 (2026-12-21)
+        loc = load_local_changelog()
+        self.assertEqual(loc["version"], "1.10.2")
+        self.assertEqual(loc["released_at"], "2026-12-21")
+
+        # 2. Verify single <script> tag invariant & zero-CDN CSS/HTML markers
+        dash_path = Path(__file__).resolve().parent.parent / "src" / "dashboard.html"
+        dash_html = dash_path.read_text(encoding="utf-8")
+        scripts = re.findall(r"<script>([\s\S]*?)</script>", dash_html)
+        self.assertEqual(len(scripts), 1, "dashboard.html must contain exactly one <script> block")
+        self.assertIn(".tech-hit-mark", dash_html)
+        self.assertIn(".tech-hit-mark.is-current", dash_html)
+        self.assertIn("drawer-tech-lens-btn", dash_html)
+        self.assertIn("onDrawerTechPinClick", dash_html)
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to validate dashboard JS")
+        assert node_bin is not None
+
+        # 3. Syntax-check extracted <script> with `node --check`
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+            tf.write(scripts[0])
+            tmp_js = Path(tf.name)
+        try:
+            chk = subprocess.run([node_bin, "--check", str(tmp_js)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(chk.returncode, 0, msg=f"node --check failed:\n{chk.stderr}")
+        finally:
+            tmp_js.unlink(missing_ok=True)
+
+        # 4. Headless Node VM verification: regexes, indexing, deep-turn cycling, minimap beacons & heatmap mode
+        backend_tags = [tag for tag, _ in _TECH_TAG_PATTERNS] + sorted(set(_DYNAMIC_EXT_TO_TAG.values()))
+        backend_tags_json = json.dumps(backend_tags)
+        js_lens_test = f"""
+        const fs = require('fs');
+        const vm = require('vm');
+        const html = fs.readFileSync('src/dashboard.html', 'utf8');
+        const script = html.match(/<script>([\\s\\S]*?)<\\/script>/)[1];
+        const backendTags = {backend_tags_json};
+
+        const els = {{}};
+        const drawOps = [];
+        const ctxMock = {{
+          fillStyle: '',
+          strokeStyle: '',
+          lineWidth: 1,
+          globalAlpha: 1,
+          save(){{}},
+          scale(){{}},
+          restore(){{}},
+          clearRect(){{}},
+          strokeRect(){{}},
+          fillRect(x, y, w, h) {{
+            drawOps.push({{ x, y, w, h, fillStyle: this.fillStyle, globalAlpha: this.globalAlpha }});
+          }},
+        }};
+
+        function mkEl(id) {{
+          const cls = new Set();
+          return {{
+            id: id || '',
+            style: {{ setProperty(){{}}, removeProperty(){{}} }},
+            classList: {{
+              add(c){{ cls.add(c); }},
+              remove(c){{ cls.delete(c); }},
+              toggle(c, b){{ if (b === undefined) {{ if (cls.has(c)) cls.delete(c); else cls.add(c); }} else if (b) cls.add(c); else cls.delete(c); }},
+              contains(c){{ return cls.has(c); }},
+            }},
+            addEventListener(){{}}, removeEventListener(){{}},
+            querySelector(){{ return mkEl(); }},
+            querySelectorAll(){{ return []; }},
+            closest(){{ return null; }},
+            getContext(){{ return ctxMock; }},
+            getBoundingClientRect(){{ return {{ width: 600, height: 44, top: 100, left: 0 }}; }},
+            scrollIntoView(){{}}, scrollTo(){{}}, setAttribute(){{}}, appendChild(){{}}, insertAdjacentHTML(){{}},
+            scrollTop: 0, scrollLeft: 0, scrollWidth: 600, clientHeight: 500, offsetHeight: 80, offsetWidth: 600, clientWidth: 600, width: 600, height: 44,
+            innerHTML: '', outerHTML: '', textContent: '', value: '', options: [], dataset: {{}}, disabled: false,
+          }};
+        }}
+
+        const sandbox = {{
+          console, setTimeout: () => 1, clearTimeout(){{}}, setInterval: () => 1, clearInterval(){{}},
+          fetch: () => Promise.resolve({{ ok: true, json: () => Promise.resolve({{}}) }}),
+          URLSearchParams, encodeURIComponent, decodeURIComponent, Math, Date, JSON, Number, String, Boolean, Array, Object, Set, Map, RegExp, Promise,
+          localStorage: {{ getItem: () => null, setItem(){{}} }},
+          history: {{ replaceState(){{}} }},
+          navigator: {{ userAgent: 'Mozilla/5.0', maxTouchPoints: 0, clipboard: {{ writeText: () => Promise.resolve() }} }},
+          window: {{ innerWidth: 1280, devicePixelRatio: 1, location: {{ search: '', hash: '', protocol: 'http:', host: 'localhost:8430', pathname: '/', origin: 'http://localhost:8430' }}, addEventListener(){{}} }},
+          document: {{
+            cookie: '', body: mkEl('body'), documentElement: mkEl('html'), activeElement: null,
+            getElementById: id => (els[id] = els[id] || mkEl(id)),
+            querySelector: () => mkEl(),
+            querySelectorAll: () => [],
+            addEventListener(){{}},
+            createElement: tag => mkEl(tag),
+          }},
+        }};
+
+        vm.createContext(sandbox);
+        vm.runInContext(script, sandbox);
+
+        // A. Backend pattern parity check
+        const patterns = vm.runInContext('TECH_DETECTOR_PATTERNS', sandbox);
+        for (const t of backendTags) {{
+          if (!patterns[t]) {{
+            throw new Error('Missing backend tag in TECH_DETECTOR_PATTERNS: ' + t);
+          }}
+        }}
+
+        // B. getTechStackMatchRegex accuracy across built-ins, aliases, and custom manual pins
+        const cases = [
+          ['.NET', 'Run dotnet test on MyApp.csproj for .NET 8', true],
+          ['dotnet', 'plain python script only', false],
+          ['Go', 'Edited main.go and ran go test ./...', true],
+          ['cpp-c', 'Updated CMakeLists.txt and renderer.cpp', true],
+          ['React', 'Built Dashboard.tsx with React hooks', true],
+          ['Python', 'Ran pytest on src/collector.py', true],
+          ['blazor', 'Rendered Blazor WebAssembly component', true],
+          ['ebpf', 'Attached eBPF kprobe program', true],
+          ['avalonia', 'Updated Avalonia XAML view', true],
+          ['<img src=x>', 'safe fallback <img src=x> test', true],
+        ];
+        for (const [slug, sample, expected] of cases) {{
+          const rx = sandbox.getTechStackMatchRegex(slug);
+          if (!rx) throw new Error('Null regex for slug: ' + slug);
+          const got = rx.test(sample);
+          if (got !== expected) {{
+            throw new Error(`Regex mismatch for ${{slug}} on "${{sample}}": expected ${{expected}}, got ${{got}}`);
+          }}
+        }}
+
+        // C. Multi-turn / multi-line indexing + per-turn cap on massive 200-line output
+        const bigPyDump = Array.from({{ length: 200 }}, (_, i) => `file_${{i}}.py`).join('\\n');
+        const sampleMsgs = [
+          {{ role: 'user', content: 'Fix app.py and check main.go' }},
+          {{ role: 'assistant', reasoning_content: 'Need to inspect src/db.py', content: 'Line 1 ok\\nRunning pytest now\\nAnd python3 script.py' }},
+          {{ role: 'assistant', content: 'Listing files', tool_calls: [{{ id: 'tc1', function: {{ name: 'Bash', arguments: JSON.stringify({{ cmd: 'go test ./...' }}) }} }}] }},
+          {{ role: 'tool', content: bigPyDump }},
+        ];
+        const pyHits = sandbox.computeDrawerTechHits(sampleMsgs, 'python');
+        if (pyHits.turnSet.size !== 3 || !pyHits.turnSet.has(0) || !pyHits.turnSet.has(1) || !pyHits.turnSet.has(3)) {{
+          throw new Error('Unexpected python turnSet: ' + JSON.stringify(Array.from(pyHits.turnSet)));
+        }}
+        const turn3Hits = pyHits.hits.filter(h => h.turnIdx === 3);
+        if (turn3Hits.length !== 3) {{
+          throw new Error('Expected 200-line .py dump to cap at 3 hits per turn, got ' + turn3Hits.length);
+        }}
+        const goHits = sandbox.computeDrawerTechHits(sampleMsgs, 'go');
+        if (goHits.turnSet.size !== 2 || !goHits.turnSet.has(0) || !goHits.turnSet.has(2)) {{
+          throw new Error('Expected go hits in turns 0 and 2, got ' + JSON.stringify(Array.from(goHits.turnSet)));
+        }}
+        if (goHits.hits[0].lineNum !== 1 || !/main\\.go|\\.go/i.test(goHits.hits[0].matchText)) {{
+          throw new Error('Unexpected go hit metadata: ' + JSON.stringify(goHits.hits[0]));
+        }}
+
+        // D. 5,000-turn trajectory: onDrawerTechPinClick cycles 1/N -> 2/N -> deep turn 3200 + minimap beacons
+        vm.runInContext(`
+          activeSessionId = 'cc%3Adeep-tech';
+          activeDrawerSession = {{ id: 'cc:deep-tech', tech_tags: ['go', 'python'], metadata: {{ pinned_tech_tags: ['blazor'] }} }};
+          activeDrawerMsgs = Array.from({{ length: 5000 }}, (_, i) => {{
+            if (i === 5) return {{ role: 'assistant', content: 'Intro line\\\\nCheck server.go\\\\nDone' }};
+            if (i === 3200) return {{ role: 'tool', content: 'line1\\\\nline2\\\\nline3\\\\nRunning go test ./...\\\\nline5' }};
+            return {{ role: i % 2 === 0 ? 'user' : 'assistant', content: 'plain turn ' + i }};
+          }});
+          renderedTurnStart = 0;
+          renderedTurnLimit = 120;
+          drawerTechIndexCache = null;
+          drawerTechIndexMsgsRef = null;
+          activeDrawerTechSlug = '';
+          activeDrawerTechCursor = -1;
+          drawerHeatmapMode = false;
+          buildDrawerTurnMeta(activeDrawerMsgs, {{}});
+
+          // Drawer pin HTML uses onDrawerTechPinClick + turn count (while Explorer pin keeps filterByTechPin)
+          const drawerHtml = renderDrawerTechPinsSection(activeDrawerSession);
+          if (!drawerHtml.includes("onDrawerTechPinClick('go', event)")) {{
+            throw new Error('Drawer tech pin should invoke onDrawerTechPinClick: ' + drawerHtml);
+          }}
+          if (!drawerHtml.includes('<span class="tech-pin-cnt">2</span>')) {{
+            throw new Error('Drawer tech pin missing matching turn count 2: ' + drawerHtml);
+          }}
+          const explorerPinHtml = renderTechPin('go');
+          if (!explorerPinHtml.includes("filterByTechPin('go', event)")) {{
+            throw new Error('Explorer tech pin must keep filterByTechPin: ' + explorerPinHtml);
+          }}
+
+          // Click 1: activates Go lens -> Hit 1/2 (Turn #6, Line 2)
+          onDrawerTechPinClick('go');
+          if (activeDrawerTechSlug !== 'go' || activeDrawerTechCursor !== 0 || activeJumpTurnIdx !== 5) {{
+            throw new Error('Click 1 expected turn 5 cursor 0, got slug=' + activeDrawerTechSlug + ' cur=' + activeDrawerTechCursor + ' jump=' + activeJumpTurnIdx);
+          }}
+          const hov1 = document.getElementById('dMinimapHoverTxt').textContent;
+          if (!hov1.includes('Go 1/2') || !hov1.includes('Turn #6, Line 2')) {{
+            throw new Error('Unexpected click 1 hover text: ' + hov1);
+          }}
+          const pinsHostHtml = document.getElementById('dTechPinsHost').innerHTML;
+          if (!pinsHostHtml.includes('Clear lens') || !pinsHostHtml.includes('Filter Explorer') || !pinsHostHtml.includes('1/2')) {{
+            throw new Error('Active drawer tech strip missing lens controls/cursor: ' + pinsHostHtml);
+          }}
+
+          // Click 2: cycles to Hit 2/2 (Turn #3201, Line 4) & re-windows around 3200
+          onDrawerTechPinClick('go');
+          if (activeDrawerTechCursor !== 1 || activeJumpTurnIdx !== 3200) {{
+            throw new Error('Click 2 expected turn 3200 cursor 1, got cur=' + activeDrawerTechCursor + ' jump=' + activeJumpTurnIdx);
+          }}
+          if (renderedTurnStart > 3200 || renderedTurnLimit <= 3200) {{
+            throw new Error('Virtual window did not jump around turn 3200: ' + renderedTurnStart + '..' + renderedTurnLimit);
+          }}
+          const hov2 = document.getElementById('dMinimapHoverTxt').textContent;
+          if (!hov2.includes('Go 2/2') || !hov2.includes('Turn #3201, Line 4')) {{
+            throw new Error('Unexpected click 2 hover text: ' + hov2);
+          }}
+
+          // Step backward via sticky toolbar ↑ (stepDrawerSearch(-1)) returns to Hit 1/2 (Turn #6)
+          stepDrawerSearch(-1);
+          if (activeDrawerTechCursor !== 0 || activeJumpTurnIdx !== 5) {{
+            throw new Error('stepDrawerSearch(-1) expected turn 5 cursor 0, got cur=' + activeDrawerTechCursor + ' jump=' + activeJumpTurnIdx);
+          }}
+        `, sandbox);
+
+        // E. Verify minimap draws dimmed non-matching bins + tech-colored matching bins + 4.5px top beacon in BOTH Normal & Heatmap mode
+        const goColor = sandbox.getTechPinMeta('go').color;
+        for (const hm of [false, true]) {{
+          drawOps.length = 0;
+          vm.runInContext(`drawerHeatmapMode = ${{hm}}; drawDrawerMinimap();`, sandbox);
+          const dimmed = drawOps.filter(op => op.globalAlpha === 0.24);
+          const beacons = drawOps.filter(op => op.y === 0 && op.h === 4.5 && op.fillStyle === goColor && op.globalAlpha === 1);
+          const litBars = drawOps.filter(op => op.y > 0 && op.fillStyle === goColor && op.globalAlpha === 1);
+          if (dimmed.length < 10) {{
+            throw new Error(`Expected dimmed non-matching bins (heatmap=${{hm}}), got ${{dimmed.length}}`);
+          }}
+          if (beacons.length < 2) {{
+            throw new Error(`Expected >=2 top beacon bars in ${{goColor}} (heatmap=${{hm}}), got ${{beacons.length}}`);
+          }}
+          if (litBars.length < 2) {{
+            throw new Error(`Expected >=2 lit tech bars in ${{goColor}} (heatmap=${{hm}}), got ${{litBars.length}}`);
+          }}
+        }}
+
+        // F. Zero-hit metadata fallback toast + Typing a text search clears active tech lens cleanly
+        vm.runInContext(`
+          activeDrawerSession = Object.assign({{}}, activeDrawerSession, {{ project: 'blazor-demo', title: 'Blazor migration' }});
+          onDrawerTechPinClick('blazor');
+          const zeroTxt = document.getElementById('dMinimapHoverTxt').textContent;
+          if (!zeroTxt.includes('0 literal turn lines')) {{
+            throw new Error('Expected metadata-only zero-hit message, got: ' + zeroTxt);
+          }}
+          runDrawerTurnSearch('plain turn 10');
+          if (activeDrawerTechSlug !== '' || activeDrawerTechCursor !== -1) {{
+            throw new Error('Expected runDrawerTurnSearch to clear active tech lens');
+          }}
+        `, sandbox);
+
+        // G. TreeWalker DOM highlight + auto-opening collapsed <details> ancestor
+        const collapsedDetails = {{ tagName: 'DETAILS', open: false, parentElement: null }};
+        const preNode = {{ tagName: 'PRE', parentElement: collapsedDetails, closest(){{ return null; }}, replaceChild(frag, oldNode) {{ this._replacedWith = frag; }} }};
+        const textNode = {{ nodeValue: 'First check server.go then run go test ./...', parentElement: preNode, parentNode: preNode }};
+        const turnCard5 = els['turn-card-5'] = mkEl('turn-card-5');
+        collapsedDetails.parentElement = turnCard5;
+        const createdMarks = [];
+        sandbox.document.createTreeWalker = () => {{
+          let idx = 0;
+          const nodes = [textNode];
+          return {{ nextNode: () => (idx < nodes.length ? nodes[idx++] : null) }};
+        }};
+        sandbox.document.createDocumentFragment = () => ({{ children: [], appendChild(ch) {{ this.children.push(ch); }} }});
+        sandbox.document.createTextNode = txt => ({{ nodeType: 3, textContent: txt }});
+        sandbox.document.createElement = tag => {{
+          const el = mkEl(tag);
+          el.tagName = String(tag || '').toUpperCase();
+          el.parentElement = preNode;
+          if (tag === 'mark') createdMarks.push(el);
+          return el;
+        }};
+        const curMark = sandbox.highlightTurnTechMatch(5, 'go', 1);
+        if (!curMark || createdMarks.length !== 2) {{
+          throw new Error('Expected 2 <mark> elements for Go matches, got ' + createdMarks.length);
+        }}
+        if (!createdMarks[1].classList.contains('is-current') || createdMarks[0].classList.contains('is-current')) {{
+          throw new Error('Expected targetOccInTurn=1 mark to have is-current class');
+        }}
+        if (collapsedDetails.open !== true) {{
+          throw new Error('Expected collapsed ancestor <details> to auto-open on tech match');
+        }}
+        """
+        proc = subprocess.run([node_bin, "-e", js_lens_test], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_tech_stack_detector_v2_precision_recall_and_sql_filters(self) -> None:
+        import shutil
+        import subprocess
+        from src.db import PostgresTraceStore, _merge_pinned_and_hidden_tech_tags, detect_tech_tags
+
+        # 1. URLs, TLDs, chained identifiers, method calls, and English verbs must NOT false-trigger stacks
+        noisy_msgs = [
+            {
+                "role": "system",
+                "content": "Available skills: swift-concurrency, mlx-development, jetpack-compose-m3, godot, rust, go",
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Make the UI react to events so other systems can react; do not post, react, or change anything on GitHub. "
+                    "Do NOT touch src/dashboard.html or run docker compose. Run the P0-06 go/no-go test check against "
+                    "http://localhost:8443/index.php?title=KB/Overview and https://themindstudio.cc/models."
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": "Checking status (`router.go(.expiry)` and `mx.metal.is_available()` and `CRATES[rule.ex]` and `return d.r;`).",
+                "tool_calls": [
+                    {
+                        "id": "tc_probe",
+                        "type": "function",
+                        "function": {
+                            "name": "exec_command",
+                            "arguments": '{"cmd":"rg --files -g \'package.json\' -g \'Cargo.toml\' -g \'go.mod\' -g \'pyproject.toml\' -g \'*.xcodeproj\'"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "tc_probe",
+                "content": (
+                    "https://docs.rs/crate/foo/1.0 https://oxc.rs https://pkg.go.dev/net/http\n"
+                    "homebrew-cask/blob/HEAD/Casks/d/dotnet-sdk.rb\n"
+                    "[AVAudioFile.mm:289] [ERROR:base/process/process_mac.cc:45]\n"
+                    "Blender.app Godot.app 'blender:connected' node .gitnexus/run.cjs\n"
+                    "Runs locally on Ollama and llama.cpp."
+                ),
+            },
+        ]
+        self.assertEqual(detect_tech_tags(noisy_msgs), [])
+
+        # 2. Inline `python3 -c` and `python3 - <<'EOF'` bash helpers inside a .NET + React repo must NOT tag `python`
+        dotnet_react_msgs = [
+            {"role": "user", "content": "Implement invoice endpoint in ASP.NET Core API and React TypeScript frontend."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "edit_file", "arguments": '{"path":"api/Program.cs","Replacement":"app.MapGet(...)"}'}},
+                    {"id": "c2", "type": "function", "function": {"name": "edit_file", "arguments": '{"path":"web/src/EntryForm.tsx","Replacement":"export function EntryForm() {}"}'}},
+                    {"id": "c3", "type": "function", "function": {"name": "bash", "arguments": '{"command":"curl -s http://localhost:5000/api/invoices | python3 -c \'import sys,json; print(len(json.load(sys.stdin)))\'"}'}},
+                    {"id": "c4", "type": "function", "function": {"name": "bash", "arguments": '{"command":"python3 - <<\'EOF\'\\np=\'api/Program.cs\'\\ns=open(p).read()\\nprint(len(s))\\nEOF"}'}},
+                    {"id": "c5", "type": "function", "function": {"name": "bash", "arguments": '{"command":"dotnet test"}'}},
+                ],
+            },
+        ]
+        dr_tags = detect_tech_tags(dotnet_react_msgs, project="corpus-simple-invoice-tracker")
+        self.assertIn("dotnet", dr_tags)
+        self.assertIn("react", dr_tags)
+        self.assertIn("typescript", dr_tags)
+        self.assertNotIn("python", dr_tags)
+
+        # 3. Polyglot catalog / regex-table reads in tool output must NOT pollute tags of the edited file
+        polyglot_catalog_out = (
+            "python .py swift .swift kotlin .kt java .java dotnet .csproj react .tsx "
+            "rust Cargo.toml go go.mod cpp .cpp godot .gd ruby Gemfile php .php elixir mix.exs zig .zig"
+        )
+        collector_msgs = [
+            {"role": "user", "content": "Clean up helper in collector backend."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"src/db.py"}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "r1", "content": polyglot_catalog_out},
+        ]
+        self.assertEqual(detect_tech_tags(collector_msgs), ["python"])
+
+        # 4. Improved true-positive recall: direct `.c`, vanilla `.js`, `.R`, fenced code blocks, and `-android` repo slugs
+        self.assertIn(
+            "cpp-c",
+            detect_tech_tags([
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c", "function": {"name": "edit_file", "arguments": '{"file_path":"c-ref/kern/h3limiter.c"}'}}]}
+            ]),
+        )
+        js_game_tags = detect_tech_tags([
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "j1", "function": {"name": "write_file", "arguments": '{"path":"games/snake/index.html"}'}},
+                {"id": "j2", "function": {"name": "write_file", "arguments": '{"path":"games/snake/game.js"}'}},
+            ]}
+        ])
+        self.assertEqual(set(js_game_tags), {"javascript", "web-html-css"})
+        self.assertEqual(
+            detect_tech_tags([
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "r", "function": {"name": "read_file", "arguments": '{"path":"analysis/fit_model.R"}'}}]}
+            ]),
+            ["r-lang"],
+        )
+        self.assertEqual(
+            detect_tech_tags([
+                {"role": "user", "content": "Show an idiomatic ownership example"},
+                {"role": "assistant", "content": "Here is an example:\n```rust\nfn main() {}\n```"},
+            ]),
+            ["rust"],
+        )
+        self.assertIn(
+            "android-kotlin",
+            detect_tech_tags([{"role": "user", "content": "Fix layout padding"}], project="FilamentDepot/FilamentDepot-android"),
+        )
+
+        # 5. Preserve pinned & hidden tech tags helper
+        merged_tags = _merge_pinned_and_hidden_tech_tags(["python", "react"], {"pinned_tech_tags": ["blazor"], "hidden_tech_tags": ["react"]})
+        self.assertEqual(merged_tags, ["blazor", "python"])
+
+        # 6. SQL `_build_session_where` must NOT emit substring `ILIKE '%go%'` / `ILIKE '%java%'` on known tags,
+        #    must expand aliases (`C#` -> `dotnet`, `C++` -> `cpp-c`), and must word-bound custom tokens (`\mblazor\M`)
+        ps = PostgresTraceStore.__new__(PostgresTraceStore)
+        go_sql, go_params = ps._build_session_where({"tech_stack": "go, java"})
+        self.assertIn("COALESCE(tech_tags, '[]'::jsonb) ?| %s::text[]", go_sql)
+        self.assertNotIn("ILIKE", go_sql)
+        self.assertNotIn("~*", go_sql)
+        self.assertEqual(go_params, [["go", "java"]])
+
+        alias_sql, alias_params = ps._build_session_where({"tech_stack": "C#, C++"})
+        self.assertNotIn("ILIKE", alias_sql)
+        self.assertIn("dotnet", alias_params[0])
+        self.assertIn("cpp-c", alias_params[0])
+
+        custom_sql, custom_params = ps._build_session_where({"tech_stack": "go, blazor"})
+        self.assertIn("~*", custom_sql)
+        self.assertEqual(custom_params[0], ["go", "blazor"])
+        self.assertIn(r"\mblazor\M", custom_params)
+
+        # 7. Verify frontend JS `getTechStackMatchRegex` parity on false-positive patterns
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin)
+        assert node_bin is not None
+        js_fp_check = """
+        const fs = require('fs');
+        const vm = require('vm');
+        const html = fs.readFileSync('src/dashboard.html', 'utf8');
+        const script = html.match(/<script>([\\s\\S]*?)<\\/script>/)[1];
+        const mkEl = () => ({ style:{setProperty(){}}, classList:{add(){},remove(){},toggle(){},contains(){return false;}}, addEventListener(){}, querySelector(){return mkEl();}, querySelectorAll(){return [];} });
+        const sandbox = {
+          console, setTimeout:()=>1, clearTimeout(){}, setInterval:()=>1, clearInterval(){},
+          fetch:()=>Promise.resolve({ok:true,json:()=>Promise.resolve({})}),
+          URLSearchParams, encodeURIComponent, decodeURIComponent, Math, Date, JSON, Number, String, Boolean, Array, Object, Set, Map, RegExp, Promise,
+          localStorage:{getItem:()=>null,setItem(){}}, history:{replaceState(){}}, navigator:{userAgent:'',maxTouchPoints:0},
+          window:{innerWidth:1280,devicePixelRatio:1,location:{search:'',hash:'',protocol:'http:',host:'localhost',pathname:'/',origin:'http://localhost'},addEventListener(){}},
+          document:{cookie:'',body:mkEl(),documentElement:mkEl(),getElementById:()=>mkEl(),querySelector:()=>mkEl(),querySelectorAll:()=>[],addEventListener(){},createElement:()=>mkEl()},
+        };
+        vm.createContext(sandbox);
+        vm.runInContext(script, sandbox);
+        const checks = [
+          ['go', 'router.go(.expiry) and https://pkg.go.dev/foo and go/no-go test', false],
+          ['go', 'Updated cmd/server.go and ran go test ./...', true],
+          ['shaders-gpu', 'mx.metal.is_available() and Avalonia.Metal.dll', false],
+          ['shaders-gpu', 'Compiled shaders/lighting.metal and kernel.cu', true],
+          ['php', 'curl http://localhost:8443/index.php?title=Main_Page', false],
+          ['php', 'Edited app/Http/UserController.php', true],
+          ['react', 'Make the game react to gifts so systems can react', false],
+          ['react', 'Updated Dashboard.tsx and React state hooks', true],
+          ['rust', 'See https://docs.rs/serde/latest and https://oxc.rs/', false],
+          ['rust', 'Edited src/lib.rs and Cargo.toml', true],
+          ['elixir', 'var ex = CRATES[rule.ex]; Microsoft.Extensions', false],
+          ['elixir', 'Edited lib/app/router.ex and mix.exs', true],
+        ];
+        for (const [slug, txt, exp] of checks) {
+          const rx = sandbox.getTechStackMatchRegex(slug);
+          const got = rx.test(txt);
+          if (got !== exp) throw new Error(`${slug} on "${txt}": expected ${exp}, got ${got}`);
+        }
+        """
+        proc_fp = subprocess.run([node_bin, "-e", js_fp_check], cwd="/Users/cguldogan/src/agent-trace-collector", capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc_fp.returncode, 0, msg=proc_fp.stderr or proc_fp.stdout)
+
+        # 8. v3 outcome-correlated probes (`cat package.json 2>/dev/null`, failed `read_file`, incidental 1-file read, `node -e`)
+        from src.curation import (
+            JUDGE_SYSTEM,
+            LEGACY_JUDGE_SYSTEM_V3,
+            JudgeClient,
+            condense_for_tech_verify,
+            normalize_llm_tech_list,
+            parse_tech_verify_verdict,
+            parse_verdict,
+        )
+        from src.db import extract_tech_evidence, mask_llm_config
+
+        empire_launch_msgs = [
+            {"role": "user", "content": "start empirereals game"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "toolu_probe",
+                        "type": "function",
+                        "function": {
+                            "name": "Bash",
+                            "arguments": '{"command": "cat empire-realms/README.md 2>/dev/null | head -60; cat empire-realms/package.json 2>/dev/null | head -40"}',
+                        },
+                    },
+                    {
+                        "id": "toolu_missing_read",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"path": "empire-realms/package.json"}'},
+                    },
+                    {
+                        "id": "toolu_launch",
+                        "type": "function",
+                        "function": {"name": "Bash", "arguments": '{"command": "godot --path ."}'},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "toolu_probe", "content": "== empire-realms"},
+            {"role": "tool", "tool_call_id": "toolu_missing_read", "content": "Error: ENOENT: no such file or directory", "is_error": True},
+            {"role": "tool", "tool_call_id": "toolu_launch", "content": "Godot Engine v4.7.2"},
+        ]
+        self.assertNotIn("javascript", detect_tech_tags(empire_launch_msgs))
+        ev_empire = extract_tech_evidence(empire_launch_msgs, project="src", title="Empirereals game")
+        self.assertEqual(ev_empire["edited_files"], [])
+        self.assertTrue(any("package.json" in fp for fp in ev_empire["failed_probes"]))
+
+        # Incidental single read of `package.json` + `node -e` helper while mutating C# files must NOT tag `javascript`
+        csharp_only_fix = [
+            {"role": "user", "content": "Fix JWT alg=none validation bug in OIDC service."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "r_pkg", "function": {"name": "read_file", "arguments": '{"path":"web/package.json"}'}},
+                    {"id": "e_cs", "function": {"name": "edit_file", "arguments": '{"path":"src/Auth/JwtValidator.cs","Replacement":"..."}'}},
+                    {"id": "n_hlp", "function": {"name": "bash", "arguments": '{"command":"node -e \\"console.log(1+1)\\" && dotnet test"}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "r_pkg", "content": '{"name":"web"}'},
+            {"role": "tool", "tool_call_id": "e_cs", "content": "ok"},
+            {"role": "tool", "tool_call_id": "n_hlp", "content": "Passed!"},
+        ]
+        self.assertEqual(detect_tech_tags(csharp_only_fix), ["dotnet"])
+
+        # 9. LLM canonical slug normalizer, Pass-1 `tech_stacks` parsing, 1-shot `parse_tech_verify_verdict`, and V3 prompt upgrade
+        self.assertEqual(
+            normalize_llm_tech_list(["C#", "ASP.NET Core", "C++", "Kotlin", "PostgreSQL", "GDScript", "bash", "none"]),
+            ["dotnet", "cpp-c", "android-kotlin", "sql-db", "godot"],
+        )
+        self.assertEqual(mask_llm_config({"api_key": "", "system_prompt": LEGACY_JUDGE_SYSTEM_V3})["system_prompt"], JUDGE_SYSTEM)
+        self.assertEqual(JudgeClient.from_config({"system_prompt": LEGACY_JUDGE_SYSTEM_V3}).system_prompt, JUDGE_SYSTEM)
+
+        v_empty = parse_verdict('{"reason":"App launch only","score":3,"completed":true,"task_type":"devops","difficulty":"easy","tech_stacks":[],"sensitive_domain":false,"topic":"Launch Godot game","pii_clean":true}')
+        self.assertIsNotNone(v_empty)
+        assert v_empty is not None
+        self.assertEqual(v_empty["tech_stacks"], [])
+
+        tv = parse_tech_verify_verdict('{"reason":"Only C# OIDC validator modified; frontend untouched","tech_stacks":["C#",".NET"]}', model_name="GLM-5.3-Flash-EXL3")
+        self.assertIsNotNone(tv)
+        assert tv is not None
+        self.assertEqual(tv["tech_stacks"], ["dotnet"])
+
+        digest_txt = condense_for_tech_verify(
+            csharp_only_fix,
+            project="hisar-auth",
+            title="JWT alg=none fix",
+            topic="JWT alg=none validation bugfix",
+            judge_reason="Fixed C# JWT validator and verified with dotnet test.",
+            task_type="bugfix",
+            current_tags=["dotnet", "javascript"],
+        )
+        self.assertIn("src/Auth/JwtValidator.cs", digest_txt)
+        self.assertIn("dotnet test", digest_txt)
 
 
 if __name__ == "__main__":

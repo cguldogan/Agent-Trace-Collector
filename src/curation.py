@@ -101,7 +101,7 @@ LEGACY_JUDGE_SYSTEM_V2 = (
     "- STRICT ZERO-ECHO RULE: NEVER write raw real names, companies, or account numbers inside `topic`, `reason`, or `pii_findings` (describe only the category, e.g. `\"Private client company name in invoice table\"`). Put exact literal substrings ONLY inside `pii_replacements`."
 )
 
-JUDGE_SYSTEM = (
+LEGACY_JUDGE_SYSTEM_V3 = (
     "You are a strict coding-SFT data-quality judge, multi-axis trajectory evaluator, domain classifier, AND semantic PII auditor. "
     "Reply with ONLY a JSON object matching this exact structure (write `reason` BEFORE `score`):\n"
     '{"reason": "<one concise sentence explaining the verdict — NO real names or IDs>", '
@@ -138,6 +138,150 @@ JUDGE_SYSTEM = (
     "- Set `pii_clean: false` if ANY real unsanitized person names, private client/employer/vendor/accountant organization names, street addresses, bank/tax/VAT/invoice/company numbers, private internal domains, or live secrets appear.\n"
     "- STRICT ZERO-ECHO RULE: NEVER write raw real names, companies, or account numbers inside `topic`, `reason`, or `pii_findings` (describe only the category, e.g. `\"Private client company name in invoice table\"`). Put exact literal substrings ONLY inside `pii_replacements`."
 )
+
+CANONICAL_TECH_SLUGS_DOC = (
+    "python, mlx, pytorch, swift, android-kotlin, java, dotnet, react, typescript, javascript, web-html-css, "
+    "rust, go, cpp-c, godot, blender-3d, unity, flutter-dart, ruby, php, elixir, zig, lua, shaders-gpu, "
+    "terraform-iac, docker-devops, sql-db, scala, clojure, haskell, julia, solidity, astro, svelte, vue, r-lang, nim, ocaml"
+)
+
+TECH_VERIFY_VERSION = 1
+
+JUDGE_SYSTEM = (
+    "You are a strict coding-SFT data-quality judge, multi-axis trajectory evaluator, SFT tech-stack curator, domain classifier, AND semantic PII auditor. "
+    "Reply with ONLY a JSON object matching this exact structure (write `reason` BEFORE `score`):\n"
+    '{"reason": "<one concise sentence explaining the verdict — NO real names or IDs>", '
+    '"score": <1-5>, "completed": <true|false>, '
+    '"goal_completeness": "<full|partial|failed>", '
+    '"tool_efficiency": "<high|medium|low>", '
+    '"tool_correctness": "<yes|partial|no>", '
+    '"user_frustration": "<none|resolved|unresolved>", '
+    '"task_type": "<bugfix|feature|refactor|devops|testing|research|config|non_coding|other>", '
+    '"difficulty": "<easy|medium|hard>", '
+    '"tech_stacks": ["<canonical_slug>"], '
+    '"sensitive_domain": <true|false>, '
+    '"topic": "<2-5 word generic task summary — NO real names>", '
+    '"pii_clean": <true|false>, '
+    '"pii_findings": ["<category-only description of leaked PII/domain — NEVER repeat raw names/IDs>"], '
+    '"pii_replacements": [{"find": "<exact literal substring from transcript, >= 4 chars>", "replace": "<realistic format-preserving surrogate>", "category": "<person_name|org_name|location|financial_id|hostname|secret>"}]}\n\n'
+    "Coding-SFT Quality & Domain Rubric:\n"
+    "- 5: Software engineering task clearly completed, clean tool usage, and verified with passing tests/builds.\n"
+    "- 4: Software engineering task solidly completed with sensible code/tool steps, minor or no explicit test run.\n"
+    "- 3: Plausibly completed coding work or technical Q&A, some inefficiency or unverified assumptions.\n"
+    "- 2: Partial coding attempt, repetitive flailing, OR non-software personal/office task (not suitable for coding SFT).\n"
+    "- 1: Failed, abandoned mid-task, broken loop, OR sensitive personal/client admin run.\n"
+    "- NON-CODING & SENSITIVE DOMAIN RULE: If the trajectory is personal/client accounting, tax/VAT filing, bank statement (`.ofx`/CSV) reconciliation, customer invoice filing, personal webmail/Gmail/Drive admin, HR/payroll, medical, or legal paperwork rather than software engineering, MUST set `\"task_type\": \"non_coding\"`, cap `\"score\"` at `1` or `2`, set `\"tech_stacks\": []`, and set `\"sensitive_domain\": true`. (Note: writing C#/React/Python application code or tests for a fintech/ledger/billing app using dummy test data IS valid software engineering -> `\"sensitive_domain\": false`.)\n\n"
+    "Strict SFT Tech-Stack Relevance Rubric (`tech_stacks`):\n"
+    f"- Prefer exact canonical slugs from: `{CANONICAL_TECH_SLUGS_DOC}`.\n"
+    "- INCLUDE a stack ONLY if this trajectory substantively writes, edits, debugs, builds/tests, or deeply analyzes code/queries/manifests in that stack such that it is genuinely useful training data for a model specialized in that stack.\n"
+    "- EXCLUDE: (1) speculative probes (`cat package.json 2>/dev/null`, `rg -g Cargo.toml`, missing files), (2) untouched sibling stacks in a monorepo (e.g., pure C#/`dotnet` backend fix where `AGENTS.md` mentions React/npm, or pure `.ts`/`.tsx` TypeScript work where no vanilla JS was written -> tag `typescript`/`react`, NOT `javascript`), (3) one-liner shell helpers (`python3 -c`, `node -e`) used only to parse JSON/text for another stack, (4) string literals/prompts describing other languages, and (5) pure operational app-launch / process-check / non-coding runs with zero software engineering (`[]`).\n\n"
+    "Multi-Axis Evaluation Rubric:\n"
+    "- `tool_efficiency` (`high|medium|low`): Penalize duplicate cache-blind file reads, missed batching, or doom-loops; exempt legitimate retries after transient tool errors.\n"
+    "- `tool_correctness` (`yes|partial|no`): Judge tool choice, schema-valid arguments, and logical carry-over from prior tool outputs.\n"
+    "- `user_frustration` (`none|resolved|unresolved`): Judge STRICTLY from explicit user turns (repeated corrections, impatience, abandonment) — never infer satisfaction just because the assistant's sign-off is polite.\n"
+    "- `goal_completeness` (`full|partial|failed`): Whether the user's objective was fully satisfied, only partially completed, or failed.\n\n"
+    "Privacy & Semantic PII Rubric (`pii_clean` & `pii_replacements`):\n"
+    "- Known safe synthetic surrogates are ALREADY sanitized and MUST be treated as clean (`pii_clean: true`): "
+    "`/workspace/project`, `dev`, `dev1@example.com`, `user*@example.com`, `10.10.0.x`, `127.0.0.1`, `localhost`, "
+    "`local_dev_pw`, `GB000000000`, `GB00EXAM00000000000000`, `0000_example_doc_id`, `4111-1111-1111-1111`, "
+    "`QQ123456C`, `+44 1632 960*`, `REF-0000-*`, `sk-test-0000*`, `sk-ant-test0000*`, `ghp_0000*`, `AKIA00000000*`, "
+    "`test_secret_*`, `tok_test_0000*`, git commit SHAs, UUIDs, and open-source library/framework/code identifiers (e.g. `.NET`, `React`, `xUnit`, `MediatR`, `Polly`, `FluentValidation`, C#/TS class & variable names).\n"
+    "- Set `pii_clean: false` if ANY real unsanitized person names, private client/employer/vendor/accountant organization names, street addresses, bank/tax/VAT/invoice/company numbers, private internal domains, or live secrets appear.\n"
+    "- STRICT ZERO-ECHO RULE: NEVER write raw real names, companies, or account numbers inside `topic`, `reason`, or `pii_findings` (describe only the category, e.g. `\"Private client company name in invoice table\"`). Put exact literal substrings ONLY inside `pii_replacements`."
+)
+
+TECH_VERIFY_SYSTEM = (
+    "You are a strict SFT dataset tech-stack verifier for coding-agent trajectories. "
+    "Your job is to determine WHICH programming languages/frameworks this trajectory would genuinely train a stack-specialized coding model on. "
+    "Reply with ONLY a JSON object matching this exact structure:\n"
+    '{"reason": "<one concise sentence explaining which stacks were substantively worked on vs dropped>", '
+    '"tech_stacks": ["<canonical_slug>"]}\n\n'
+    f"Canonical slugs (use these exact names whenever applicable):\n`{CANONICAL_TECH_SLUGS_DOC}`\n\n"
+    "Strict SFT Training Relevance Rules:\n"
+    "1. INCLUDE a stack ONLY if the agent substantively wrote, edited, debugged, architected, queried, or actively built/tested code or technical configuration IN that stack.\n"
+    "2. DROP speculative discovery probes (`cat package.json 2>/dev/null`, `ls`, `rg -g Cargo.toml`, non-existent files).\n"
+    "3. DROP untouched monorepo sibling stacks: e.g., if a monorepo contains both C# (`.cs`/`.csproj`) and React/TS (`web/`), but THIS trajectory ONLY modified/debugged C# backend files (even if `AGENTS.md` mentions React or `npm run build` ran as a passive repo check), output ONLY `[\"dotnet\"]` (plus `\"sql-db\"` ONLY if SQL/EF queries or migrations were actually worked on).\n"
+    "4. TypeScript vs JavaScript precision: if a frontend task writes `.ts`/`.tsx` TypeScript/React code without writing vanilla `.js`/`.mjs`/`.cjs` code, tag `\"typescript\"` (and `\"react\"` if React/JSX/TSX), NOT `\"javascript\"` just because `package.json` or `npm` was used.\n"
+    "5. DROP ephemeral shell helper one-liners (`python3 -c`, `python3 - <<EOF`, `node -e`) when used merely as `jq`/`sed`/regex utilities while working on another language.\n"
+    "6. DROP stacks that only appear inside prompt templates, benchmark descriptions, regex tables, documentation strings, or passing comparisons.\n"
+    "7. If the trajectory is a pure operational app launch/stop (e.g., launching a game binary without writing, editing, or debugging code/scripts), general web/shopping research, SSH/OS housekeeping, or `non_coding`, output `\"tech_stacks\": []`.\n"
+    "8. Keep internal thinking ultra-brief (<35 words) and output the JSON object immediately."
+)
+
+_LLM_CANONICAL_TECH_ALIASES: Dict[str, str] = {
+    "py": "python", "python3": "python", "fastapi": "python", "django": "python", "flask": "python", "pytest": "python",
+    "mlx-lm": "mlx", "mlx_lm": "mlx", "mlx-vlm": "mlx", "mflux": "mlx", "coreml": "mlx",
+    "torch": "pytorch", "vllm": "pytorch",
+    "swiftui": "swift", "ios": "swift", "xcode": "swift", "uikit": "swift", "appkit": "swift", "macos-swift": "swift",
+    "kotlin": "android-kotlin", "android": "android-kotlin", "jetpack-compose": "android-kotlin", "gradle": "android-kotlin",
+    "jvm": "java", "maven": "java", "spring": "java", "spring-boot": "java", "springboot": "java",
+    ".net": "dotnet", "c#": "dotnet", "csharp": "dotnet", "f#": "dotnet", "fsharp": "dotnet",
+    "asp.net": "dotnet", "aspnet": "dotnet", "asp.net-core": "dotnet", "efcore": "dotnet", "ef-core": "dotnet", "blazor": "dotnet", "xunit": "dotnet",
+    "reactjs": "react", "react.js": "react", "nextjs": "react", "next.js": "react", "react-native": "react", "jsx": "react", "tsx": "react",
+    "ts": "typescript", "vitest": "typescript",
+    "js": "javascript", "node": "javascript", "nodejs": "javascript", "node.js": "javascript", "vite": "javascript", "playwright": "javascript",
+    "html": "web-html-css", "css": "web-html-css", "scss": "web-html-css", "html-css": "web-html-css", "html/css": "web-html-css",
+    "tailwind": "web-html-css", "tailwindcss": "web-html-css", "tailwind-css": "web-html-css",
+    "cargo": "rust", "rs": "rust",
+    "golang": "go",
+    "c": "cpp-c", "c++": "cpp-c", "cpp": "cpp-c", "c/c++": "cpp-c", "c-cpp": "cpp-c", "cmake": "cpp-c", "objc": "cpp-c", "objective-c": "cpp-c",
+    "gdscript": "godot", "godot4": "godot", "godot-4": "godot",
+    "blender": "blender-3d", "bpy": "blender-3d",
+    "unity3d": "unity",
+    "flutter": "flutter-dart", "dart": "flutter-dart",
+    "rails": "ruby", "ruby-on-rails": "ruby", "homebrew": "ruby",
+    "laravel": "php", "mediawiki": "php",
+    "phoenix": "elixir",
+    "luajit": "lua",
+    "cuda": "shaders-gpu", "metal": "shaders-gpu", "wgsl": "shaders-gpu", "glsl": "shaders-gpu", "hlsl": "shaders-gpu", "shaders": "shaders-gpu", "webgpu": "shaders-gpu",
+    "terraform": "terraform-iac", "hcl": "terraform-iac", "iac": "terraform-iac", "bicep": "terraform-iac",
+    "docker": "docker-devops", "dockerfile": "docker-devops", "docker-compose": "docker-devops",
+    "kubernetes": "docker-devops", "k8s": "docker-devops", "github-actions": "docker-devops", "ci-cd": "docker-devops", "devops": "docker-devops",
+    "sql": "sql-db", "postgres": "sql-db", "postgresql": "sql-db", "sqlite": "sql-db", "sqlite3": "sql-db", "mysql": "sql-db", "database": "sql-db",
+    "r": "r-lang",
+    "vue.js": "vue", "vuejs": "vue", "nuxt": "vue", "nuxt.js": "vue",
+    "sveltekit": "svelte",
+}
+_LLM_IGNORED_GENERIC_TAGS: Set[str] = {
+    "", "none", "null", "n/a", "na", "unknown", "other", "non_coding", "non-coding", "general",
+    "bash", "sh", "zsh", "shell", "powershell", "terminal", "cli", "git", "github", "gitlab",
+    "json", "jsonl", "yaml", "yml", "toml", "xml", "markdown", "md", "text", "txt", "csv",
+    "linux", "macos", "windows", "unix", "ssh", "http", "https", "rest", "api", "regex",
+}
+_LLM_SLUG_VALID_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,23}$")
+
+
+def normalize_llm_tech_tag(raw: Any) -> Optional[str]:
+    """Map an LLM-emitted tech stack string onto a canonical collector slug, rejecting generic non-stack labels."""
+    if not isinstance(raw, str):
+        return None
+    s = re.sub(r"\s+", " ", raw.strip().lower())
+    if not s or s in _LLM_IGNORED_GENERIC_TAGS:
+        return None
+    if s in _LLM_CANONICAL_TECH_ALIASES:
+        return _LLM_CANONICAL_TECH_ALIASES[s]
+    s_dash = s.replace(" ", "-").replace("/", "-")
+    if s_dash in _LLM_IGNORED_GENERIC_TAGS:
+        return None
+    if s_dash in _LLM_CANONICAL_TECH_ALIASES:
+        return _LLM_CANONICAL_TECH_ALIASES[s_dash]
+    if _LLM_SLUG_VALID_RE.match(s_dash):
+        return s_dash
+    return None
+
+
+def normalize_llm_tech_list(raw_list: Any) -> Optional[List[str]]:
+    """Return deduplicated canonical tech slugs if `raw_list` is a list, or `None` if absent."""
+    if not isinstance(raw_list, list):
+        return None
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in raw_list[:20]:
+        norm = normalize_llm_tech_tag(item)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
 
 PII_CHUNK_SYSTEM = (
     "You are a dedicated full-coverage semantic PII & sensitive-domain scanner for software-agent trajectories "
@@ -618,6 +762,10 @@ def condense_for_judge(
     tool_error_count: int,
     max_chars: int = 24000,
     include_pii_samples: bool = True,
+    *,
+    project: str = "",
+    cwd: str = "",
+    title: str = "",
 ) -> str:
     users = [str(m.get("content") or "") for m in messages if m.get("role") == "user" and m.get("content")]
     tool_seq: List[str] = []
@@ -689,19 +837,130 @@ def condense_for_judge(
     else:
         sampled_users = users[:4]
 
+    tech_header = ""
+    try:
+        from .db import extract_tech_evidence, format_tech_evidence_header
+
+        ev = extract_tech_evidence(messages, project=project, title=title, cwd=cwd)
+        tech_header = format_tech_evidence_header(ev, project=project, cwd=cwd, title=title)
+    except Exception:
+        tech_header = ""
+
     parts = [
         (
             f"TOTAL MESSAGES: {len(messages)} | TOOL CALLS: {len(tool_seq)} | TOOL ERRORS: {tool_error_count} | "
             f"VERIFICATION DETECTED: {verif_info['has_verification']} ({', '.join(verif_info['methods']) or 'none'})"
         ),
+    ]
+    if tech_header:
+        parts.append(tech_header)
+    parts.extend([
         "USER REQUEST(S):\n" + "\n---\n".join(u[: user_budget // max(1, len(sampled_users))] for u in sampled_users)[:user_budget],
         f"TOOL SEQUENCE ({len(tool_seq)}): " + " > ".join(tool_seq[:30] + (["..."] + tool_seq[-30:] if len(tool_seq) > 60 else tool_seq[30:60])),
         "ASSISTANT STEPS & ARGUMENTS (HEAD + MIDDLE + TAIL):\n" + "\n".join(sampled_steps)[:steps_budget],
-    ]
+    ])
     if include_pii_samples and tool_samples:
         parts.append("TOOL OUTPUT SAMPLES (HIGH-SIGNAL + STRATIFIED):\n" + "\n".join(tool_samples)[:tools_budget])
     parts.append("FINAL ASSISTANT MESSAGE:\n" + final[:final_budget])
     return "\n\n".join(parts)[:max_chars]
+
+
+def condense_for_tech_verify(
+    messages: List[Dict[str, Any]],
+    *,
+    project: str = "",
+    cwd: str = "",
+    title: str = "",
+    topic: str = "",
+    judge_reason: str = "",
+    task_type: str = "",
+    current_tags: Sequence[str] = (),
+    max_chars: int = 5600,
+) -> str:
+    """Build a compact (~3K-5.5K char) 100%-file-coverage evidence digest for fast 1-shot LLM tech-stack verification."""
+    from .db import extract_tech_evidence, format_tech_evidence_header
+
+    ev = extract_tech_evidence(messages, project=project, title=title, cwd=cwd, topic=topic)
+    ev_header = format_tech_evidence_header(ev, project=project, cwd=cwd, title=title)
+
+    users = [
+        str(m.get("content") or "").strip()
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip()
+    ]
+    asst_samples: List[str] = []
+    for idx, m in enumerate(messages):
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        txt = THINK_BLOCK_RE.sub("", str(m.get("content") or "")).strip()
+        calls = m.get("tool_calls") or []
+        c_prev = []
+        for tc in calls[:4]:
+            fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
+            c_prev.append(f"{fn.get('name', '?')}({str(fn.get('arguments') or '')[:160]})")
+        line = f"[Turn {idx}] "
+        if txt:
+            line += txt[:280]
+        if c_prev:
+            line += (" | " if txt else "") + "; ".join(c_prev)
+        if txt or c_prev:
+            asst_samples.append(line)
+
+    if len(asst_samples) > 12:
+        picks = _even_indices(len(asst_samples), 12)
+        sampled_asst = [asst_samples[i] for i in picks]
+    else:
+        sampled_asst = asst_samples
+
+    final_msg = next(
+        (
+            THINK_BLOCK_RE.sub("", str(m.get("content") or "")).strip()
+            for m in reversed(messages)
+            if isinstance(m, dict) and m.get("role") == "assistant" and str(m.get("content") or "").strip()
+        ),
+        "",
+    )
+
+    meta_lines = [
+        f"TASK TYPE: {task_type or 'unknown'} | PRIOR JUDGE TOPIC: {topic or '(none)'}",
+        f"PRIOR JUDGE SUMMARY: {judge_reason or '(none)'}",
+        f"HEURISTIC CANDIDATE TAGS: {', '.join(current_tags) if current_tags else '(none)'}",
+    ]
+    blocks = [
+        "\n".join(meta_lines),
+        ev_header,
+        "INITIAL USER PROMPT:\n" + (users[0][:900] if users else "(none)"),
+    ]
+    if len(users) > 1:
+        blocks.append("LAST USER PROMPT:\n" + users[-1][:500])
+    if sampled_asst:
+        blocks.append("SAMPLED ASSISTANT & TOOL ACTIONS:\n" + "\n".join(sampled_asst)[:2000])
+    if final_msg:
+        blocks.append("FINAL ASSISTANT RESPONSE:\n" + final_msg[:800])
+    return "\n\n".join(b for b in blocks if b)[:max_chars]
+
+
+def parse_tech_verify_verdict(text: str, model_name: str = "") -> Optional[Dict[str, Any]]:
+    m = JSON_BLOCK_RE.search(text or "")
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    raw_stacks = obj.get("tech_stacks")
+    if raw_stacks is None:
+        raw_stacks = obj.get("tech_tags")
+    stacks = normalize_llm_tech_list(raw_stacks)
+    if stacks is None:
+        return None
+    return {
+        "tech_stacks": stacks,
+        "reason": str(obj.get("reason") or "")[:300],
+        "model": model_name,
+    }
 
 
 NORM_DOM_REF_RE = re.compile(r"\b(?:ref|uid)[_=-]?\d+(?:_\d+)?\b")
@@ -922,7 +1181,10 @@ def parse_verdict(text: str, model_name: str = "") -> Optional[Dict[str, Any]]:
     goal_comp = str(obj.get("goal_completeness") or "").lower().strip()
     if goal_comp not in VALID_GOAL_COMPLETENESS:
         goal_comp = "full" if completed else "partial"
-    return {
+    tech_stacks = normalize_llm_tech_list(obj.get("tech_stacks"))
+    if ttype == "non_coding" and tech_stacks is not None:
+        tech_stacks = []
+    res_verdict: Dict[str, Any] = {
         "score": int_score,
         "completed": completed,
         "task_type": ttype,
@@ -940,6 +1202,9 @@ def parse_verdict(text: str, model_name: str = "") -> Optional[Dict[str, Any]]:
         "method": "llm",
         "model": model_name,
     }
+    if tech_stacks is not None:
+        res_verdict["tech_stacks"] = tech_stacks
+    return res_verdict
 
 
 class JudgeClient:
@@ -973,7 +1238,7 @@ class JudgeClient:
     @classmethod
     def from_config(cls, cfg: Dict[str, Any]) -> "JudgeClient":
         raw_sp = str(cfg.get("system_prompt") or "").strip()
-        if raw_sp in (LEGACY_JUDGE_SYSTEM_V1, LEGACY_JUDGE_SYSTEM_V2):
+        if raw_sp in (LEGACY_JUDGE_SYSTEM_V1, LEGACY_JUDGE_SYSTEM_V2, LEGACY_JUDGE_SYSTEM_V3):
             raw_sp = JUDGE_SYSTEM
         raw_mpc = cfg.get("max_pii_chunks")
         mpc = 128 if raw_mpc is None else int(raw_mpc)
@@ -1057,6 +1322,55 @@ class JudgeClient:
             "usage": data.get("usage") or {},
         }
 
+    def verify_tech_stacks(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        project: str = "",
+        cwd: str = "",
+        title: str = "",
+        topic: str = "",
+        judge_reason: str = "",
+        task_type: str = "",
+        current_tags: Sequence[str] = (),
+    ) -> Optional[Dict[str, Any]]:
+        """Fast 1-shot LLM tech-stack SFT-relevance verifier (~1.2K input tokens, ~60 output tokens, zero PII/score mutation)."""
+        digest = condense_for_tech_verify(
+            messages,
+            project=project,
+            cwd=cwd,
+            title=title,
+            topic=topic,
+            judge_reason=judge_reason,
+            task_type=task_type,
+            current_tags=current_tags,
+        )
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": 384,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": TECH_VERIFY_SYSTEM},
+                {"role": "user", "content": digest},
+            ],
+        }
+        if self.reasoning_effort and self.reasoning_effort != "default":
+            payload["reasoning_effort"] = self.reasoning_effort
+        for attempt in range(2):
+            try:
+                data = self._post_chat(payload)
+                reply = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                parsed = parse_tech_verify_verdict(THINK_BLOCK_RE.sub("", reply), model_name=self.model)
+                if parsed is not None:
+                    if str(task_type or "").strip().lower() == "non_coding":
+                        parsed["tech_stacks"] = []
+                    return parsed
+            except Exception:
+                if attempt == 1:
+                    raise
+        return None
+
     def scan_pii_chunk(self, chunk_text: str, chunk_idx: int, total_chunks: int) -> Optional[Dict[str, Any]]:
         payload: Dict[str, Any] = {
             "model": self.model,
@@ -1093,12 +1407,19 @@ class JudgeClient:
         progress_cb: Optional[Any] = None,
         skip_pass2_if_unusable: bool = False,
         cancel_check: Optional[Any] = None,
+        *,
+        project: str = "",
+        cwd: str = "",
+        title: str = "",
     ) -> Optional[Dict[str, Any]]:
         condensed = condense_for_judge(
             messages,
             tool_error_count,
             max_chars=self.max_chars,
             include_pii_samples=self.enable_pii_audit,
+            project=project,
+            cwd=cwd,
+            title=title,
         )
         payload: Dict[str, Any] = {
             "model": self.model,

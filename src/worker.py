@@ -456,6 +456,9 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                     progress_cb=_on_chunk,
                     skip_pass2_if_unusable=(not is_single_uncapped and bool(r.get("privacy_quarantine"))),
                     cancel_check=cancel_fn,
+                    project=str(r.get("project") or ""),
+                    cwd=str(r.get("cwd") or ""),
+                    title=str(r.get("title") or ""),
                 )
             finally:
                 with active_lock:
@@ -665,6 +668,124 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
     return {"promoted": promoted, "kept_quarantined": kept}
 
 
+def run_tech_tag_verification(store: Any, force_all: bool = False) -> Dict[str, int]:
+    """Run fast 1-shot LLM SFT tech-stack verification across unverified sessions (preserving scores & PII audit state)."""
+    if not hasattr(store, "fetch_unverified_tech_tag_sessions"):
+        return {"verified": 0, "failed": 0}
+    cfg = store.get_llm_config(mask_secret=False) if hasattr(store, "get_llm_config") else {}
+    if not cfg.get("base_url") or not cfg.get("model"):
+        return {"verified": 0, "failed": 0}
+
+    if force_all and hasattr(store, "reset_tech_tag_verification"):
+        reset_n = store.reset_tech_tag_verification()
+        log.info("Reset tech_tags_verified_version on %d sessions for full LLM tech-stack verification", reset_n)
+
+    interval_sec = store.get_scan_interval(int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
+    include_subagents = bool(cfg.get("include_subagents", True))
+    client = JudgeClient.from_config(cfg)
+    model_label = str(cfg.get("model") or "llm")
+    # 1-shot tech verification uses ~1.2K tokens/call; run 2x configured concurrency (up to 6 streams) for fast drain
+    workers = max(2, min(6, int(cfg.get("concurrency") or 2) * 2))
+
+    verified_total = 0
+    failed_total = 0
+    attempted: Set[str] = set()
+    initial_total = (
+        store.count_unverified_tech_tag_sessions(include_subagents=include_subagents)
+        if hasattr(store, "count_unverified_tech_tag_sessions")
+        else 0
+    )
+    if initial_total <= 0:
+        return {"verified": 0, "failed": 0}
+
+    import threading
+
+    tv_lock = threading.Lock()
+    tv_active: Dict[str, Dict[str, Any]] = {}
+
+    for _round in range(40):
+        batch = [
+            r for r in store.fetch_unverified_tech_tag_sessions(
+                limit=60,
+                include_subagents=include_subagents,
+            )
+            if r["id"] not in attempted
+        ]
+        if not batch:
+            break
+
+        def _verify_one(r: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            sid_local = r["id"]
+            base_title = (r.get("title") or sid_local)[:78]
+            with tv_lock:
+                tv_active[sid_local] = {
+                    "id": sid_local,
+                    "agent": r.get("agent") or "",
+                    "project": r.get("project") or "",
+                    "title": f"[Tech Verify] {base_title}",
+                    "base_title": base_title,
+                    "primary_model": r.get("primary_model") or "",
+                    "message_count": len(r.get("messages") or []),
+                    "phase": "tech_verify",
+                    "chunk_done": 0,
+                    "chunk_total": 0,
+                }
+                snap = list(tv_active.values())
+            store.update_heartbeat(
+                scan_interval_sec=interval_sec,
+                mode="judging",
+                current_agent=f"Tech Verify {model_label} ({verified_total}/{initial_total})",
+                active_items=snap,
+            )
+            try:
+                return client.verify_tech_stacks(
+                    r.get("messages") or [],
+                    project=str(r.get("project") or ""),
+                    cwd=str(r.get("cwd") or ""),
+                    title=str(r.get("title") or ""),
+                    topic=str(r.get("topic") or ""),
+                    judge_reason=str(r.get("judge_reason") or ""),
+                    task_type=str(r.get("task_type") or ""),
+                    current_tags=list(r.get("tech_tags") or []),
+                )
+            finally:
+                with tv_lock:
+                    tv_active.pop(sid_local, None)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_verify_one, row): row["id"] for row in batch}
+            for fut in as_completed(futs):
+                sid = futs[fut]
+                attempted.add(sid)
+                try:
+                    res = fut.result()
+                    if res is not None:
+                        store.save_verified_tech_tags(
+                            sid,
+                            res.get("tech_stacks") or [],
+                            model_name=model_label,
+                            reason=str(res.get("reason") or ""),
+                        )
+                        verified_total += 1
+                    else:
+                        failed_total += 1
+                except Exception as exc:
+                    log.warning("Tech-stack LLM verify error for %s: %s", sid, exc)
+                    failed_total += 1
+                with tv_lock:
+                    snap_after = list(tv_active.values())
+                store.update_heartbeat(
+                    scan_interval_sec=interval_sec,
+                    mode="judging",
+                    current_agent=f"Tech Verify {model_label} ({verified_total}/{initial_total})",
+                    active_items=snap_after,
+                )
+
+    store.update_heartbeat(scan_interval_sec=interval_sec, mode="idle", current_agent=None)
+    log.info("LLM tech-stack verification complete: verified=%d failed=%d", verified_total, failed_total)
+    return {"verified": verified_total, "failed": failed_total}
+
+
 def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
     default_interval = int(os.environ.get("SCAN_INTERVAL_SEC", "3600"))
     store.init_schema(default_interval_sec=default_interval)
@@ -696,6 +817,8 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                 run_scan_cycle(store, force=force_next, concurrency=concurrency)
                 force_next = False
                 run_llm_judge_batch(store, force_run=False)
+                if hasattr(store, "get_llm_config") and store.get_llm_config(mask_secret=False).get("enabled"):
+                    run_tech_tag_verification(store, force_all=False)
             except Exception as exc:
                 log.exception("scan/judge cycle failed: %s", exc)
                 store.update_heartbeat(mode="idle", last_error=str(exc)[:400])
@@ -716,6 +839,8 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                     wake_for_judge_only = False
                     wake_for_autoscrub = False
                     wake_for_privacy_rescan = False
+                    wake_for_tech_verify = False
+                    wake_for_tech_verify_force = False
                     for notify in listen_conn.notifies(timeout=0.05):
                         payload = (notify.payload or "").strip()
                         log.info("received wake notification: %s", payload)
@@ -728,6 +853,11 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                             wake_for_judge_only = True
                         elif payload == "auto_scrub_quarantined":
                             wake_for_autoscrub = True
+                        elif payload == "verify_tech_tags":
+                            wake_for_tech_verify = True
+                        elif payload == "verify_tech_tags_force":
+                            wake_for_tech_verify = True
+                            wake_for_tech_verify_force = True
                         elif payload == "config_updated":
                             interval_sec = store.get_scan_interval(default_interval)
                             deadline = time.monotonic() + interval_sec
@@ -792,6 +922,16 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                             run_llm_judge_batch(store, force_run=True, drain_backlog=True)
                         except Exception as jexc:
                             log.warning("on-demand judge batch failed: %s", jexc)
+                        store.update_heartbeat(
+                            scan_interval_sec=interval_sec,
+                            next_scan_at=next_scan_dt,
+                            mode="idle",
+                        )
+                    if wake_for_tech_verify:
+                        try:
+                            run_tech_tag_verification(store, force_all=wake_for_tech_verify_force)
+                        except Exception as texc:
+                            log.warning("on-demand tech-tag LLM verification failed: %s", texc)
                         store.update_heartbeat(
                             scan_interval_sec=interval_sec,
                             next_scan_at=next_scan_dt,

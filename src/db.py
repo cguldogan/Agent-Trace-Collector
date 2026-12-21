@@ -10,7 +10,12 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import curation as _curation
-from .curation import JUDGE_SYSTEM, LEGACY_JUDGE_SYSTEM_V1
+from .curation import (
+    JUDGE_SYSTEM,
+    LEGACY_JUDGE_SYSTEM_V1,
+    TECH_VERIFY_VERSION,
+    normalize_llm_tech_list,
+)
 from .parsers import NormalizedSession
 from .privacy import (
     SessionPrivacyFirewall,
@@ -26,7 +31,7 @@ except ImportError:
 
 def _legacy_judge_prompts() -> Set[str]:
     prompts: Set[str] = set()
-    for attr in ("LEGACY_JUDGE_SYSTEM_V1", "LEGACY_JUDGE_SYSTEM_V2"):
+    for attr in ("LEGACY_JUDGE_SYSTEM_V1", "LEGACY_JUDGE_SYSTEM_V2", "LEGACY_JUDGE_SYSTEM_V3"):
         val = getattr(_curation, attr, "")
         if isinstance(val, str) and val.strip():
             prompts.add(val.strip())
@@ -112,34 +117,142 @@ def is_local_student_model(model_name: str) -> bool:
     return any(sub in low for sub in substrs)
 
 
+TECH_TAGS_ALGO_VERSION = 3
+
+_URL_STRIP_RE = re.compile(r"https?://[^\s\"'<>)\]]+", re.IGNORECASE)
+_TECH_NOISE_STRIP_RE = re.compile(
+    r"(?i)(?:"
+    r"homebrew-(?:core|cask)/[^\s\"']*|"
+    r"/(?:Casks|Formula)/[a-z0-9._-]+/[^\s\"']*\.rb\b|"
+    r"\b(?:Blender|Godot|Unity)\.app\b|"
+    r"['\"]blender:(?:connected|disconnected|needs-auth)['\"]|"
+    r"\.gitnexus/run\.cjs\b|"
+    r"\bAVAudio(?:EngineGraph|File)\.mm\b|"
+    r"\bbase/process/process_[a-z0-9_]+\.cc\b|"
+    r"\bmodules/enet/[a-z0-9_]+\.cpp\b|"
+    r"\b(?:llama|whisper)\.cpp\b"
+    r")"
+)
+_NEG_SCOPE_INSTRUCTION_RE = re.compile(
+    r"(?i)\b(?:do\s+not|don't|never|avoid)\s+(?:touch|edit|modify|change|update|run|execute|use)\b(?:[^\n.;]|\.[A-Za-z0-9_-]){1,180}"
+)
+_INLINE_PY_HELPER_RE = re.compile(
+    r"(?i)(?:^|[|;&\s\"'(])(?:/usr/bin/|/usr/local/bin/)?python3?(?:\s+-[IuBSW]+)*\s+(?:-c\b|-(?:\s+[\"']?\$?[^\s\"']+)?\s*<<)"
+)
+_INLINE_PY_ONELINER_STRIP_RE = re.compile(
+    r"(?i)(?:^|[|;&\s\"'(])(?:/usr/bin/|/usr/local/bin/)?python3?(?:\s+-[IuBSW]+)*\s+-c\s+(?:'[^']*'|\"[^\"]*\")"
+)
+_TMP_PY_RE = re.compile(r"(?i)(?:/private)?/tmp/[^\s\"']*\.py\b")
+
 _TECH_TAG_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    ("python", re.compile(r"(?i)(?:\.py\b|\bpyproject\.toml\b|\bpytest\b|\bpython3?\s+|\buv\s+(?:pip|run)\b|\bfastapi\b)")),
-    ("mlx", re.compile(r"(?i)(?:\bmlx\b|\bmlx[_-]lm\b|\bmlx[_-]vlm\b|\bcoreml\b)")),
-    ("pytorch", re.compile(r"(?i)(?:\bimport\s+torch\b|\btorch\.nn\b|\btransformers\b|\bvllm\b)")),
-    ("swift", re.compile(r"(?i)(?:\.swift\b|\bPackage\.swift\b|\.xcodeproj\b|\bxcodebuild\b|\bswift\s+(?:build|test|package)\b|\bswiftui\b)")),
-    ("android-kotlin", re.compile(r"(?i)(?:\.kts?\b|\bbuild\.gradle\b|\bgradlew\b|\bjetpack\s+compose\b|\bandroidmanifest\.xml\b)")),
-    ("java", re.compile(r"(?i)(?:\.java\b|\bpom\.xml\b|\bmvn\s+(?:test|package|compile)\b|\bspring\s*boot\b)")),
-    ("dotnet", re.compile(r"(?i)(?:\.(?:cs|csproj|sln|fs|razor)\b|\bdotnet\s+(?:build|test|run|restore)\b|\bxunit\b|\baspnet|\befcore\b)")),
-    ("react", re.compile(r"(?i)(?:\.tsx\b|\.jsx\b|\breact\b|\bnextjs\b|\bnext\.config)")),
-    ("typescript", re.compile(r"(?i)(?:\.tsx?\b|\btsconfig\.json\b|\btsc\b|\bvitest\b)")),
-    ("javascript", re.compile(r"(?i)(?:\.(?:mjs|cjs)\b|\bpackage\.json\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|install)\b|\bvite\b|\bplaywright\b)")),
-    ("web-html-css", re.compile(r"(?i)(?:\.(?:html|css|vue|svelte)\b|\btailwind)")),
-    ("rust", re.compile(r"(?i)(?:\.rs\b|\bCargo\.toml\b|\bcargo\s+(?:build|test|check|clippy)\b)")),
-    ("go", re.compile(r"(?i)(?:\bgo\.mod\b|\bgo\s+(?:build|test|run)\b|\.go\b)")),
-    ("cpp-c", re.compile(r"(?i)(?:\.(?:cpp|cc|cxx|hpp|mm)\b|\bCMakeLists\.txt\b|\bcmake\b)")),
-    ("godot", re.compile(r"(?i)(?:\.gd\b|\.tscn\b|\bproject\.godot\b|\bgodot\b)")),
-    ("blender-3d", re.compile(r"(?i)(?:\bmcp__blender\b|\bbpy\.|\bblender\b)")),
-    ("unity", re.compile(r"(?i)(?:\bUnityEngine\b|\.unity\b|\bMonoBehaviour\b)")),
-    ("flutter-dart", re.compile(r"(?i)(?:\.dart\b|\bpubspec\.yaml\b|\bflutter\s+(?:test|build|run)\b)")),
-    ("ruby", re.compile(r"(?i)(?:\.rb\b|\bGemfile\b|\bbundle\s+exec\b|\brspec\b)")),
-    ("php", re.compile(r"(?i)(?:\.php\b|\bcomposer\.json\b|\bphpunit\b|\blaravel\b)")),
-    ("elixir", re.compile(r"(?i)(?:\.exs?\b|\bmix\.exs\b|\bmix\s+test\b)")),
-    ("zig", re.compile(r"(?i)(?:\.zig\b|\bzig\s+(?:build|test)\b)")),
-    ("lua", re.compile(r"(?i)(?:\.lua\b|\bluajit\b)")),
-    ("shaders-gpu", re.compile(r"(?i)(?:\.(?:metal|wgsl|glsl|hlsl|cu)\b|\bnvcc\b)")),
-    ("terraform-iac", re.compile(r"(?i)(?:\.tf\b|\bterraform\s+(?:plan|apply|init)\b)")),
-    ("docker-devops", re.compile(r"(?i)(?:\bDockerfile\b|\bdocker[- ]compose\b|\.github/workflows\b|\bkubectl\b)")),
-    ("sql-db", re.compile(r"(?i)(?:\bpostgresql\b|\bpsycopg\b|\bsqlite3?\b|\.sql\b)")),
+    ("python", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.(?:py|pyi|ipynb)(?![A-Za-z0-9_.\-(/?])"
+        r"|\b(?:pyproject\.toml|requirements(?:-[a-z0-9_]+)?\.txt|Pipfile|uv\.lock|poetry\.lock|setup\.py)\b"
+        r"|\b(?:pytest|pyright|mypy|ruff|fastapi|uvicorn|pydantic|alembic)\b"
+        r"|\bpython3?\b|\bpip3?\s+install\b|\buv\s+(?:pip|run|sync|add|venv)\b)"
+    )),
+    ("mlx", re.compile(r"(?i)(?:\bmlx\b|\bmlx[_-]lm\b|\bmlx[_-]vlm\b|\bmflux\b|\bcoreml\b)")),
+    ("pytorch", re.compile(
+        r"(?i)(?:\bimport\s+torch\b|\bfrom\s+torch(?:\.[a-z0-9_]+)?\s+import\b"
+        r"|\btorch\.(?:nn|cuda|tensor|optim|autograd|compile|distributed|device|load|save|no_grad|inference_mode|backends)\b"
+        r"|\b(?:torchvision|torchaudio|torchrun|pytorch)\b"
+        r"|\b(?:from\s+transformers\s+import|import\s+transformers|import\s+vllm|vllm\s+serve)\b)"
+    )),
+    ("swift", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.swift(?![A-Za-z0-9_.\-(/?])"
+        r"|\bPackage\.swift\b|(?<=[A-Za-z0-9_/*-])\.(?:xcodeproj|xcworkspace)(?![A-Za-z0-9_.\-(?])"
+        r"|\bxcodebuild\b|\bxcrun\s+simctl\b|\bswift\s+(?:build|test|package|run)\b"
+        r"|\b(?:swiftui|uikit|appkit|avkit|swiftdata|widgetkit|storekit|realitykit|spritekit)\b)"
+    )),
+    ("android-kotlin", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.kts?(?![A-Za-z0-9_.\-(/?])"
+        r"|\bbuild\.gradle(?:\.kts)?\b|\bsettings\.gradle(?:\.kts)?\b|\bgradlew\b"
+        r"|\bjetpack\s+compose\b|\bandroidmanifest\.xml\b|\bandroidx\.)"
+    )),
+    ("java", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.java(?![A-Za-z0-9_.\-(/?])"
+        r"|\bpom\.xml\b|\bmvn\s+(?:test|package|compile|verify|install)\b|\bspring\s*boot\b)"
+    )),
+    ("dotnet", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.(?:cs|csproj|sln|slnx|fsproj|razor)(?![A-Za-z0-9_.\-(/?])"
+        r"|(?<=[A-Za-z0-9_-]{2})\.fs(?![A-Za-z0-9_.\-(/?])"
+        r"|\bDirectory\.Build\.props\b|\bdotnet\s+(?:build|test|run|restore|publish|ef|add|new|watch)\b"
+        r"|\b(?:xunit|nunit|mstest|efcore|aspnet|asp\.net|entityframeworkcore|mediatr|blazor)\b"
+        r"|(?<![A-Za-z0-9_./-])\.net\s+(?:\d+|core|sdk|framework|asp)\b)"
+    )),
+    ("react", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.[tj]sx(?![A-Za-z0-9_.\-(/?])"
+        r"|\b(?:nextjs|next\.js|next\.config|react-dom|react-router|react-native|create-react-app)\b"
+        r"|@vitejs/plugin-react\b|from\s+['\"]react['\"]|\buse(?:State|Effect|Memo|Callback|Ref|Context)\s*\("
+        r"|(?<!\bcan\s)(?<!\bcould\s)(?<!\bshould\s)(?<!\bwould\s)(?<!\bcannot\s)(?<!\bpost,\s)(?<!\be\.g\.,\s)(?<!\be\.g\.\s)"
+        r"\breact(?![\s,]+(?:to|when|if|on|upon|with|well|badly|properly|gracefully|quickly|immediately|accordingly|differently|inspect|or\s+change)\b)\b)"
+    )),
+    ("typescript", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.tsx?(?![A-Za-z0-9_.\-(/?])"
+        r"|\btsconfig(?:\.[a-z0-9_-]+)?\.json\b|\btsc\b|\bvitest\b|\btypescript\b)"
+    )),
+    ("javascript", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.(?:mjs|cjs)(?![A-Za-z0-9_.\-(/?])"
+        r"|\bpackage\.json\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|install|build|exec|create|ci)\b"
+        r"|\bnode\s+(?:--test\b|[A-Za-z0-9_./-]+\.m?c?js\b)"
+        r"|\bvite(?:\.config)?\b|\bplaywright\s+test\b|\beslint\.config\b)"
+    )),
+    ("web-html-css", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.(?:html|css|scss|vue|svelte)(?![A-Za-z0-9_.\-(/?])|\btailwind(?:css|\.config)?\b)"
+    )),
+    ("rust", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.rs(?![A-Za-z0-9_.\-(/?])"
+        r"|\bCargo\.(?:toml|lock)\b|\bcargo\s+(?:build|test|check|clippy|run|bench)\b|\brustc\b)"
+    )),
+    ("go", re.compile(
+        r"(?i)(?:\bgo\.(?:mod|sum)\b|(?<!no-)(?<!no\s)\bgo\s+(?:build|test|run|mod|vet|generate)\b"
+        r"|(?<=[A-Za-z0-9_/*-])\.go(?![A-Za-z0-9_.\-(/?])|\bgolang\b)"
+    )),
+    ("cpp-c", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.(?:cpp|cxx|hpp|hxx)(?![A-Za-z0-9_.\-(/?])"
+        r"|(?<=[A-Za-z0-9_-]{2})\.(?:cc|mm)(?![A-Za-z0-9_.\-(/?])"
+        r"|#include\s*[<\"][A-Za-z0-9_./-]+\.h[>\"]"
+        r"|\bCMakeLists\.txt\b|\bcmake\s+(?:-[A-Za-z]|--build|\.\.)|\b(?:clang\+\+|g\+\+)\b)"
+    )),
+    ("godot", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.(?:gd|tscn|tres)(?![A-Za-z0-9_.\-(/?])|\bproject\.godot\b|\bgdscript\b|\bgodot\b)"
+    )),
+    ("blender-3d", re.compile(
+        r"(?i)(?:\bmcp__blender\w*\b|\bbpy\.[a-z_]+|(?<=[A-Za-z0-9_/*-])\.blend(?![A-Za-z0-9_.\-(/?])|\bblender\b)"
+    )),
+    ("unity", re.compile(
+        r"(?i)(?:\bUnityEngine\b|(?<=[A-Za-z0-9_/*-])\.unity(?![A-Za-z0-9_.\-(/?])|\bMonoBehaviour\b)"
+    )),
+    ("flutter-dart", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.dart(?![A-Za-z0-9_.\-(/?])|\bpubspec\.yaml\b|\bflutter\s+(?:test|build|run|pub)\b)"
+    )),
+    ("ruby", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.rb(?![A-Za-z0-9_.\-(/?])|\bGemfile(?:\.lock)?\b|\bbundle\s+exec\b|\brspec\b)"
+    )),
+    ("php", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.php(?![A-Za-z0-9_.\-(/?])|\bcomposer\.json\b|\bphpunit\b|\blaravel\b|<\?php\b)"
+    )),
+    ("elixir", re.compile(
+        r"(?:(?<=[a-z0-9_-]{2})\.exs(?![A-Za-z0-9_.\-(/?])|/[a-z0-9_-]+\.ex(?![A-Za-z0-9_.\-(/?])|(?i:\bmix\.exs\b|\bmix\s+(?:test|compile|deps|phx)\b))"
+    )),
+    ("zig", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.zig(?![A-Za-z0-9_.\-(/?])|\bbuild\.zig\b|\bzig\s+(?:build|test|cc)\b)"
+    )),
+    ("lua", re.compile(
+        r"(?i)(?:(?<!context)(?<!\.block)(?<=[A-Za-z0-9_-]{2})\.lua(?![A-Za-z0-9_.\-(/?])|\bluajit\b)"
+    )),
+    ("shaders-gpu", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.(?:metal|wgsl|glsl|hlsl|cu|cuh)(?![A-Za-z0-9_.\-(/?])|\bnvcc\b)"
+    )),
+    ("terraform-iac", re.compile(
+        r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.(?:tf|tfvars)(?![A-Za-z0-9_.\-(/?])|\bterraform\s+(?:plan|apply|init|validate|destroy)\b)"
+    )),
+    ("docker-devops", re.compile(
+        r"(?i)(?:\bDockerfile(?:\.[a-z0-9_-]+)?\b|\bdocker[- ]compose(?:\.[a-z0-9_-]+)?\b|\bdocker\s+(?:build|compose)\b|\.github/workflows\b|\bkubectl\b)"
+    )),
+    ("sql-db", re.compile(
+        r"(?i)(?:\b(?:postgresql|psycopg2?|psycopg_pool|sqlite3?|npgsql|sqlalchemy)\b|(?<=[A-Za-z0-9_/*-])\.sql(?![A-Za-z0-9_.\-(/?]))"
+    )),
 )
 
 _DYNAMIC_EXT_TO_TAG: Dict[str, str] = {
@@ -156,7 +269,461 @@ _DYNAMIC_EXT_TO_TAG: Dict[str, str] = {
     "ocaml": "ocaml",
     "ml": "ocaml",
 }
-_TOOL_PATH_EXT_RE = re.compile(r"\.([a-zA-Z][a-zA-Z0-9]{0,9})(?:[\"'\s,}]|$)")
+
+_DYNAMIC_TAG_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("scala", re.compile(r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.scala(?![A-Za-z0-9_.\-(/?])|\bbuild\.sbt\b|\bscala\b)")),
+    ("clojure", re.compile(r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.cljc?s?(?![A-Za-z0-9_.\-(/?])|\bdeps\.edn\b|\bproject\.clj\b)")),
+    ("haskell", re.compile(r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.hs(?![A-Za-z0-9_.\-(/?])|\bcabal\s+(?:build|test)\b|\bstack\.yaml\b)")),
+    ("julia", re.compile(r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.jl(?![A-Za-z0-9_.\-(/?]))")),
+    ("solidity", re.compile(r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.sol(?![A-Za-z0-9_.\-(/?])|\bforge\s+(?:build|test)\b|\bhardhat\b)")),
+    ("astro", re.compile(r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.astro(?![A-Za-z0-9_.\-(/?])|\bastro\.config\b)")),
+    ("svelte", re.compile(r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.svelte(?![A-Za-z0-9_.\-(/?])|\bsvelte\.config\b|\bsveltekit\b)")),
+    ("vue", re.compile(r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.vue(?![A-Za-z0-9_.\-(/?])|\bvue\.config\b|\bnuxt\.config\b)")),
+    ("r-lang", re.compile(r"(?:(?i:\bRscript\b|\blibrary\s*\(\s*(?:ggplot2|dplyr|tidyverse|shiny)\s*\))|(?<=[A-Za-z0-9_-]{2})\.(?:R|Rmd)(?![A-Za-z0-9_.\-(/?]))")),
+    ("nim", re.compile(r"(?i)(?:(?<=[A-Za-z0-9_/*-])\.nim(?![A-Za-z0-9_.\-(/?])|\bnim\s+(?:c|compile|test)\b)")),
+    ("ocaml", re.compile(r"(?i)(?:(?<=[A-Za-z0-9_-]{2})\.mli?(?![A-Za-z0-9_.\-(/?])|\bdune\s+(?:build|runtest)\b)")),
+)
+_ALL_TECH_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = _TECH_TAG_PATTERNS + _DYNAMIC_TAG_PATTERNS
+
+_TECH_TAG_FAMILY: Dict[str, str] = {
+    "python": "py", "mlx": "py", "pytorch": "py",
+    "swift": "swift",
+    "android-kotlin": "jvm", "java": "jvm", "scala": "jvm", "clojure": "jvm",
+    "dotnet": "dotnet",
+    "react": "web", "typescript": "web", "javascript": "web", "web-html-css": "web", "vue": "web", "svelte": "web", "astro": "web",
+    "rust": "rust", "go": "go", "cpp-c": "cpp", "shaders-gpu": "cpp",
+    "godot": "gamedev", "blender-3d": "gamedev", "unity": "unity", "flutter-dart": "dart",
+    "ruby": "ruby", "php": "php", "elixir": "elixir", "zig": "zig", "lua": "lua",
+    "haskell": "fp", "ocaml": "fp", "r-lang": "sci", "julia": "sci", "solidity": "web3", "nim": "nim",
+}
+
+_DIRECT_PATH_EXT_TAGS: Dict[str, Tuple[str, ...]] = {
+    "py": ("python",), "pyi": ("python",), "ipynb": ("python",),
+    "swift": ("swift",),
+    "kt": ("android-kotlin",), "kts": ("android-kotlin",),
+    "java": ("java",),
+    "cs": ("dotnet",), "csproj": ("dotnet",), "sln": ("dotnet",), "slnx": ("dotnet",), "fs": ("dotnet",), "fsproj": ("dotnet",), "razor": ("dotnet",),
+    "tsx": ("react", "typescript"), "jsx": ("react", "javascript"),
+    "ts": ("typescript",), "mts": ("typescript",), "cts": ("typescript",),
+    "js": ("javascript",), "mjs": ("javascript",), "cjs": ("javascript",),
+    "html": ("web-html-css",), "htm": ("web-html-css",), "css": ("web-html-css",), "scss": ("web-html-css",),
+    "vue": ("web-html-css", "vue"), "svelte": ("web-html-css", "svelte"), "astro": ("astro",),
+    "rs": ("rust",),
+    "go": ("go",),
+    "c": ("cpp-c",), "h": ("cpp-c",), "cpp": ("cpp-c",), "cc": ("cpp-c",), "cxx": ("cpp-c",), "hpp": ("cpp-c",), "hh": ("cpp-c",), "mm": ("cpp-c",),
+    "gd": ("godot",), "tscn": ("godot",), "tres": ("godot",),
+    "blend": ("blender-3d",),
+    "unity": ("unity",),
+    "dart": ("flutter-dart",),
+    "rb": ("ruby",),
+    "php": ("php",),
+    "ex": ("elixir",), "exs": ("elixir",),
+    "zig": ("zig",),
+    "lua": ("lua",),
+    "metal": ("shaders-gpu",), "wgsl": ("shaders-gpu",), "glsl": ("shaders-gpu",), "hlsl": ("shaders-gpu",), "cu": ("shaders-gpu",), "cuh": ("shaders-gpu",),
+    "tf": ("terraform-iac",), "tfvars": ("terraform-iac",),
+    "sql": ("sql-db",),
+    "scala": ("scala",), "clj": ("clojure",), "cljs": ("clojure",), "hs": ("haskell",),
+    "jl": ("julia",), "sol": ("solidity",), "r": ("r-lang",), "rmd": ("r-lang",),
+    "nim": ("nim",), "ml": ("ocaml",), "mli": ("ocaml",),
+}
+
+_DIRECT_BASENAME_TAGS: Dict[str, Tuple[str, ...]] = {
+    "pyproject.toml": ("python",), "requirements.txt": ("python",), "pipfile": ("python",), "uv.lock": ("python",), "poetry.lock": ("python",),
+    "package.swift": ("swift",),
+    "build.gradle": ("android-kotlin",), "build.gradle.kts": ("android-kotlin",), "androidmanifest.xml": ("android-kotlin",),
+    "pom.xml": ("java",),
+    "directory.build.props": ("dotnet",), "global.json": ("dotnet",),
+    "package.json": ("javascript",), "tsconfig.json": ("typescript",),
+    "next.config.js": ("react", "javascript"), "next.config.mjs": ("react", "javascript"), "next.config.ts": ("react", "typescript"),
+    "cargo.toml": ("rust",),
+    "go.mod": ("go",), "go.sum": ("go",),
+    "cmakelists.txt": ("cpp-c",),
+    "project.godot": ("godot",),
+    "pubspec.yaml": ("flutter-dart",),
+    "gemfile": ("ruby",),
+    "composer.json": ("php",),
+    "mix.exs": ("elixir",),
+    "build.zig": ("zig",),
+    "dockerfile": ("docker-devops",), "docker-compose.yml": ("docker-devops",), "docker-compose.yaml": ("docker-devops",),
+    "compose.yml": ("docker-devops",), "compose.yaml": ("docker-devops",),
+}
+
+_CODE_FENCE_LANG_RE = re.compile(r"```([a-zA-Z0-9_+#-]+)\s*\n")
+_FENCE_LANG_TO_TAGS: Dict[str, Tuple[str, ...]] = {
+    "python": ("python",), "py": ("python",),
+    "swift": ("swift",),
+    "kotlin": ("android-kotlin",), "kt": ("android-kotlin",),
+    "java": ("java",),
+    "csharp": ("dotnet",), "cs": ("dotnet",), "c#": ("dotnet",), "fsharp": ("dotnet",), "razor": ("dotnet",),
+    "tsx": ("react", "typescript"), "jsx": ("react", "javascript"),
+    "typescript": ("typescript",), "ts": ("typescript",),
+    "javascript": ("javascript",), "js": ("javascript",),
+    "html": ("web-html-css",), "css": ("web-html-css",), "scss": ("web-html-css",),
+    "vue": ("web-html-css", "vue"), "svelte": ("web-html-css", "svelte"),
+    "rust": ("rust",), "rs": ("rust",),
+    "go": ("go",), "golang": ("go",),
+    "cpp": ("cpp-c",), "c++": ("cpp-c",), "c": ("cpp-c",), "objc": ("cpp-c",),
+    "gdscript": ("godot",), "gd": ("godot",),
+    "dart": ("flutter-dart",),
+    "ruby": ("ruby",), "rb": ("ruby",),
+    "php": ("php",),
+    "elixir": ("elixir",), "ex": ("elixir",),
+    "zig": ("zig",),
+    "lua": ("lua",),
+    "wgsl": ("shaders-gpu",), "glsl": ("shaders-gpu",), "hlsl": ("shaders-gpu",), "metal": ("shaders-gpu",), "cuda": ("shaders-gpu",),
+    "hcl": ("terraform-iac",), "terraform": ("terraform-iac",), "tf": ("terraform-iac",),
+    "dockerfile": ("docker-devops",),
+    "sql": ("sql-db",), "postgresql": ("sql-db",), "pgsql": ("sql-db",), "sqlite": ("sql-db",),
+    "scala": ("scala",), "clojure": ("clojure",), "haskell": ("haskell",), "julia": ("julia",),
+    "solidity": ("solidity",), "r": ("r-lang",), "nim": ("nim",), "ocaml": ("ocaml",),
+}
+
+_TECH_FILE_TOOLS = frozenset({
+    "read", "read_file", "view", "view_file", "cat",
+    "edit", "edit_file", "multiedit", "str_replace", "str_replace_editor", "replace_string",
+    "write", "write_file", "create", "create_file", "notebookedit", "apply_patch", "patch",
+})
+_TECH_READ_ONLY_FILE_TOOLS = frozenset({"read", "read_file", "view", "view_file", "cat"})
+_TECH_SEARCH_TOOLS = frozenset({
+    "grep", "rg", "grep_search", "ripgrep", "search_files", "glob", "find_by_name", "list_files", "ls", "list_dir",
+})
+_TECH_SHELL_TOOLS = frozenset({
+    "bash", "run_command", "exec_command", "exec", "shell", "shell_command", "local_shell", "terminal",
+})
+_TECH_PATH_ARG_KEYS = ("path", "file_path", "filePath", "Path", "TargetFile", "AbsolutePath", "file", "filename", "notebook_path")
+_FAST_JSON_PATH_RE = re.compile(
+    r'"(?:path|file_path|filePath|Path|TargetFile|AbsolutePath|file|filename|notebook_path)"\s*:\s*"([^"\\]{1,300})"'
+)
+_APPLY_PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$", re.MULTILINE)
+_SEARCH_SHELL_CMD_RE = re.compile(r"\b(?:rg|ripgrep|find|fd|grep)\b[^\n]{0,240}(?:\s-g\s|--glob|--include|-name\s)")
+_FAST_DOT_EXT_RE = re.compile(
+    r"\.(py|pyi|ipynb|swift|kts?|java|cs|csproj|slnx?|fs|fsproj|razor|tsx?|jsx|mjs|cjs|js|html?|s?css|vue|svelte|astro|rs|go|cpp|cc|cxx|hpp|hh|mm|c|h|gd|tscn|tres|blend|unity|dart|rb|php|exs?|zig|lua|metal|wgsl|glsl|hlsl|cuh?|tf|tfvars|sql|scala|cljs?|hs|jl|sol|rmd|R|nim|mli?)(?![A-Za-z0-9_.\-(/?])",
+    re.IGNORECASE,
+)
+
+
+def _clip_at_boundary(text: str, limit: int = 2400) -> str:
+    """Clip long blocks on whitespace/newline boundaries so mid-identifier truncation
+    (e.g. `Microsoft.Extensions` -> `Microsoft.Ex`) never creates phantom file extensions."""
+    if not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    window = text[: limit + 120]
+    cut = window.rfind("\n", limit // 2, limit)
+    if cut == -1:
+        cut = window.rfind(" ", limit // 2, limit)
+    return window[: cut if cut != -1 else limit]
+
+
+def _sanitize_tech_blob(blob: str) -> str:
+    if not blob:
+        return ""
+    if "http" in blob or "HTTP" in blob:
+        blob = _URL_STRIP_RE.sub(" ", blob)
+    return _TECH_NOISE_STRIP_RE.sub(" ", blob)
+
+
+def _is_scratch_or_system_path(p: str) -> bool:
+    low = p.strip().replace("\\", "/").lower()
+    if not low:
+        return True
+    if low.startswith(("/tmp/", "/private/tmp/", "/var/folders/", "/opt/homebrew/", "/usr/local/homebrew/", "/applications/")):
+        return True
+    if "/node_modules/" in low or "/.gitnexus/" in low or "homebrew-cask/" in low or "homebrew-core/" in low:
+        return True
+    return False
+
+
+def _tags_from_direct_file_path(raw_path: str) -> Tuple[List[str], bool]:
+    p = raw_path.strip().strip("\"'`").replace("\\", "/")
+    if not p or "*" in p or "?" in p or "{" in p:
+        return [], False
+    is_scratch = _is_scratch_or_system_path(p)
+    base = p.rsplit("/", 1)[-1]
+    base_low = base.lower()
+    out: List[str] = []
+    if base_low in _DIRECT_BASENAME_TAGS:
+        out.extend(_DIRECT_BASENAME_TAGS[base_low])
+    if ".github/workflows/" in p.lower():
+        out.append("docker-devops")
+    if "." in base:
+        ext = base.rsplit(".", 1)[-1]
+        ext_low = ext.lower()
+        if ext_low == "r":
+            if ext == "R" and len(base) >= 4:
+                out.append("r-lang")
+        elif ext_low in _DIRECT_PATH_EXT_TAGS:
+            out.extend(_DIRECT_PATH_EXT_TAGS[ext_low])
+    return out, is_scratch
+
+
+def _strip_inline_python_helpers(cmd_text: str) -> str:
+    """Remove ephemeral `python3 -c '...'` and `python3 - <<'EOF' ... EOF` bash helper blocks
+    so JSON/regex one-liners do not masquerade as primary Python project development."""
+    cleaned = _INLINE_PY_ONELINER_STRIP_RE.sub(" ", cmd_text)
+    if "<<" in cleaned and "python" in cleaned.lower():
+        kept_lines: List[str] = []
+        delim: Optional[str] = None
+        for ln in cleaned.splitlines():
+            if delim is not None:
+                if ln.strip() == delim:
+                    delim = None
+                continue
+            hm = re.search(r"(?i)\bpython3?\b[^\n]*<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", ln)
+            if hm:
+                delim = hm.group(1)
+                prefix = re.split(r"(?i)\bpython3?\b", ln, maxsplit=1)[0]
+                if prefix.strip():
+                    kept_lines.append(prefix)
+                continue
+            kept_lines.append(ln)
+        cleaned = "\n".join(kept_lines)
+    return _TMP_PY_RE.sub(" ", _INLINE_PY_HELPER_RE.sub(" ", cleaned))
+
+
+def _filter_non_polyglot_chunks(
+    chunks: Sequence[str],
+    candidate_patterns: Sequence[Tuple[str, re.Pattern[str]]],
+    max_families: int = 5,
+) -> str:
+    kept: List[str] = []
+    for ch in chunks:
+        s = _sanitize_tech_blob(ch)
+        fams = {_TECH_TAG_FAMILY[t] for t, rx in candidate_patterns if t in _TECH_TAG_FAMILY and rx.search(s)}
+        if len(fams) < max_families:
+            kept.append(s)
+    return "\n".join(kept)
+
+
+def _has_at_least_two_matches(rx: re.Pattern[str], text: str) -> bool:
+    it = rx.finditer(text)
+    first = next(it, None)
+    if first is None:
+        return False
+    return next(it, None) is not None
+
+
+_INLINE_NODE_HELPER_RE = re.compile(
+    r"(?i)(?:^|[|;&\s\"'(])node\s+(?:-[ec]|--eval|--check)\b(?:\s+(?:'[^']*'|\"[^\"]*\"))?"
+)
+_INLINE_OTHER_HELPER_RE = re.compile(
+    r"(?i)(?:^|[|;&\s\"'(])(?:ruby\s+-e|php\s+-r)\b(?:\s+(?:'[^']*'|\"[^\"]*\"))?"
+)
+_SILENCED_FILE_PROBE_RE = re.compile(
+    r"(?i)\b(?:cat|ls|head|tail|stat|file|test|\[)\b[^;&|\n]{0,200}2>\s*/dev/null"
+)
+_SHELL_REDIRECT_WRITE_RE = re.compile(
+    r"(?:cat|tee)\s+(?:<<[-']?\w+['\"]?\s*)?>+\s*['\"]?([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,10})['\"]?"
+)
+_TOOL_FILE_ERROR_RE = re.compile(
+    r"(?i)(?:no such file or directory|\benoent\b|file not found|does not exist|cannot stat|cannot access|not a directory)"
+)
+_ACTIVE_BUILD_EXEC_RE = re.compile(
+    r"(?i)\b(?:"
+    r"pytest|pyright|mypy|ruff|uv\s+(?:run|sync|pip|add|venv)|pip3?\s+install|python3?\s+(?:-m\s+\w+|[A-Za-z0-9_./-]+\.py)\b|"
+    r"dotnet\s+(?:build|test|run|restore|publish|ef|add|new|watch)|"
+    r"cargo\s+(?:build|test|check|clippy|run|bench)|rustc\b|"
+    r"(?<!no-)(?<!no\s)go\s+(?:build|test|run|mod|vet|generate)|"
+    r"(?:npm|pnpm|yarn|bun)\s+(?:run|test|install|build|exec|create|ci)|"
+    r"node\s+(?:--test\b|[A-Za-z0-9_./-]+\.m?c?js\b)|tsc\b|vitest\b|jest\b|playwright\s+test|vite\s+(?:build|dev)|"
+    r"xcodebuild\b|xcrun\s+simctl|swift\s+(?:build|test|package|run)|"
+    r"(?:\./)?gradlew?\b|mvn\s+(?:test|package|compile|verify|install)|"
+    r"cmake\b|clang\+\+|g\+\+|gcc\b|nvcc\b|"
+    r"godot\b|blender\b|flutter\s+(?:test|build|run|pub)|"
+    r"bundle\s+exec|rspec\b|phpunit\b|artisan\b|mix\s+(?:test|compile|deps|phx)|"
+    r"zig\s+(?:build|test|cc)|terraform\s+(?:plan|apply|init|validate|destroy)|"
+    r"docker(?:\s+compose|-compose|\s+build)|kubectl\b"
+    r")"
+)
+
+
+def _collect_failed_tool_call_ids(messages: Sequence[Dict[str, Any]]) -> Set[str]:
+    failed: Set[str] = set()
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") != "tool":
+            continue
+        cid = str(m.get("tool_call_id") or "").strip()
+        if not cid:
+            continue
+        if m.get("is_error") is True:
+            failed.add(cid)
+            continue
+        head = str(m.get("content") or "")[:360]
+        if head and _TOOL_FILE_ERROR_RE.search(head):
+            failed.add(cid)
+    return failed
+
+
+def _normalize_evidence_path(raw_path: str) -> str:
+    p = raw_path.strip().strip("\"'`").replace("\\", "/")
+    while p.startswith("/workspace/project/"):
+        p = p[len("/workspace/project/") :]
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def extract_tech_evidence(
+    messages: Sequence[Dict[str, Any]],
+    *,
+    project: str = "",
+    title: str = "",
+    cwd: str = "",
+    topic: str = "",
+) -> Dict[str, Any]:
+    """Extract 100%-turn structured tech-stack evidence across mutated files, succeeded reads,
+    failed/silenced probes, active build/test commands, and assistant code fences."""
+    msg_list = list(messages or ())
+    failed_ids = _collect_failed_tool_call_ids(msg_list)
+
+    edited_files: List[str] = []
+    seen_edited: Set[str] = set()
+    read_files: List[str] = []
+    seen_read: Set[str] = set()
+    failed_probes: List[str] = []
+    seen_failed: Set[str] = set()
+    build_cmds: List[str] = []
+    seen_cmds: Set[str] = set()
+    code_fences: List[str] = []
+    seen_fences: Set[str] = set()
+
+    for m in msg_list:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        if role == "assistant":
+            c = m.get("content")
+            if isinstance(c, str) and "```" in c:
+                for fm in _CODE_FENCE_LANG_RE.finditer(c[:6000]):
+                    fl = fm.group(1).lower()
+                    if fl in _FENCE_LANG_TO_TAGS and fl not in seen_fences:
+                        seen_fences.add(fl)
+                        code_fences.append(fl)
+
+        tcs = m.get("tool_calls")
+        if not isinstance(tcs, list):
+            continue
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            cid = str(tc.get("id") or "").strip()
+            is_failed = bool(cid and cid in failed_ids)
+            fn = (tc.get("function") if isinstance(tc.get("function"), dict) else None) or {}
+            tname_low = str(fn.get("name") or "").strip().lower()
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, dict):
+                args_obj: Optional[Dict[str, Any]] = raw_args
+                args_head = json.dumps(raw_args, ensure_ascii=False)[:2400]
+            elif isinstance(raw_args, str):
+                args_obj = None
+                args_head = raw_args[:2400]
+            else:
+                args_obj = None
+                args_head = ""
+
+            if tname_low in _TECH_FILE_TOOLS:
+                paths: List[str] = []
+                if args_obj is not None:
+                    for pk in _TECH_PATH_ARG_KEYS:
+                        pv = args_obj.get(pk)
+                        if isinstance(pv, str) and pv:
+                            paths.append(pv)
+                elif args_head:
+                    for pm in _FAST_JSON_PATH_RE.finditer(args_head[:1000]):
+                        paths.append(pm.group(1))
+                if tname_low in ("apply_patch", "patch") and args_head:
+                    paths.extend(_APPLY_PATCH_FILE_RE.findall(args_head.replace("\\n", "\n")))
+
+                is_read_only = tname_low in _TECH_READ_ONLY_FILE_TOOLS
+                for p_raw in paths:
+                    np = _normalize_evidence_path(p_raw)
+                    if not np or _is_scratch_or_system_path(p_raw):
+                        continue
+                    if is_failed:
+                        if np not in seen_failed and len(failed_probes) < 12:
+                            seen_failed.add(np)
+                            failed_probes.append(np)
+                    elif is_read_only:
+                        if np not in seen_read and len(read_files) < 28:
+                            seen_read.add(np)
+                            read_files.append(np)
+                    else:
+                        if np not in seen_edited and len(edited_files) < 36:
+                            seen_edited.add(np)
+                            edited_files.append(np)
+
+            elif tname_low in _TECH_SHELL_TOOLS and args_head:
+                unesc = args_head.replace("\\n", "\n").replace('\\"', '"')
+                if "*** Begin Patch" in unesc:
+                    for pf in _APPLY_PATCH_FILE_RE.findall(unesc):
+                        np = _normalize_evidence_path(pf)
+                        if np and not _is_scratch_or_system_path(pf) and np not in seen_edited and len(edited_files) < 36:
+                            seen_edited.add(np)
+                            edited_files.append(np)
+                for wf in _SHELL_REDIRECT_WRITE_RE.findall(unesc):
+                    np = _normalize_evidence_path(wf)
+                    if np and not _is_scratch_or_system_path(wf) and np not in seen_edited and len(edited_files) < 36:
+                        seen_edited.add(np)
+                        edited_files.append(np)
+                for sp_m in _SILENCED_FILE_PROBE_RE.finditer(unesc):
+                    probe_snip = sp_m.group(0).strip()[:90]
+                    if probe_snip not in seen_failed and len(failed_probes) < 12:
+                        seen_failed.add(probe_snip)
+                        failed_probes.append(probe_snip)
+                stripped_cmd = _INLINE_OTHER_HELPER_RE.sub(
+                    " ", _INLINE_NODE_HELPER_RE.sub(" ", _strip_inline_python_helpers(unesc))
+                )
+                stripped_cmd = _SILENCED_FILE_PROBE_RE.sub(" ", stripped_cmd)
+                if not is_failed and _ACTIVE_BUILD_EXEC_RE.search(stripped_cmd):
+                    first_line = next((ln.strip() for ln in stripped_cmd.splitlines() if ln.strip()), "")[:130]
+                    if first_line and first_line not in seen_cmds and len(build_cmds) < 16:
+                        seen_cmds.add(first_line)
+                        build_cmds.append(first_line)
+
+    cand_tags = detect_tech_tags(msg_list, project=project, title=title, cwd=cwd, topic=topic)
+    return {
+        "edited_files": edited_files,
+        "read_files": [rf for rf in read_files if rf not in seen_edited],
+        "failed_probes": failed_probes,
+        "build_test_cmds": build_cmds,
+        "code_fences": code_fences,
+        "candidate_tags": cand_tags,
+    }
+
+
+def format_tech_evidence_header(
+    ev: Dict[str, Any],
+    *,
+    project: str = "",
+    cwd: str = "",
+    title: str = "",
+) -> str:
+    lines: List[str] = ["STRUCTURED TECH EVIDENCE (FULL TRAJECTORY):"]
+    if project or cwd or title:
+        lines.append(f"- Project: {project or '(none)'} | CWD: {cwd or '(none)'} | Title: {(title or '')[:100]}")
+    lines.append(
+        "- Files Edited/Written: "
+        + (", ".join(ev.get("edited_files") or []) if ev.get("edited_files") else "(NONE — zero files edited/created)")
+    )
+    lines.append(
+        "- Files Read (succeeded): "
+        + (", ".join((ev.get("read_files") or [])[:20]) if ev.get("read_files") else "(none)")
+    )
+    if ev.get("failed_probes"):
+        lines.append("- Failed/Silenced File Probes (IGNORE for tagging): " + ", ".join(ev["failed_probes"][:8]))
+    lines.append(
+        "- Active Build/Test/Exec Commands: "
+        + (" ; ".join((ev.get("build_test_cmds") or [])[:10]) if ev.get("build_test_cmds") else "(none)")
+    )
+    if ev.get("code_fences"):
+        lines.append("- Assistant Code Fences: " + ", ".join(ev["code_fences"]))
+    lines.append(
+        "- Heuristic Candidate Tags: "
+        + (", ".join(ev.get("candidate_tags") or []) if ev.get("candidate_tags") else "(none)")
+    )
+    return "\n".join(lines)
 
 
 def detect_tech_tags(
@@ -167,38 +734,357 @@ def detect_tech_tags(
     cwd: str = "",
     topic: str = "",
 ) -> List[str]:
-    """Open-ended, stack-agnostic detector that tags trajectories across any programming language,
-    framework, or file extension observed in metadata and tool calls."""
-    chunks: List[str] = [str(project or ""), str(title or ""), str(cwd or ""), str(topic or "")]
-    dyn_tags: Set[str] = set()
-    for m in (messages or ())[:120]:
+    """Evidence-weighted, outcome-correlated tech stack detector (v3).
+    Correlates `tool_call_id` error/ENOENT outcomes, distinguishes file mutations vs. single-file reads,
+    routes passive shell probes (`cat ... 2>/dev/null`, `ls`, `head`, `test -f`) to weak weight,
+    and strips ephemeral `python3 -c`, `node -e`, `ruby -e`, and `php -r` shell one-liners."""
+    from collections import defaultdict
+
+    THRESHOLD = 3.0
+    base_scores: Dict[str, float] = defaultdict(float)
+    read_only_tag_hits: Dict[str, Set[str]] = defaultdict(set)
+    has_any_file_mutation = False
+    saw_inline_py = False
+    saw_inline_node = False
+
+    strong_chunks: List[str] = []
+    strong_chars = 0
+    edit_chunks: List[str] = []
+    edit_chars = 0
+    user_chunks: List[str] = []
+    user_chars = 0
+    asst_chunks: List[str] = []
+    asst_chars = 0
+    weak_chunks: List[str] = []
+    weak_chars = 0
+    tool_out_chunks: List[str] = []
+    tool_out_chars = 0
+
+    meta_raw = "\n".join(str(x) for x in (project, title, cwd, topic) if x)
+    if meta_raw:
+        mc = _clip_at_boundary(meta_raw, 2000)
+        strong_chunks.append(mc)
+        strong_chars += len(mc)
+        proj_low = f"{project or ''} {cwd or ''}".lower()
+        if "flutter" not in proj_low and "react-native" not in proj_low and "godot" not in proj_low:
+            if re.search(r"(?:^|[-_/\s])ios(?:[-_/\s]|$)", proj_low):
+                base_scores["swift"] += 3.0
+            if re.search(r"(?:^|[-_/\s])android(?:[-_/\s]|$)", proj_low):
+                base_scores["android-kotlin"] += 3.0
+
+    msg_list = list(messages or ())
+    failed_tool_ids = _collect_failed_tool_call_ids(msg_list)
+    n_msgs = len(msg_list)
+    prose_set: Set[int] = set(range(min(n_msgs, 120)))
+    if n_msgs > 120:
+        prose_set.update(range(max(120, n_msgs - 30), n_msgs))
+    tc_set: Optional[Set[int]] = None
+    if n_msgs > 400:
+        tc_set = set(range(280)) | set(range(n_msgs - 120, n_msgs))
+
+    for idx, m in enumerate(msg_list):
         if not isinstance(m, dict):
             continue
-        c = m.get("content")
-        if isinstance(c, str) and c:
-            chunks.append(c[:1800])
-        tcs = m.get("tool_calls")
-        if isinstance(tcs, list):
-            for tc in tcs:
-                fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
-                args = fn.get("arguments")
-                if isinstance(args, str) and args:
-                    snip = args[:1000]
-                    chunks.append(snip)
-                    for ext_m in _TOOL_PATH_EXT_RE.finditer(snip):
-                        mapped = _DYNAMIC_EXT_TO_TAG.get(ext_m.group(1).lower())
-                        if mapped:
-                            dyn_tags.add(mapped)
-    blob = "\n".join(x for x in chunks if x)
-    found: List[str] = []
-    if blob:
-        for tag, rx in _TECH_TAG_PATTERNS:
-            if rx.search(blob):
-                found.append(tag)
-    for dt in sorted(dyn_tags):
-        if dt not in found:
-            found.append(dt)
-    return found
+        role = str(m.get("role") or "")
+        if role == "system":
+            continue
+
+        if tc_set is None or idx in tc_set:
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    cid = str(tc.get("id") or "").strip()
+                    call_failed = bool(cid and cid in failed_tool_ids)
+                    fn = (tc.get("function") if isinstance(tc.get("function"), dict) else None) or {}
+                    tname_low = str(fn.get("name") or "").strip().lower()
+                    raw_args = fn.get("arguments")
+                    if tname_low.startswith("mcp__blender") and not call_failed:
+                        base_scores["blender-3d"] += 4.0
+
+                    if isinstance(raw_args, dict):
+                        args_obj: Optional[Dict[str, Any]] = raw_args
+                        args_head = json.dumps(raw_args, ensure_ascii=False)[:2000]
+                    elif isinstance(raw_args, str):
+                        args_obj = None
+                        args_head = raw_args[:2000]
+                    else:
+                        args_obj = None
+                        args_head = ""
+
+                    if tname_low in _TECH_FILE_TOOLS:
+                        if call_failed and tname_low in _TECH_READ_ONLY_FILE_TOOLS:
+                            continue
+                        paths: List[str] = []
+                        if args_obj is not None:
+                            for pk in _TECH_PATH_ARG_KEYS:
+                                pv = args_obj.get(pk)
+                                if isinstance(pv, str) and pv:
+                                    paths.append(pv)
+                        elif args_head:
+                            for pm in _FAST_JSON_PATH_RE.finditer(args_head[:900]):
+                                paths.append(pm.group(1))
+                        if tname_low in ("apply_patch", "patch") and args_head:
+                            paths.extend(_APPLY_PATCH_FILE_RE.findall(args_head.replace("\\n", "\n")))
+                        is_read_only = tname_low in _TECH_READ_ONLY_FILE_TOOLS
+                        for p_str in paths:
+                            p_tags, is_scratch = _tags_from_direct_file_path(p_str)
+                            if not p_tags:
+                                continue
+                            if is_scratch:
+                                for t in p_tags:
+                                    base_scores[t] += 0.75
+                            elif is_read_only:
+                                norm_p = _normalize_evidence_path(p_str).lower()
+                                for t in p_tags:
+                                    read_only_tag_hits[t].add(norm_p)
+                            else:
+                                has_any_file_mutation = True
+                                for t in p_tags:
+                                    base_scores[t] += 4.0
+                        if not is_read_only and args_head and edit_chars < 20000:
+                            bc = _clip_at_boundary(args_head.replace("\\n", "\n").replace('\\"', '"'), 1600)
+                            edit_chunks.append(bc)
+                            edit_chars += len(bc)
+
+                    elif tname_low in _TECH_SEARCH_TOOLS and args_head and not call_failed:
+                        for pm in _FAST_JSON_PATH_RE.finditer(args_head[:700]):
+                            p_tags, is_scratch = _tags_from_direct_file_path(pm.group(1))
+                            for t in p_tags:
+                                base_scores[t] += (0.5 if is_scratch else 1.75)
+                        if weak_chars < 12000:
+                            sc = _clip_at_boundary(args_head, 700)
+                            weak_chunks.append(sc)
+                            weak_chars += len(sc)
+
+                    elif tname_low in _TECH_SHELL_TOOLS and args_head:
+                        unesc = args_head.replace("\\n", "\n").replace('\\"', '"')
+                        if "*** Begin Patch" in unesc:
+                            for pf in _APPLY_PATCH_FILE_RE.findall(unesc):
+                                p_tags, is_scratch = _tags_from_direct_file_path(pf)
+                                if p_tags and not is_scratch:
+                                    has_any_file_mutation = True
+                                for t in p_tags:
+                                    base_scores[t] += (0.75 if is_scratch else 4.0)
+                        for wf in _SHELL_REDIRECT_WRITE_RE.findall(unesc):
+                            p_tags, is_scratch = _tags_from_direct_file_path(wf)
+                            if p_tags and not is_scratch:
+                                has_any_file_mutation = True
+                            for t in p_tags:
+                                base_scores[t] += (0.75 if is_scratch else 4.0)
+
+                        cc = _clip_at_boundary(unesc, 1800)
+                        cc_low = cc.lower()
+                        if "2>/dev/null" in cc_low or "2> /dev/null" in cc_low:
+                            cc = _SILENCED_FILE_PROBE_RE.sub(" ", cc)
+                            cc_low = cc.lower()
+                        if ("python" in cc_low or "/tmp/" in cc_low) and (
+                            _INLINE_PY_HELPER_RE.search(cc) or _TMP_PY_RE.search(cc)
+                        ):
+                            saw_inline_py = True
+                            cc = _strip_inline_python_helpers(cc)
+                            cc_low = cc.lower()
+                        if "node " in cc_low and _INLINE_NODE_HELPER_RE.search(cc):
+                            saw_inline_node = True
+                            cc = _INLINE_NODE_HELPER_RE.sub(" ", cc)
+                            cc_low = cc.lower()
+                        if ("ruby " in cc_low or "php " in cc_low) and _INLINE_OTHER_HELPER_RE.search(cc):
+                            cc = _INLINE_OTHER_HELPER_RE.sub(" ", cc)
+
+                        is_search_glob = ("-g " in cc or "--" in cc or "-name " in cc) and bool(
+                            _SEARCH_SHELL_CMD_RE.search(cc)
+                        )
+                        is_active_build = not is_search_glob and bool(_ACTIVE_BUILD_EXEC_RE.search(cc))
+                        if is_active_build and strong_chars < 32000:
+                            strong_chunks.append(cc)
+                            strong_chars += len(cc)
+                        elif weak_chars < 14000:
+                            # Passive shell inspections (`cat`, `ls`, `head`, `test -f`, `rg`) go to weak_chunks (+1.0)
+                            weak_chunks.append(cc)
+                            weak_chars += len(cc)
+
+                    elif args_head and weak_chars < 12000:
+                        oc = _clip_at_boundary(args_head, 900)
+                        oc_low = oc.lower()
+                        if "search" not in tname_low and "web" not in tname_low and (
+                            "not " in oc_low or "don't" in oc_low or "never " in oc_low or "avoid " in oc_low
+                        ):
+                            oc = _NEG_SCOPE_INSTRUCTION_RE.sub(" ", oc)
+                        weak_chunks.append(oc)
+                        weak_chars += len(oc)
+
+        if idx not in prose_set:
+            continue
+        c_raw = m.get("content")
+        if not isinstance(c_raw, str) or not c_raw:
+            continue
+
+        if role == "user" and user_chars < 24000:
+            uc = _clip_at_boundary(c_raw, 2800)
+            uc_low = uc.lower()
+            if "not " in uc_low or "don't" in uc_low or "never " in uc_low or "avoid " in uc_low:
+                uc = _NEG_SCOPE_INSTRUCTION_RE.sub(" ", uc)
+            if "```" in uc:
+                for fm in _CODE_FENCE_LANG_RE.finditer(uc):
+                    for ft in _FENCE_LANG_TO_TAGS.get(fm.group(1).lower(), ()):
+                        base_scores[ft] += 3.5
+            user_chunks.append(uc)
+            user_chars += len(uc)
+        elif role == "assistant" and asst_chars < 22000:
+            ac = _clip_at_boundary(c_raw, 2200)
+            if "```" in ac:
+                for fm in _CODE_FENCE_LANG_RE.finditer(ac):
+                    for ft in _FENCE_LANG_TO_TAGS.get(fm.group(1).lower(), ()):
+                        base_scores[ft] += 3.5
+            asst_chunks.append(ac)
+            asst_chars += len(ac)
+        elif role == "tool" and tool_out_chars < 28000:
+            tc_txt = _clip_at_boundary(c_raw, 2000)
+            tool_out_chunks.append(tc_txt)
+            tool_out_chars += len(tc_txt)
+
+    # Score succeeded read-only file calls: if code was mutated elsewhere, require >=2 files (+1.75 each)
+    # so a single incidental reference read doesn't false-tag; if pure read-only audit, 1 real file read qualifies (+3.25).
+    for t, fpaths in read_only_tag_hits.items():
+        if has_any_file_mutation:
+            base_scores[t] += min(3.5, 1.75 * len(fpaths))
+        else:
+            base_scores[t] += 3.25 if fpaths else 0.0
+
+    if saw_inline_py:
+        base_scores["python"] += 1.0
+    if saw_inline_node:
+        base_scores["javascript"] += 1.0
+
+    strong_blob = _sanitize_tech_blob("\n".join(strong_chunks))
+    edit_blob = _sanitize_tech_blob("\n".join(edit_chunks))
+    user_blob = _sanitize_tech_blob("\n".join(user_chunks))
+    asst_blob = _sanitize_tech_blob("\n".join(asst_chunks))
+    weak_blob = _sanitize_tech_blob("\n".join(weak_chunks))
+    tool_out_blob = _sanitize_tech_blob("\n".join(tool_out_chunks))
+
+    union_blob = "\n".join(
+        b for b in (strong_blob, edit_blob, user_blob, asst_blob, weak_blob, tool_out_blob) if b
+    )
+    cand_patterns = [
+        (t, rx)
+        for t, rx in _ALL_TECH_PATTERNS
+        if base_scores.get(t, 0.0) >= THRESHOLD or (union_blob and rx.search(union_blob))
+    ]
+    cand_fams = {_TECH_TAG_FAMILY[t] for t, _ in cand_patterns if t in _TECH_TAG_FAMILY}
+
+    if len(cand_fams) >= 3 and any(base_scores.get(t, 0.0) < THRESHOLD for t, _ in cand_patterns):
+        weak_blob = _filter_non_polyglot_chunks(weak_chunks, cand_patterns, 3)
+    if len(cand_fams) >= 5 and any(base_scores.get(t, 0.0) < THRESHOLD for t, _ in cand_patterns):
+        strong_blob = _filter_non_polyglot_chunks(strong_chunks, cand_patterns, 5)
+        edit_blob = _filter_non_polyglot_chunks(edit_chunks, cand_patterns, 5)
+        user_blob = _filter_non_polyglot_chunks(user_chunks, cand_patterns, 5)
+        asst_blob = _filter_non_polyglot_chunks(asst_chunks, cand_patterns, 5)
+        tool_out_blob = _filter_non_polyglot_chunks(tool_out_chunks, cand_patterns, 5)
+
+    scores = dict(base_scores)
+    for tag, rx in cand_patterns:
+        if scores.get(tag, 0.0) >= THRESHOLD:
+            continue
+        if strong_blob and rx.search(strong_blob):
+            scores[tag] = scores.get(tag, 0.0) + 3.5
+            continue
+        if user_blob and rx.search(user_blob):
+            scores[tag] = scores.get(tag, 0.0) + 2.5
+        if edit_blob and rx.search(edit_blob):
+            scores[tag] = scores.get(tag, 0.0) + 2.25
+        if asst_blob and rx.search(asst_blob):
+            scores[tag] = scores.get(tag, 0.0) + (3.0 if _has_at_least_two_matches(rx, asst_blob) else 1.5)
+        if weak_blob and rx.search(weak_blob):
+            scores[tag] = scores.get(tag, 0.0) + 1.0
+        if scores.get(tag, 0.0) < THRESHOLD and tool_out_blob and rx.search(tool_out_blob):
+            scores[tag] = scores.get(tag, 0.0) + 1.25
+
+    # Promote tool-output-only detections when >=2 distinct non-scratch project source files appear in directory/git listings
+    if tool_out_blob:
+        need_file_promo = {t for t, _ in cand_patterns if 0 < scores.get(t, 0.0) < THRESHOLD}
+        if need_file_promo:
+            tool_files: Dict[str, Set[str]] = defaultdict(set)
+            blob_len = len(tool_out_blob)
+            for fm in _FAST_DOT_EXT_RE.finditer(tool_out_blob):
+                raw_ext = fm.group(1)
+                ext_low = raw_ext.lower()
+                if ext_low == "r" and raw_ext != "R":
+                    continue
+                mapped = _DIRECT_PATH_EXT_TAGS.get(ext_low)
+                if not mapped or not any(mt in need_file_promo for mt in mapped):
+                    continue
+                dot_pos = fm.start()
+                start_pos = dot_pos
+                while start_pos > 0 and (dot_pos - start_pos) < 100 and (
+                    tool_out_blob[start_pos - 1].isalnum() or tool_out_blob[start_pos - 1] in "_./-"
+                ):
+                    start_pos -= 1
+                stem_path = tool_out_blob[start_pos:dot_pos]
+                base_stem = stem_path.rsplit("/", 1)[-1]
+                if len(base_stem) < 2 or not base_stem[0].isalnum():
+                    continue
+                full_tok = tool_out_blob[start_pos : min(blob_len, fm.end())]
+                if _is_scratch_or_system_path(full_tok):
+                    continue
+                for mt in mapped:
+                    if mt in need_file_promo:
+                        tool_files[mt].add(full_tok.lower())
+            for mt, fset in tool_files.items():
+                if len(fset) >= 2:
+                    scores[mt] = max(scores.get(mt, 0.0), THRESHOLD)
+
+    ordered_known = [t for t, _ in _TECH_TAG_PATTERNS if scores.get(t, 0.0) >= THRESHOLD]
+    ordered_dyn = sorted(
+        t for t, _ in _DYNAMIC_TAG_PATTERNS if scores.get(t, 0.0) >= THRESHOLD and t not in ordered_known
+    )
+    return ordered_known + ordered_dyn
+
+
+def _merge_pinned_and_hidden_tech_tags(auto_tags: Iterable[str], meta: Optional[Dict[str, Any]]) -> List[str]:
+    meta_dict = meta if isinstance(meta, dict) else {}
+    pinned_t = {
+        str(t).strip().lower()
+        for t in (meta_dict.get("pinned_tech_tags") or [])
+        if isinstance(t, str) and str(t).strip()
+    }
+    hidden_t = {
+        str(t).strip().lower()
+        for t in (meta_dict.get("hidden_tech_tags") or [])
+        if isinstance(t, str) and str(t).strip()
+    }
+    clean_auto = {str(t).strip().lower() for t in (auto_tags or ()) if isinstance(t, str) and str(t).strip()}
+    return sorted((clean_auto | pinned_t) - hidden_t)
+
+
+_KNOWN_AUTO_TECH_TAGS: Set[str] = {t for t, _ in _ALL_TECH_PATTERNS}
+_FILTER_TECH_TAG_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+    "cpp": ("cpp", "cpp-c"),
+    "c++": ("cpp", "cpp-c"),
+    "c": ("c", "cpp-c"),
+    "kotlin": ("kotlin", "android-kotlin"),
+    "android": ("android", "android-kotlin"),
+    "sql": ("sql", "sql-db"),
+    "postgres": ("postgres", "postgresql", "sql-db"),
+    "postgresql": ("postgresql", "postgres", "sql-db"),
+    "sqlite": ("sqlite", "sql-db"),
+    "docker": ("docker", "docker-devops"),
+    "kubernetes": ("kubernetes", "k8s", "docker-devops"),
+    "k8s": ("k8s", "kubernetes", "docker-devops"),
+    "devops": ("devops", "docker-devops"),
+    "html": ("html", "web-html-css"),
+    "css": ("css", "web-html-css"),
+    "tailwind": ("tailwind", "web-html-css"),
+    "flutter": ("flutter", "flutter-dart"),
+    "dart": ("dart", "flutter-dart"),
+    "terraform": ("terraform", "terraform-iac"),
+    "blender": ("blender", "blender-3d"),
+    "golang": ("golang", "go"),
+    "js": ("js", "javascript"),
+    "ts": ("ts", "typescript"),
+    "r": ("r", "r-lang"),
+}
 
 
 _TECH_TAG_ALIASES: Dict[str, str] = {
@@ -455,11 +1341,87 @@ class PostgresTraceStore:
                 )
             conn.commit()
 
+    def recompute_all_tech_tags(self, batch_size: int = 80) -> Dict[str, int]:
+        """Re-evaluate `detect_tech_tags` (v2) across all stored sessions in low-memory batches
+        while preserving manual `metadata.pinned_tech_tags` and `metadata.hidden_tech_tags`."""
+        Jsonb = self._Jsonb
+        scanned = 0
+        changed = 0
+        with self.connect() as conn:
+            all_ids = [r["id"] for r in conn.execute("SELECT id FROM sessions ORDER BY id").fetchall()]
+
+        step = max(1, int(batch_size))
+        for start_idx in range(0, len(all_ids), step):
+            batch_ids = all_ids[start_idx : start_idx + step]
+            with self.connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, project, title, cwd, COALESCE(judge->>'topic', '') AS topic,
+                           tech_tags, messages, metadata
+                    FROM sessions
+                    WHERE id = ANY(%s)
+                    """,
+                    (batch_ids,),
+                ).fetchall()
+                with conn.cursor() as cur:
+                    for r in rows:
+                        scanned += 1
+                        meta = r.get("metadata") or {}
+                        llm_verified = meta.get("llm_tech_tags")
+                        if isinstance(llm_verified, list):
+                            base_tags = normalize_llm_tech_list(llm_verified) or []
+                        else:
+                            base_tags = detect_tech_tags(
+                                r.get("messages") or [],
+                                project=str(r.get("project") or ""),
+                                title=str(r.get("title") or ""),
+                                cwd=str(r.get("cwd") or ""),
+                                topic=str(r.get("topic") or ""),
+                            )
+                        merged = _merge_pinned_and_hidden_tech_tags(base_tags, meta)
+                        prev = sorted({
+                            str(t).strip().lower()
+                            for t in (r.get("tech_tags") or [])
+                            if isinstance(t, str) and str(t).strip()
+                        })
+                        if merged != prev or r.get("tech_tags") is None:
+                            cur.execute(
+                                "UPDATE sessions SET tech_tags = %s WHERE id = %s",
+                                (Jsonb(merged), r["id"]),
+                            )
+                            changed += 1
+                conn.commit()
+
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO worker_config (key, value, updated_at)
+                VALUES ('tech_tags_algo_version', %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                """,
+                (Jsonb({"version": TECH_TAGS_ALGO_VERSION, "scanned": scanned, "updated": changed}),),
+            )
+            conn.commit()
+        return {"scanned": scanned, "updated": changed, "version": TECH_TAGS_ALGO_VERSION}
+
     def backfill_session_enrichment(self, batch_size: int = 120) -> int:
         """Idempotent batched backfill of `tech_tags`, `signals` (plus `metadata->'signals_detail'`),
-        `estimated_cost_usd`, and `cache_savings_usd` for pre-existing rows."""
+        `estimated_cost_usd`, and `cache_savings_usd` for pre-existing rows (including automatic one-time
+        upgrade when `TECH_TAGS_ALGO_VERSION` advances)."""
         updated = 0
         Jsonb = self._Jsonb
+        needs_algo_upgrade = False
+        with self.connect() as conn:
+            ver_row = conn.execute(
+                "SELECT value FROM worker_config WHERE key = 'tech_tags_algo_version'"
+            ).fetchone()
+            stored_ver = int(((ver_row or {}).get("value") or {}).get("version") or 0)
+            if stored_ver < TECH_TAGS_ALGO_VERSION:
+                needs_algo_upgrade = True
+        if needs_algo_upgrade:
+            res = self.recompute_all_tech_tags(batch_size=min(max(20, int(batch_size)), 80))
+            updated += int(res.get("updated") or 0)
+
         while True:
             with self.connect() as conn:
                 rows = conn.execute(
@@ -494,17 +1456,7 @@ class PostgresTraceStore:
                                 cwd=str(r.get("cwd") or ""),
                                 topic=str(r.get("topic") or ""),
                             )
-                            pinned_t = [
-                                str(t).strip().lower()
-                                for t in (meta.get("pinned_tech_tags") or [])
-                                if isinstance(t, str) and t.strip()
-                            ]
-                            hidden_t = {
-                                str(t).strip().lower()
-                                for t in (meta.get("hidden_tech_tags") or [])
-                                if isinstance(t, str) and t.strip()
-                            }
-                            tags = sorted((set(auto_tags) | set(pinned_t)) - hidden_t)
+                            tags = _merge_pinned_and_hidden_tech_tags(auto_tags, meta)
 
                         sig_list = r.get("signals")
                         meta_changed = False
@@ -1236,14 +2188,35 @@ class PostgresTraceStore:
         elif isinstance(raw_stacks, str) and raw_stacks.strip():
             stack_tokens = [s.strip().lower() for s in raw_stacks.split(",") if s.strip() and s.strip().lower() != "all"]
         if stack_tokens:
-            # Match ANY listed auto-discovered tech_tags via GIN (`?|`), OR fallback substring match on project/title/topic
-            # so arbitrary custom stacks, frameworks, or project names not in the preset list also work seamlessly.
+            # 1) Normalize aliases (e.g. 'C#' / '.NET' -> 'dotnet', 'C++' -> 'cpp'/'cpp-c') for indexed GIN lookup.
+            # 2) For known auto-detected stacks, rely strictly on `tech_tags` GIN (`?|`) so short slugs like `go` or `java`
+            #    never false-match substrings ('django', 'google', 'javascript') and manual tag removals (`hidden_tech_tags`) hold.
+            # 3) For custom non-preset frameworks/project keywords (e.g. 'blazor', 'avalonia', 'hisar-auth'), add a
+            #    word-bounded PostgreSQL regex (`~* '\m...\M'`) fallback on project/title/topic.
+            gin_tokens: List[str] = []
+            seen_gin: Set[str] = set()
+            custom_fallback_tokens: List[str] = []
+            for raw_tok in stack_tokens:
+                norm_tok = normalize_tech_tag(raw_tok) or raw_tok
+                candidates: List[str] = []
+                for cand in (raw_tok, norm_tok, *_FILTER_TECH_TAG_SYNONYMS.get(norm_tok, ()), *_FILTER_TECH_TAG_SYNONYMS.get(raw_tok, ())):
+                    if cand and cand not in seen_gin:
+                        seen_gin.add(cand)
+                        gin_tokens.append(cand)
+                    if cand:
+                        candidates.append(cand)
+                if not any(c in _KNOWN_AUTO_TECH_TAGS for c in candidates):
+                    custom_fallback_tokens.append(raw_tok)
+
             or_stack_clauses: List[str] = ["COALESCE(tech_tags, '[]'::jsonb) ?| %s::text[]"]
-            params.append(stack_tokens)
-            for tok in stack_tokens:
-                like_tok = f"%{tok}%"
-                or_stack_clauses.append("(project ILIKE %s OR title ILIKE %s OR COALESCE(judge->>'topic', '') ILIKE %s)")
-                params.extend([like_tok, like_tok, like_tok])
+            params.append(gin_tokens)
+            for tok in custom_fallback_tokens:
+                esc_pg = re.sub(r"([.\\+*?\[\]^$(){}|])", r"\\\1", tok)
+                starts_alnum = bool(re.match(r"^[a-z0-9_]", tok))
+                ends_alnum = bool(re.search(r"[a-z0-9_]$", tok))
+                pg_pat = (r"\m" if starts_alnum else "") + esc_pg + (r"\M" if ends_alnum else "")
+                or_stack_clauses.append("(project ~* %s OR title ~* %s OR COALESCE(judge->>'topic', '') ~* %s)")
+                params.extend([pg_pat, pg_pat, pg_pat])
             clauses.append(f"({' OR '.join(or_stack_clauses)})")
 
         q = str(filters.get("q") or "").strip()
@@ -1452,6 +2425,113 @@ class PostgresTraceStore:
                 "id": session_id,
                 "tech_tags": updated_tags,
                 "pinned_tech_tags": pinned_list,
+            }
+
+    def reset_tech_tag_verification(self) -> int:
+        """Clear `tech_tags_verified_version` across all sessions so the 1-shot LLM Tech-Stack Verifier re-evaluates the full corpus."""
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE sessions
+                SET metadata = COALESCE(metadata, '{}'::jsonb) - 'tech_tags_verified_version'
+                WHERE metadata ? 'tech_tags_verified_version'
+                """
+            )
+            conn.commit()
+            return cur.rowcount
+
+    def count_unverified_tech_tag_sessions(self, *, include_subagents: bool = True) -> int:
+        clauses = [
+            "COALESCE((metadata->>'tech_tags_verified_version')::int, 0) < %s",
+            "COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE",
+            "COALESCE(judged_by_model, '') <> 'skipped_by_user'",
+        ]
+        params: List[Any] = [int(TECH_VERIFY_VERSION)]
+        if not include_subagents:
+            clauses.append("is_subagent = FALSE")
+        with self.connect() as conn:
+            r = conn.execute(
+                f"SELECT COUNT(*) AS c FROM sessions WHERE {' AND '.join(clauses)}",
+                params,
+            ).fetchone()
+            return int((r or {}).get("c") or 0)
+
+    def fetch_unverified_tech_tag_sessions(
+        self,
+        *,
+        limit: int = 50,
+        include_subagents: bool = True,
+    ) -> List[Dict[str, Any]]:
+        clauses = [
+            "COALESCE((metadata->>'tech_tags_verified_version')::int, 0) < %s",
+            "COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE",
+            "COALESCE(judged_by_model, '') <> 'skipped_by_user'",
+        ]
+        params: List[Any] = [int(TECH_VERIFY_VERSION)]
+        if not include_subagents:
+            clauses.append("is_subagent = FALSE")
+        params.append(int(limit))
+        with self.connect() as conn:
+            return conn.execute(
+                f"""
+                SELECT id, agent, primary_model, project, cwd, title, task_type,
+                       COALESCE(judge->>'topic', '') AS topic,
+                       COALESCE(judge->>'reason', '') AS judge_reason,
+                       COALESCE(tech_tags, '[]'::jsonb) AS tech_tags,
+                       messages, metadata
+                FROM sessions
+                WHERE {' AND '.join(clauses)}
+                ORDER BY (privacy_quarantine = FALSE) DESC,
+                         (effective_score >= 4) DESC,
+                         (is_subagent = FALSE) DESC,
+                         COALESCE(started_at, ingested_at) DESC
+                LIMIT %s
+                """,
+                params,
+            ).fetchall()
+
+    def save_verified_tech_tags(
+        self,
+        session_id: str,
+        verified_tags: Sequence[str],
+        *,
+        model_name: str = "",
+        reason: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Persist 1-shot LLM-verified SFT tech stacks without mutating `llm_score`, `judge`, `messages`, or `privacy_quarantine`."""
+        clean_llm = normalize_llm_tech_list(list(verified_tags)) or []
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT task_type, tech_tags, metadata FROM sessions WHERE id = %s",
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return None
+            if str(row.get("task_type") or "").strip().lower() == "non_coding":
+                clean_llm = []
+            meta = dict(row.get("metadata") or {})
+            meta["llm_tech_tags"] = clean_llm
+            meta["tech_tags_verified_by"] = model_name or "llm"
+            meta["tech_tags_verified_version"] = int(TECH_VERIFY_VERSION)
+            meta["tech_tags_verified_at"] = datetime.now(timezone.utc).isoformat()
+            if reason:
+                meta["tech_tags_verify_reason"] = str(reason)[:300]
+            merged = _merge_pinned_and_hidden_tech_tags(clean_llm, meta)
+            conn.execute(
+                "UPDATE sessions SET tech_tags = %s, metadata = %s WHERE id = %s",
+                (self._Jsonb(merged), self._Jsonb(meta), session_id),
+            )
+            conn.commit()
+            return {
+                "id": session_id,
+                "tech_tags": merged,
+                "llm_tech_tags": clean_llm,
+                "pinned_tech_tags": sorted({
+                    str(t).strip().lower()
+                    for t in (meta.get("pinned_tech_tags") or [])
+                    if isinstance(t, str) and str(t).strip()
+                }),
+                "reason": str(reason)[:300],
             }
 
     def set_session_judge_skip(self, session_id: str, skipped: bool) -> bool:
@@ -1849,7 +2929,7 @@ class PostgresTraceStore:
 
         with self.connect() as conn:
             existing = conn.execute(
-                "SELECT title, project, assistant_turn_count, privacy_quarantine, privacy_risk, messages, metadata FROM sessions WHERE id = %s",
+                "SELECT title, project, cwd, assistant_turn_count, privacy_quarantine, privacy_risk, messages, metadata FROM sessions WHERE id = %s",
                 (session_id,),
             ).fetchone()
             if not existing:
@@ -1858,6 +2938,7 @@ class PostgresTraceStore:
             msgs = existing["messages"] or []
             title = existing["title"] or ""
             project = existing["project"] or ""
+            cwd_val = existing.get("cwd") or ""
             meta = dict(existing["metadata"] or {})
             priv = dict(meta.get("privacy") or {})
             applied_spans: List[Dict[str, Any]] = []
@@ -1946,6 +3027,28 @@ class PostgresTraceStore:
             priv["privacy_risk"] = new_risk
             meta["privacy"] = priv
 
+            llm_tech_stacks = normalize_llm_tech_list(verdict.get("tech_stacks"))
+            if str(verdict.get("task_type") or "").strip().lower() == "non_coding":
+                llm_tech_stacks = []
+            if llm_tech_stacks is not None:
+                meta["llm_tech_tags"] = llm_tech_stacks
+                meta["tech_tags_verified_by"] = judge_model or verdict.get("model") or "llm"
+                meta["tech_tags_verified_version"] = TECH_VERIFY_VERSION
+                meta["tech_tags_verified_at"] = datetime.now(timezone.utc).isoformat()
+                base_tech_tags: Iterable[str] = llm_tech_stacks
+            elif isinstance(meta.get("llm_tech_tags"), list):
+                base_tech_tags = normalize_llm_tech_list(meta.get("llm_tech_tags")) or []
+            else:
+                base_tech_tags = detect_tech_tags(
+                    msgs,
+                    project=project,
+                    title=title,
+                    cwd=cwd_val,
+                    topic=str(verdict.get("topic") or ""),
+                )
+
+            refreshed_tech_tags = _merge_pinned_and_hidden_tech_tags(base_tech_tags, meta)
+
             conn.execute(
                 """
                 UPDATE sessions
@@ -1953,6 +3056,7 @@ class PostgresTraceStore:
                     project = %s,
                     messages = %s,
                     metadata = %s,
+                    tech_tags = %s,
                     llm_score = %s,
                     judged_by_model = %s,
                     judged_at = NOW(),
@@ -1970,6 +3074,7 @@ class PostgresTraceStore:
                     project,
                     self._Jsonb(msgs),
                     self._Jsonb(meta),
+                    self._Jsonb(refreshed_tech_tags),
                     int(verdict["score"]),
                     judge_model or verdict.get("model") or "llm",
                     verdict.get("task_type") or None,

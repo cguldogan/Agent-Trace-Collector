@@ -1,7 +1,34 @@
 {
-  "version": "1.10.1",
-  "released_at": "2026-12-20",
+  "version": "1.10.2",
+  "released_at": "2026-12-21",
   "releases": [
+    {
+      "version": "1.10.2",
+      "date": "2026-12-21",
+      "title": "Hybrid LLM Tech-Stack Verification, In-Drawer Stack Lens & Tailscale HTTPS Canonical Redirect",
+      "highlights": [
+        {
+          "tag": "Curation",
+          "title": "Hybrid Outcome-Correlated Tech Detector v3 & 1-Shot LLM Tech-Stack Verifier",
+          "desc": "Combines outcome-correlated deterministic detection (ignoring failed ENOENT reads, silenced 2>/dev/null probes, single-file cross-stack peeks, and python3 -c / node -e one-liners) with Pass-1 Judge tech_stacks curation and a fast 1-shot LLM Tech-Stack Verifier (POST /api/tech-tags/verify + Drawer ✦ LLM Verify) for SFT-grade stack slicing."
+        },
+        {
+          "tag": "UI",
+          "title": "Tech Stack Lens on Drawer Minimap & Heatmap with Per-Pin Turn Counts",
+          "desc": "Clicking any Tech Stack Pin inside the Trajectory Inspection Drawer now lights up matching turns across the minimap and token heatmap in that stack's color (with top beacon bars and click-to-snap targeting) instead of closing the drawer, while Shift+click or the inline Filter Explorer chip jumps straight to Trajectory Explorer."
+        },
+        {
+          "tag": "Navigation",
+          "title": "Exact Line Highlighting, Cycling (1/N -> 2/N) & Auto-Expanding Collapsed Blocks",
+          "desc": "Repeatedly clicking an active Tech Stack Pin (or pressing ↑/↓ in the sticky Drawer toolbar) cycles directly to the exact matching line across turns, highlights the matched token with a spotlight mark, auto-opens collapsed thinking or tool <details> blocks, and scrolls horizontally inside wide code blocks."
+        },
+        {
+          "tag": "Security",
+          "title": "Automatic HTTP -> HTTPS Redirect & Tailscale *.ts.net Certificate Canonicalization",
+          "desc": "Automatically redirects plain-HTTP dashboard traffic to HTTPS when TLS is active and canonicalizes Tailscale CGNAT IP / short MagicDNS hosts onto the active certificate's *.ts.net Let's Encrypt FQDN while keeping /healthz, CA bootstrap downloads, and /api/ingest hooks accessible."
+        }
+      ]
+    },
     {
       "version": "1.10.1",
       "date": "2026-12-20",
