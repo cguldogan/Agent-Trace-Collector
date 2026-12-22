@@ -15,7 +15,6 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from . import curation as _curation
 from .curation import (
     JUDGE_SYSTEM,
-    LEGACY_JUDGE_SYSTEM_V1,
     TECH_VERIFY_VERSION,
     normalize_llm_tech_list,
 )
@@ -729,6 +728,13 @@ def format_tech_evidence_header(
     return "\n".join(lines)
 
 
+_PROJ_IOS_RE = re.compile(r"(?:^|[-_/\s])ios(?:[-_/\s]|$)")
+_PROJ_ANDROID_RE = re.compile(r"(?:^|[-_/\s])android(?:[-_/\s]|$)")
+_PG_RE_ESCAPE_RE = re.compile(r"([.\\+*?\[\]^$(){}|])")
+_ALNUM_START_RE = re.compile(r"^[a-z0-9_]")
+_ALNUM_END_RE = re.compile(r"[a-z0-9_]$")
+
+
 def detect_tech_tags(
     messages: Sequence[Dict[str, Any]],
     *,
@@ -770,9 +776,9 @@ def detect_tech_tags(
         strong_chars += len(mc)
         proj_low = f"{project or ''} {cwd or ''}".lower()
         if "flutter" not in proj_low and "react-native" not in proj_low and "godot" not in proj_low:
-            if re.search(r"(?:^|[-_/\s])ios(?:[-_/\s]|$)", proj_low):
+            if _PROJ_IOS_RE.search(proj_low):
                 base_scores["swift"] += 3.0
-            if re.search(r"(?:^|[-_/\s])android(?:[-_/\s]|$)", proj_low):
+            if _PROJ_ANDROID_RE.search(proj_low):
                 base_scores["android-kotlin"] += 3.0
 
     msg_list = list(messages or ())
@@ -2435,9 +2441,9 @@ class PostgresTraceStore:
             or_stack_clauses: List[str] = ["COALESCE(tech_tags, '[]'::jsonb) ?| %s::text[]"]
             params.append(gin_tokens)
             for tok in custom_fallback_tokens:
-                esc_pg = re.sub(r"([.\\+*?\[\]^$(){}|])", r"\\\1", tok)
-                starts_alnum = bool(re.match(r"^[a-z0-9_]", tok))
-                ends_alnum = bool(re.search(r"[a-z0-9_]$", tok))
+                esc_pg = _PG_RE_ESCAPE_RE.sub(r"\\\1", tok)
+                starts_alnum = bool(_ALNUM_START_RE.match(tok))
+                ends_alnum = bool(_ALNUM_END_RE.search(tok))
                 pg_pat = (r"\m" if starts_alnum else "") + esc_pg + (r"\M" if ends_alnum else "")
                 or_stack_clauses.append("(project ~* %s OR title ~* %s OR COALESCE(judge->>'topic', '') ~* %s)")
                 params.extend([pg_pat, pg_pat, pg_pat])

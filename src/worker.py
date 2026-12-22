@@ -18,7 +18,6 @@ import logging
 import os
 import select
 import signal
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -87,12 +86,6 @@ def default_backup_path() -> Optional[str]:
 
 _BACKUP_DIRTY_LOCK = threading.Lock()
 _BACKUP_DIRTY = False
-
-
-def mark_archive_backup_dirty() -> None:
-    global _BACKUP_DIRTY
-    with _BACKUP_DIRTY_LOCK:
-        _BACKUP_DIRTY = True
 
 
 def is_archive_backup_dirty() -> bool:

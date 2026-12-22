@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -12,7 +11,8 @@ from .. import curation as _curation_mod
 from ..curation import derive_outcome_and_verdict
 from ..privacy import WORKSPACE, SessionPrivacyFirewall
 from ..sft_pipeline import (
-     normalize_call_result_pairing,
+    _fast_msgs_chars,
+    normalize_call_result_pairing,
     smart_truncate,
     synthesize_tool_schemas,
 )
@@ -99,38 +99,6 @@ def scandir_files_with_stat(
             continue
     out.sort(key=lambda item: item[0])
     return out
-
-
-def _fast_msgs_chars(messages: Sequence[Dict[str, Any]]) -> int:
-    """Estimate JSON payload character length without allocating a full `json.dumps` string."""
-    total = 2
-    for m in messages:
-        if not isinstance(m, dict):
-            continue
-        total += 48
-        c = m.get("content")
-        if isinstance(c, str):
-            total += len(c)
-        elif c is not None:
-            total += len(str(c))
-        rc = m.get("reasoning_content")
-        if isinstance(rc, str):
-            total += len(rc) + 24
-        tcs = m.get("tool_calls")
-        if isinstance(tcs, list):
-            for tc in tcs:
-                if not isinstance(tc, dict):
-                    continue
-                total += 64
-                fn = tc.get("function") or {}
-                if isinstance(fn, dict):
-                    total += len(str(fn.get("name") or ""))
-                    args = fn.get("arguments")
-                    if isinstance(args, str):
-                        total += len(args)
-                    elif args is not None:
-                        total += len(str(args))
-    return total
 
 
 def parse_iso_ts(val: Any) -> Optional[str]:

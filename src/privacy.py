@@ -21,6 +21,7 @@ Design principles so student/learner models are NOT degraded:
 
 from __future__ import annotations
 
+from functools import lru_cache
 import getpass
 import hashlib
 import hmac
@@ -119,6 +120,10 @@ _MAC_OR_IPV6_HINT_RE = re.compile(r"(?:^|[^A-Za-z0-9_])[0-9A-Fa-f]{1,4}:(?::|[0-
 _FOUR_DIGITS_RE = re.compile(r"\d{4}")
 _IBAN_HINT_RE = re.compile(r"\b[A-Z]{2}\d{2}")
 _UK_NI_HINT_RE = re.compile(r"\b[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z]\s*\d{2}")
+_WS_RE = re.compile(r"\s+")
+_NON_DIGITS_RE = re.compile(r"\D+")
+_IBAN_COMPACT_RE = re.compile(r"[A-Z]{2}\d{2}[A-Z]{4}\d{14,22}")
+_ACCTID_LEAK_RE = re.compile(r"(?i)<ACCTID>(?!00000000)[^\r\n<]+")
 
 # Financial / Bank Statement (OFX) & Personal Cloud Workspace Identifiers
 OFX_SENSITIVE_TAG_RE = re.compile(
@@ -648,8 +653,8 @@ class SessionPrivacyFirewall:
         if _IBAN_HINT_RE.search(text):
             def _iban_repl(m: re.Match) -> str:
                 cand = m.group(0)
-                compact = re.sub(r"\s+", "", cand)
-                if not (is_valid_iban_mod97(compact) or re.fullmatch(r"[A-Z]{2}\d{2}[A-Z]{4}\d{14,22}", compact)):
+                compact = _WS_RE.sub("", cand)
+                if not (is_valid_iban_mod97(compact) or _IBAN_COMPACT_RE.fullmatch(compact)):
                     return cand
                 self.audit.counts["iban"] += 1
                 self.audit.financial_records_detected = True
@@ -696,7 +701,7 @@ class SessionPrivacyFirewall:
         if "+" in text or "07" in text:
             def _phone_repl(m: re.Match) -> str:
                 raw_p = m.group(0)
-                digits_key = re.sub(r"\D+", "", raw_p)
+                digits_key = _NON_DIGITS_RE.sub("", raw_p)
                 if len(digits_key) < 10 or len(digits_key) > 15:
                     return raw_p
                 if digits_key not in self._phone_map:
@@ -1145,22 +1150,30 @@ def scrub_strings_with_replacements(
     return [str(m.get("content") or "") for m in scrubbed_msgs]
 
 
+@lru_cache(maxsize=16)
+def _compiled_user_leak_re(user: str) -> Optional[re.Pattern]:
+    if not user or user == "root":
+        return None
+    if len(user) >= 5:
+        return re.compile(re.escape(user), re.IGNORECASE)
+    if len(user) >= 3:
+        return re.compile(rf"(?<![A-Za-z]){re.escape(user)}(?![A-Za-z])", re.IGNORECASE)
+    return None
+
+
 def verify_zero_leaks(serialized_json: str, host_user: Optional[str] = None) -> List[str]:
     """Hard pre-export safety gate: returns a list of leak reasons if ANY raw PII/secret survived."""
     leaks: List[str] = []
-    if HOME_PATH_RE.search(serialized_json):
+    if "/Users/" in serialized_json and HOME_PATH_RE.search(serialized_json):
         leaks.append("unredacted /Users/<name> path")
     user = host_user or os.environ.get("HOST_USER") or ""
-    if user and len(user) >= 5 and user != "root":
-        if re.search(re.escape(user), serialized_json, re.IGNORECASE):
-            leaks.append("unredacted host username")
-    elif user and len(user) >= 3 and user != "root":
-        if re.search(rf"(?<![A-Za-z]){re.escape(user)}(?![A-Za-z])", serialized_json, re.IGNORECASE):
-            leaks.append("unredacted host username")
+    user_re = _compiled_user_leak_re(user)
+    if user_re is not None and user_re.search(serialized_json):
+        leaks.append("unredacted host username")
     if "PRIVATE KEY-----" in serialized_json and "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7example00000" not in serialized_json:
         leaks.append("unredacted PEM private key")
     if "<ACCTID>" in serialized_json or "<acctid>" in serialized_json:
-        if re.search(r"(?i)<ACCTID>(?!00000000)[^\r\n<]+", serialized_json):
+        if _ACCTID_LEAK_RE.search(serialized_json):
             leaks.append("unredacted OFX bank account identifier")
     if any(lit in serialized_json for lit in _VENDOR_LITERALS):
         for name, pattern, _prefix in VENDOR_PATTERNS:

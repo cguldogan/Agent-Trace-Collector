@@ -22,7 +22,7 @@ import struct
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 # ---------------------------------------------------------------------------
 # Parquet Thrift Enums (official apache/parquet-format parquet.thrift)
@@ -35,7 +35,6 @@ _PT_BYTE_ARRAY = 6
 _CT_UTF8 = 0
 _CT_LIST = 3
 
-_REP_REQUIRED = 0
 _REP_OPTIONAL = 1
 _REP_REPEATED = 2
 
@@ -48,8 +47,6 @@ _CODEC_GZIP = 2
 _PAGE_DATA_PAGE = 0
 
 # Thrift Compact Protocol type IDs
-_T_BOOL_TRUE = 1
-_T_BOOL_FALSE = 2
 _T_I32 = 5
 _T_I64 = 6
 _T_BINARY = 8

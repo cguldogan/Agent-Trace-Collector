@@ -4032,7 +4032,7 @@ function syncKnownTechDatalist(techStats) {
 
 function getTechFilterSelectEl() {
   if (typeof document === 'undefined') return null;
-  return document.getElementById('fTechStack') || document.getElementById('fTech') || null;
+  return document.getElementById('fTechStack') || null;
 }
 
 function getActiveTechFilter() {
@@ -5120,7 +5120,7 @@ async function loadSessions(offset, opts) {
     offset: currentOffset,
     agent: document.getElementById('fAgent').value,
     model: document.getElementById('fModel').value,
-    min_score: document.getElementById('exScore') ? document.getElementById('exScore').value : document.getElementById('fScore').value,
+    min_score: document.getElementById('fScore').value,
     task_type: document.getElementById('fTaskType').value,
     tech_stack: activeTechSlug || 'all',
     signal: document.getElementById('fSignal') ? document.getElementById('fSignal').value : 'all',

@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import random
 import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -28,6 +28,7 @@ PORTABLE_SYSTEM_MESSAGE = (
 )
 
 HTML_TAG_RE = re.compile(r"<(?:!DOCTYPE|html|head|body|script|style|svg)\b[\s\S]*?>", re.IGNORECASE)
+_WS_COLLAPSE_RE = re.compile(r"\s+")
 DATA_URI_RE = re.compile(r"data:[a-zA-Z0-9.+/-]+;base64,[A-Za-z0-9+/=\s]{120,}")
 ORPHAN_BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{320,}={0,2}(?![A-Za-z0-9+/=])")
 SVG_BLOCK_RE = re.compile(r"<svg\b[\s\S]*?</svg>", re.IGNORECASE)
@@ -209,10 +210,15 @@ def _strict_smart_truncate(text: str, budget: int, stats: Optional[Counter] = No
     return res
 
 
+@lru_cache(maxsize=64)
+def _compiled_js_prop_re(key_names: Tuple[str, ...]) -> re.Pattern:
+    key_alt = "|".join(re.escape(k) for k in key_names)
+    return re.compile(rf"(?:^|[\{{\s,])(?:\"|')?(?:{key_alt})(?:\"|')?\s*:\s*")
+
+
 def _extract_js_string_prop(text: str, key_names: Sequence[str]) -> Optional[str]:
     """Extract a string (or string-array) property value from a JS object literal like `{cmd:\"ls\", workdir:\"/w\"}`."""
-    key_alt = "|".join(re.escape(k) for k in key_names)
-    pat = re.compile(rf"(?:^|[\{{\s,])(?:\"|')?(?:{key_alt})(?:\"|')?\s*:\s*")
+    pat = _compiled_js_prop_re(tuple(key_names))
     m = pat.search(text)
     if not m:
         return None
@@ -407,10 +413,6 @@ class ExportLimits:
     @property
     def html_output_chars(self) -> int:
         return int(2000 * self.scale)
-
-    @property
-    def session_tool_token_budget(self) -> int:
-        return int(self.student_context * 0.75)
 
 
 def smart_truncate(text: str, budget: int, stats: Optional[Counter] = None) -> str:
@@ -1295,7 +1297,7 @@ def _extract_touched_files_from_step(step_msgs: Sequence[Dict[str, Any]]) -> Lis
 
 def _strip_think_for_summary(text: str) -> str:
     cleaned = THINK_BLOCK_RE.sub("", text or "").strip()
-    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = _WS_COLLAPSE_RE.sub(" ", cleaned)
     return cleaned[:340]
 
 
@@ -1313,7 +1315,7 @@ def _summarize_tool_observations(tool_msgs: Sequence[Dict[str, Any]], max_chars:
     """Build a compact whitespace-normalized summary of popped trailing tool observations."""
     parts: List[str] = []
     for tm in tool_msgs:
-        txt = re.sub(r"\s+", " ", str(tm.get("content") or "")).strip()
+        txt = _WS_COLLAPSE_RE.sub(" ", str(tm.get("content") or "")).strip()
         if txt:
             parts.append(txt)
     if not parts:
@@ -1769,7 +1771,7 @@ def split_record_into_context_windows(
 
     for ep_idx, (u_msg, ep_steps) in enumerate(episodes):
         orig_u_text = str(u_msg.get("content") or "").strip()
-        goal_one_line = re.sub(r"\s+", " ", orig_u_text)[:130]
+        goal_one_line = _WS_COLLAPSE_RE.sub(" ", orig_u_text)[:130]
         ep_flat = [u_msg] + [m for st in ep_steps for m in st]
         ep_chars = _fast_msgs_chars(ep_flat)
         ep_toks = sum(_estimate_msg_bpe_tokens(m) for m in ep_flat)
@@ -2380,7 +2382,7 @@ def extract_preference_pairs(
             if q_score < 4:
                 continue
             uprompt = _extract_primary_user_prompt(msgs)
-            norm_key = re.sub(r"\s+", " ", uprompt.lower()).strip()[:240]
+            norm_key = _WS_COLLAPSE_RE.sub(" ", uprompt.lower()).strip()[:240]
             if len(norm_key) < 20:
                 continue
             # Render the first assistant response (or final answer if single-turn)
@@ -2409,7 +2411,7 @@ def extract_preference_pairs(
                 continue
             n_msgs = neg_sft.get("messages") or []
             n_prompt = _extract_primary_user_prompt(n_msgs)
-            norm_key = re.sub(r"\s+", " ", n_prompt.lower()).strip()[:240]
+            norm_key = _WS_COLLAPSE_RE.sub(" ", n_prompt.lower()).strip()[:240]
             if norm_key not in high_by_prompt:
                 continue
             pos_rec, sys_s, chosen_s, pos_score = high_by_prompt[norm_key]
@@ -3402,7 +3404,7 @@ def export_sft_dataset(
             if g_rec is None:
                 rejected.append({"id": row.get("id"), "errors": g_errs})
                 continue
-            pkey = re.sub(r"\s+", " ", g_rec["prompt"].lower()).strip()[:260]
+            pkey = _WS_COLLAPSE_RE.sub(" ", g_rec["prompt"].lower()).strip()[:260]
             if pkey in seen_prompts:
                 stats["duplicate_prompts_dropped"] += 1
                 continue
@@ -3416,7 +3418,7 @@ def export_sft_dataset(
                 rejected.append({"id": row.get("id"), "errors": o_errs})
                 continue
             user_txt = str((o_rec["prompt"][-1] or {}).get("content") or "")
-            pkey = re.sub(r"\s+", " ", user_txt.lower()).strip()[:260]
+            pkey = _WS_COLLAPSE_RE.sub(" ", user_txt.lower()).strip()[:260]
             if pkey in seen_prompts:
                 stats["duplicate_prompts_dropped"] += 1
                 continue
@@ -3445,7 +3447,7 @@ def export_sft_dataset(
                 rejected.append({"id": row.get("id"), "errors": v_errs})
                 continue
             user_txt = str((v_rec["prompt"][-1] or {}).get("content") or "")
-            pkey = re.sub(r"\s+", " ", user_txt.lower()).strip()[:260]
+            pkey = _WS_COLLAPSE_RE.sub(" ", user_txt.lower()).strip()[:260]
             if pkey in seen_prompts:
                 stats["duplicate_prompts_dropped"] += 1
                 continue
