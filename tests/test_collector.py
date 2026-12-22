@@ -3779,7 +3779,7 @@ class CollectorTestSuite(unittest.TestCase):
 
         # 1. Verify changelog bump >= v1.10.2
         loc = load_local_changelog()
-        self.assertEqual(loc["version"], "1.10.4")
+        self.assertEqual(loc["version"], "1.10.5")
         self.assertEqual(loc["released_at"], "2026-12-22")
 
         # 2. Verify single <script> tag invariant & zero-CDN CSS/HTML markers
@@ -5056,6 +5056,159 @@ class CollectorTestSuite(unittest.TestCase):
             """
             proc_d = subprocess.run([node_bin, "-e", js_defer], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True, timeout=15)
             self.assertEqual(proc_d.returncode, 0, msg=proc_d.stderr or proc_d.stdout)
+
+    def test_zero_dep_parquet_export_all_formats_and_download(self) -> None:
+        """Verify zero-dependency pure-Python Apache Parquet export across all 9 dataset formats,
+        streaming generator inputs, veRL auto-enable, /download?file=train_parquet, and PyArrow validation."""
+        import threading
+        import urllib.request
+
+        from src.parquet_export import convert_jsonl_to_parquet
+        from src.server import DualProtocolHTTPServer, create_handler
+        from src.sft_pipeline import SUPPORTED_DATASET_FORMATS
+
+        try:
+            import pyarrow.parquet as pq
+        except ImportError:
+            pq = None
+
+        def _make_row(idx: int, score: int = 5, has_err_recovery: bool = False) -> dict:
+            msgs = [
+                {"role": "user", "content": f"Fix parser edge case #{idx} in repo_{idx}"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": f"Let me inspect and test module_{idx}.py",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"call_{idx}_1",
+                            "type": "function",
+                            "function": {"name": "Bash", "arguments": json.dumps({"command": f"pytest tests/test_{idx}.py"})},
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": f"call_{idx}_1",
+                    "is_error": has_err_recovery,
+                    "content": "AssertionError: boom" if has_err_recovery else "4 passed in 0.11s",
+                },
+            ]
+            if has_err_recovery:
+                msgs.extend([
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": f"call_{idx}_2",
+                                "type": "function",
+                                "function": {"name": "Bash", "arguments": json.dumps({"command": f"pytest tests/test_{idx}.py"})},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": f"call_{idx}_2", "is_error": False, "content": "4 passed in 0.09s"},
+                ])
+            msgs.append({"role": "assistant", "content": f"Fixed parser edge case #{idx} and verified pytest passes cleanly."})
+            return {
+                "id": f"claude-code:pq-{idx}",
+                "agent": "claude-code",
+                "raw_session_id": f"pq-{idx}",
+                "is_subagent": False,
+                "cwd": f"/workspace/repo_{idx}",
+                "project": f"repo_{idx}",
+                "primary_model": "claude-opus-5-5",
+                "has_verification": score >= 4,
+                "outcome": "success" if score >= 4 else "failure",
+                "heuristic_score": score,
+                "llm_score": score,
+                "effective_score": score,
+                "task_type": "bugfix",
+                "difficulty": "medium",
+                "judge": {"score": score, "completed": score >= 4, "task_type": "bugfix", "difficulty": "medium", "topic": f"Fix #{idx}"},
+                "privacy_quarantine": False,
+                "privacy_approved": True,
+                "tech_tags": ["python", "pytest"],
+                "signals": [],
+                "tool_definitions": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "Bash",
+                            "description": "Run shell command",
+                            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+                        },
+                    }
+                ],
+                "messages": msgs,
+                "metadata": {"verification": {"has_verification": score >= 4, "methods": ["pytest"], "status": "passed"}},
+            }
+
+        pos_rows = [_make_row(i, score=5, has_err_recovery=(i % 2 == 0)) for i in range(1, 5)]
+        neg_rows = [_make_row(100, score=2, has_err_recovery=False)]
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            for fmt in SUPPORTED_DATASET_FORMATS:
+                out_dir = Path(tmpd) / f"exp_{fmt}"
+                # Pass a true streaming generator to verify generator-safe `input_sessions` counting too!
+                gen_rows = (r for r in pos_rows)
+                rep = export_sft_dataset(
+                    gen_rows,
+                    output_dir=out_dir,
+                    dataset_format=fmt,
+                    negative_rows=neg_rows,
+                    reasoning_mode="inline",
+                    valid_ratio=0.25,
+                    test_ratio=0.0,
+                    seed=42,
+                    write_parquet=None if fmt == "verl" else True,
+                )
+                self.assertEqual(rep["input_sessions"], len(pos_rows), msg=f"format={fmt}")
+                self.assertTrue(rep["parquet_exported"], msg=f"format={fmt} should emit Parquet")
+                pq_train = out_dir / "train.parquet"
+                self.assertTrue(pq_train.is_file(), msg=f"Missing train.parquet for {fmt}")
+                raw_pq = pq_train.read_bytes()
+                self.assertTrue(raw_pq.startswith(b"PAR1") and raw_pq.endswith(b"PAR1"))
+
+                if pq is not None:
+                    tbl = pq.read_table(str(pq_train))
+                    self.assertEqual(tbl.num_rows, rep["train_records"], msg=f"PyArrow row count mismatch for {fmt}")
+                    if fmt == "verl":
+                        py_rows = tbl.to_pylist()
+                        self.assertIsInstance(py_rows[0]["prompt"], list)
+                        self.assertIn("role", py_rows[0]["prompt"][0])
+                        self.assertIsInstance(py_rows[0]["reward_model"], dict)
+                        self.assertIsInstance(py_rows[0]["extra_info"], dict)
+                    if (out_dir / "valid.parquet").is_file():
+                        vtbl = pq.read_table(str(out_dir / "valid.parquet"))
+                        self.assertEqual(vtbl.num_rows, rep["valid_records"])
+
+            # Verify convert_jsonl_to_parquet helper and HTTP /api/exports/1/download?file=train_parquet
+            verl_dir = Path(tmpd) / "exp_verl"
+            conv_pq = Path(tmpd) / "converted.parquet"
+            conv_n = convert_jsonl_to_parquet(verl_dir / "train.jsonl", conv_pq)
+            self.assertGreater(conv_n, 0)
+            if pq is not None:
+                self.assertEqual(pq.read_table(str(conv_pq)).num_rows, conv_n)
+
+            class _PqMockStore:
+                def get_export_run(self, rid: int) -> dict:
+                    return {"id": rid, "name": "verl-run", "output_dir": str(verl_dir)}
+
+            httpd = DualProtocolHTTPServer(("127.0.0.1", 0), create_handler(_PqMockStore()), ssl_context=None)
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            th.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/exports/1/download?file=train_parquet", timeout=5) as r_dl:
+                    self.assertEqual(r_dl.status, 200)
+                    self.assertIn("verl-run-train.parquet", r_dl.headers.get("Content-Disposition", ""))
+                    dl_bytes = r_dl.read()
+                    self.assertTrue(dl_bytes.startswith(b"PAR1") and dl_bytes.endswith(b"PAR1"))
+                    self.assertEqual(dl_bytes, (verl_dir / "train.parquet").read_bytes())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

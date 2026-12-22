@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .parquet_export import write_records_to_parquet
 from .privacy import SessionPrivacyFirewall, verify_zero_leaks
 
 PORTABLE_SCHEMA_VERSION = "opencode-sft/v2"
@@ -3285,8 +3286,9 @@ def export_sft_dataset(
     split_long_sessions: bool = True,
     trust_pre_scrubbed: bool = False,
     strip_harness_scaffolding: bool = False,
+    write_parquet: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Prepare, validate, deduplicate, split into train.jsonl + valid.jsonl (+ optional test.jsonl), and write report.json.
+    """Prepare, validate, deduplicate, split into train.jsonl + valid.jsonl (+ optional test.jsonl & .parquet), and write report.json.
     Never modifies the stored PostgreSQL archive; derives trainer-ready views non-destructively with low peak RSS."""
     output_dir.mkdir(parents=True, exist_ok=True)
     stats: Counter = Counter()
@@ -3298,8 +3300,11 @@ def export_sft_dataset(
         tool_mode = "native"
     if split_strategy not in ("repo_grouped", "random"):
         split_strategy = "repo_grouped"
+    effective_write_parquet = (dataset_format == "verl") if write_parquet is None else bool(write_parquet)
 
+    input_sessions_count = 0
     for row in session_rows:
+        input_sessions_count += 1
         rec, errs = prepare_portable_record(
             row,
             reasoning_mode=reasoning_mode,
@@ -3527,10 +3532,22 @@ def export_sft_dataset(
     train_path = output_dir / "train.jsonl"
     valid_path = output_dir / "valid.jsonl"
     test_path = output_dir / "test.jsonl"
+    train_parquet_path = output_dir / "train.parquet"
+    valid_parquet_path = output_dir / "valid.parquet"
+    test_parquet_path = output_dir / "test.parquet"
     dataset_info_path = output_dir / "dataset_info.json"
     report_path = output_dir / "report.json"
 
-    for stale_path in (train_path, valid_path, test_path, dataset_info_path, report_path):
+    for stale_path in (
+        train_path,
+        valid_path,
+        test_path,
+        train_parquet_path,
+        valid_parquet_path,
+        test_parquet_path,
+        dataset_info_path,
+        report_path,
+    ):
         try:
             stale_path.unlink(missing_ok=True)
         except OSError:
@@ -3549,6 +3566,34 @@ def export_sft_dataset(
         with test_path.open("w", encoding="utf-8") as fh:
             for r in test_records:
                 fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    parquet_written = False
+    if effective_write_parquet:
+        base_kv = {
+            "dataset_format": dataset_format,
+            "schema_version": PORTABLE_SCHEMA_VERSION,
+        }
+        if train_records:
+            write_records_to_parquet(
+                train_records,
+                train_parquet_path,
+                kv_metadata={**base_kv, "split": "train"},
+            )
+            parquet_written = True
+        if valid_records:
+            write_records_to_parquet(
+                valid_records,
+                valid_parquet_path,
+                kv_metadata={**base_kv, "split": "valid"},
+            )
+            parquet_written = True
+        if test_records:
+            write_records_to_parquet(
+                test_records,
+                test_parquet_path,
+                kv_metadata={**base_kv, "split": "test"},
+            )
+            parquet_written = True
 
     if dataset_format == "llama_factory":
         ds_base = output_dir.name
@@ -3591,6 +3636,13 @@ def export_sft_dataset(
         files_manifest["valid"] = str(valid_path)
     if test_records:
         files_manifest["test"] = str(test_path)
+    if parquet_written:
+        if train_records and train_parquet_path.is_file():
+            files_manifest["train_parquet"] = str(train_parquet_path)
+        if valid_records and valid_parquet_path.is_file():
+            files_manifest["valid_parquet"] = str(valid_parquet_path)
+        if test_records and test_parquet_path.is_file():
+            files_manifest["test_parquet"] = str(test_parquet_path)
     if dataset_format == "llama_factory":
         files_manifest["dataset_info"] = str(dataset_info_path)
 
@@ -3607,10 +3659,11 @@ def export_sft_dataset(
         "prefix_duplicates_dropped": dedup_dropped,
         "split_long_sessions": split_long_sessions,
         "strip_harness_scaffolding": strip_harness_scaffolding,
+        "parquet_exported": parquet_written,
         "oversized_sessions_split": int(stats.get("oversized_sessions_split", 0)),
         "student_context": student_context,
         "split_seed": seed,
-        "input_sessions": len(session_rows),
+        "input_sessions": input_sessions_count,
         "emitted_total": len(prepared),
         "train_records": len(train_records),
         "valid_records": len(valid_records),

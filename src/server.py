@@ -1536,6 +1536,9 @@ def create_handler(store: PostgresTraceStore):
                         "train": "train.jsonl",
                         "valid": "valid.jsonl",
                         "test": "test.jsonl",
+                        "train_parquet": "train.parquet",
+                        "valid_parquet": "valid.parquet",
+                        "test_parquet": "test.parquet",
                         "dataset_info": "dataset_info.json",
                         "report": "report.json",
                     }
@@ -1597,6 +1600,9 @@ def create_handler(store: PostgresTraceStore):
                         "train": "train.jsonl",
                         "valid": "valid.jsonl",
                         "test": "test.jsonl",
+                        "train_parquet": "train.parquet",
+                        "valid_parquet": "valid.parquet",
+                        "test_parquet": "test.parquet",
                         "dataset_info": "dataset_info.json",
                         "report": "report.json",
                     }
@@ -2078,6 +2084,8 @@ def create_handler(store: PostgresTraceStore):
                     deduplicate_prefixes = bool(body.get("deduplicate_prefixes", True))
                     split_long_sessions = bool(body.get("split_long_sessions", True))
                     strip_harness_scaffolding = bool(body.get("strip_harness_scaffolding", True))
+                    raw_write_pq = body.get("write_parquet")
+                    write_parquet = None if raw_write_pq is None else _parse_bool(raw_write_pq, False)
                     student_context = int(body.get("student_context") or 32768)
                     valid_ratio = float(body.get("valid_ratio") if body.get("valid_ratio") is not None else 0.05)
                     test_ratio = float(body.get("test_ratio") if body.get("test_ratio") is not None else 0.0)
@@ -2127,6 +2135,7 @@ def create_handler(store: PostgresTraceStore):
                         split_long_sessions=split_long_sessions,
                         trust_pre_scrubbed=True,
                         strip_harness_scaffolding=strip_harness_scaffolding,
+                        write_parquet=write_parquet,
                     )
                     run_row = store.record_export_run(
                         name=safe_name,
@@ -2139,6 +2148,7 @@ def create_handler(store: PostgresTraceStore):
                             "deduplicate_prefixes": deduplicate_prefixes,
                             "split_long_sessions": split_long_sessions,
                             "strip_harness_scaffolding": strip_harness_scaffolding,
+                            "write_parquet": bool(report.get("parquet_exported")),
                             "student_context": student_context,
                             "valid_ratio": valid_ratio,
                             "test_ratio": test_ratio,

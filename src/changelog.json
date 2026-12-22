@@ -1,8 +1,25 @@
 {
-  "version": "1.10.4",
+  "version": "1.10.5",
   "released_at": "2026-12-22",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "1.10.5",
+      "date": "2026-12-22",
+      "title": "Zero-Dependency Native Apache Parquet Exports (+0 MB Image Size)",
+      "highlights": [
+        {
+          "tag": "Export",
+          "title": "Built-In Pure-Python Apache Parquet v1 Writer (Zero Extra Dependencies)",
+          "desc": "Adds src/parquet_export.py using only Python stdlib (Thrift Compact Protocol + GZIP compression) to emit native train.parquet, valid.parquet, and test.parquet files with nested STRUCT and 3-level LIST<STRUCT> schemas readable by PyArrow, DuckDB, Polars, Hugging Face datasets, TRL, and veRL — adding +0 MB to the container image."
+        },
+        {
+          "tag": "UI",
+          "title": "Dataset Builder Parquet Toggle, Auto-Enabled veRL Parquet & Direct Download Links",
+          "desc": "Adds an Also Export Apache Parquet (.parquet) toggle in Dataset Builder (auto-enabled for veRL), exposes train_parquet/valid_parquet/test_parquet on /api/exports/<id>/download, and adds direct download links + curl pull snippets to Recent Dataset Exports."
+        }
+      ]
+    },
     {
       "version": "1.10.4",
       "date": "2026-12-22",

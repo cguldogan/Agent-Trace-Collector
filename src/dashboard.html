@@ -2948,7 +2948,7 @@
       <div class="form-grid">
         <div class="field">
           <label>Training Paradigm / Dataset Format <span class="tip tip-right" tabindex="0" data-tip="Exports standard portable JSONL schemas compatible with both NVIDIA (HuggingFace TRL, Unsloth, Axolotl, veRL) and Apple Silicon (Goekdeniz-Guelmez/mlx-lm-lora): SFT (messages+tools), Preference (DPO/ORPO/CPO/DSLA/Judge), GRPO/GSPO/Dr.GRPO/DAPO/KLPO (prompt+answer+type), or Online RL (Online DPO/XPO/PPO/RLHF).">?</span></label>
-          <select id="exFormat" onchange="previewExportCount()">
+          <select id="exFormat" onchange="onExportFormatChange()">
             <optgroup label="Cross-Platform (NVIDIA CUDA TRL/Unsloth &amp; Apple MLX-LM-LoRA)">
               <option value="sft" selected>SFT — Multi-Turn Chat &amp; Tool-Calls (SFT / QAT / DFT)</option>
               <option value="preference">Preference Pairs — DPO / ORPO / CPO / DSLA / Judge</option>
@@ -3071,6 +3071,7 @@
         <label class="chk"><input type="checkbox" id="exDedupPrefixes" checked /> Deduplicate Forked / Resumed Prefixes <span class="tip" tabindex="0" data-tip="Drops shorter forked/resumed sessions whose turn history is an exact prefix of a longer completed trajectory so early turns aren't overweighted.">?</span></label>
         <label class="chk"><input type="checkbox" id="exIncludeSub" checked onchange="previewExportCount()" /> Include Subagent Runs</label>
         <label class="chk"><input type="checkbox" id="exVerifOnly" onchange="previewExportCount()" /> Verified Trajectories Only</label>
+        <label class="chk"><input type="checkbox" id="exWriteParquet" /> Also Export Apache Parquet (<code>.parquet</code>) <span class="tip" tabindex="0" data-tip="Emits GZIP-compressed native Apache Parquet files (train.parquet / valid.parquet / test.parquet) alongside JSONL using a zero-dependency built-in writer — ready for veRL, Hugging Face datasets, TRL, DuckDB, and Polars. Auto-enabled for veRL.">?</span></label>
       </div>
       <details class="guide-box" style="margin-bottom:14px">
         <summary>Optional: Custom Portable System Prompt Override</summary>
@@ -4899,6 +4900,9 @@ async function loadStats() {
       : `<a href="/api/exports/${e.id}/download?file=train" style="color:var(--accent);margin-right:8px">train.jsonl</a>` +
         `${hasValidLink ? `<a href="/api/exports/${e.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>` : ''}` +
         `${(rep.files || {}).test ? `<a href="/api/exports/${e.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}` +
+        `${(rep.files || {}).train_parquet ? `<a href="/api/exports/${e.id}/download?file=train_parquet" style="color:var(--green);margin-right:8px" title="Native Apache Parquet (GZIP) for veRL / HF datasets / DuckDB">train.parquet</a>` : ''}` +
+        `${(rep.files || {}).valid_parquet ? `<a href="/api/exports/${e.id}/download?file=valid_parquet" style="color:var(--green);margin-right:8px">valid.parquet</a>` : ''}` +
+        `${(rep.files || {}).test_parquet ? `<a href="/api/exports/${e.id}/download?file=test_parquet" style="color:var(--green);margin-right:8px">test.parquet</a>` : ''}` +
         `${(rep.files || {}).dataset_info ? `<a href="/api/exports/${e.id}/download?file=dataset_info" style="color:var(--purple);margin-right:8px">dataset_info.json</a>` : ''}` +
         `<a href="/api/exports/${e.id}/download?file=report" style="color:var(--muted);margin-right:8px">report</a>`;
     const safeName = escJsSingle(e.name || '');
@@ -8571,6 +8575,15 @@ mlx_lm_lora.train --model &lt;model&gt; --train --train-mode sft --sft-loss-type
 # Standard OpenAI {"messages": [...], "tools": [...]} loads directly with max_seq_length=${ctx}`;
 }
 
+function onExportFormatChange() {
+  const fmtEl = document.getElementById('exFormat');
+  const pqEl = document.getElementById('exWriteParquet');
+  if (fmtEl && pqEl && fmtEl.value === 'verl') {
+    pqEl.checked = true;
+  }
+  previewExportCount();
+}
+
 async function runExport() {
   const btn = document.getElementById('exportBtn');
   const box = document.getElementById('exportResultBox');
@@ -8594,6 +8607,7 @@ async function runExport() {
       deduplicate_prefixes: document.getElementById('exDedupPrefixes').checked,
       split_long_sessions: document.getElementById('exSplitWindows').checked,
       strip_harness_scaffolding: document.getElementById('exStripScaffolding').checked,
+      write_parquet: Boolean(document.getElementById('exWriteParquet') && document.getElementById('exWriteParquet').checked),
       system_prompt: customSysPrompt || null,
       student_context: Number(document.getElementById('exContext').value),
       valid_ratio: Number(valRatioStr || 0),
@@ -8610,6 +8624,9 @@ async function runExport() {
     const run = d.export_run || {};
     const hasValid = Boolean((rep.files || {}).valid || Number(rep.valid_records || 0) > 0);
     const hasTest = Boolean((rep.files || {}).test);
+    const hasTrainPq = Boolean((rep.files || {}).train_parquet);
+    const hasValidPq = Boolean((rep.files || {}).valid_parquet);
+    const hasTestPq = Boolean((rep.files || {}).test_parquet);
     const hasDsInfo = Boolean((rep.files || {}).dataset_info);
     const estTok = rep.estimated_tokens || {};
     const ctxLim = Number(rep.student_context || payload.student_context || 0);
@@ -8651,12 +8668,15 @@ async function runExport() {
           <a href="/api/exports/${run.id}/download?file=train" style="color:var(--accent);margin:0 8px">train.jsonl</a>
           ${hasValid ? `<a href="/api/exports/${run.id}/download?file=valid" style="color:var(--accent);margin-right:8px">valid.jsonl</a>` : ''}
           ${hasTest ? `<a href="/api/exports/${run.id}/download?file=test" style="color:var(--accent);margin-right:8px">test.jsonl</a>` : ''}
+          ${hasTrainPq ? `<a href="/api/exports/${run.id}/download?file=train_parquet" style="color:var(--green);margin-right:8px">train.parquet</a>` : ''}
+          ${hasValidPq ? `<a href="/api/exports/${run.id}/download?file=valid_parquet" style="color:var(--green);margin-right:8px">valid.parquet</a>` : ''}
+          ${hasTestPq ? `<a href="/api/exports/${run.id}/download?file=test_parquet" style="color:var(--green);margin-right:8px">test.parquet</a>` : ''}
           ${hasDsInfo ? `<a href="/api/exports/${run.id}/download?file=dataset_info" style="color:var(--purple);margin-right:8px">dataset_info.json</a>` : ''}
           <a href="/api/exports/${run.id}/download?file=report" style="color:var(--accent)">report.json</a>
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:4px">1. Pull dataset onto a remote NVIDIA CUDA / DGX or Mac node (via LAN / Tailscale):</div>
         <pre>mkdir -p ./data/${esc(run.name)} &amp;&amp; \\
-curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=train" -o ./data/${esc(run.name)}/train.jsonl${hasValid ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=valid" -o ./data/${esc(run.name)}/valid.jsonl` : ''}${hasTest ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=test" -o ./data/${esc(run.name)}/test.jsonl` : ''}${hasDsInfo ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=dataset_info" -o ./data/${esc(run.name)}/dataset_info.json` : ''}</pre>
+curl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=train" -o ./data/${esc(run.name)}/train.jsonl${hasValid ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=valid" -o ./data/${esc(run.name)}/valid.jsonl` : ''}${hasTest ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=test" -o ./data/${esc(run.name)}/test.jsonl` : ''}${hasTrainPq ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=train_parquet" -o ./data/${esc(run.name)}/train.parquet` : ''}${hasValidPq ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=valid_parquet" -o ./data/${esc(run.name)}/valid.parquet` : ''}${hasTestPq ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=test_parquet" -o ./data/${esc(run.name)}/test.parquet` : ''}${hasDsInfo ? ` &amp;&amp; \\\ncurl -fSL "${esc(window.location.origin)}/api/exports/${run.id}/download?file=dataset_info" -o ./data/${esc(run.name)}/dataset_info.json` : ''}</pre>
         <div style="font-size:12px;color:var(--muted);margin:6px 0 4px">2. Ready-to-run Training Commands (<code>mlx-lm-lora</code> &amp; NVIDIA CUDA TRL / Unsloth):</div>
         <pre>${renderModeTrainingSnippets(rep.dataset_format || 'sft', run.name, rep.student_context)}</pre>
       </div>

@@ -1,3 +1,3 @@
 """Multi-agent SFT trace collector, privacy firewall, and dataset exporter."""
 
-__version__ = "1.10.4"
+__version__ = "1.10.5"
