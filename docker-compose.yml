@@ -19,6 +19,10 @@ services:
       - "random_page_cost=1.1"
       - "-c"
       - "jit=off"
+      - "-c"
+      - "checkpoint_timeout=15min"
+      - "-c"
+      - "autovacuum_vacuum_scale_factor=0.1"
     ports:
       - "127.0.0.1:5433:5432"
     environment:

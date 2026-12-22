@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import gc
 import logging
 import os
 import select
@@ -93,6 +95,26 @@ def is_archive_backup_dirty() -> bool:
         return _BACKUP_DIRTY
 
 
+_LIBC_MALLOC_TRIM: Any = None
+try:
+    _libc = ctypes.CDLL("libc.so.6")
+    _libc.malloc_trim.argtypes = [ctypes.c_size_t]
+    _libc.malloc_trim.restype = ctypes.c_int
+    _LIBC_MALLOC_TRIM = _libc.malloc_trim
+except Exception:
+    _LIBC_MALLOC_TRIM = None
+
+
+def _release_idle_memory() -> None:
+    """Return freed Python/glibc heap pages to the OS after bursty scan/backup/judge cycles."""
+    gc.collect()
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
+
+
 def maybe_run_archive_backup(
     store: Any,
     *,
@@ -139,6 +161,8 @@ def maybe_run_archive_backup(
     except Exception as exc:
         log.warning("archive backup snapshot failed: %s", exc)
         return 0
+    finally:
+        _release_idle_memory()
 
 
 def run_scan_cycle(
@@ -354,6 +378,7 @@ def run_scan_cycle(
         store,
         dirty=(total_sessions_upserted > 0 or total_files_rescued > 0),
     )
+    _release_idle_memory()
     return {
         "files_ingested": total_files_ingested,
         "sessions_upserted": total_sessions_upserted,
@@ -394,14 +419,18 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
     attempted_ids: Set[str] = set()
     max_rounds = 40 if drain_backlog else 1
 
+    can_lazy_load_msgs = hasattr(store, "get_session_messages")
     for _round in range(max_rounds):
+        fetch_kwargs: Dict[str, Any] = {
+            "limit": batch_limit,
+            "target_model": target_model,
+            "rejudge_outdated": rejudge_outdated,
+            "include_subagents": include_subagents,
+        }
+        if can_lazy_load_msgs:
+            fetch_kwargs["include_messages"] = False
         pending = [
-            r for r in store.fetch_unjudged_sessions(
-                limit=batch_limit,
-                target_model=target_model,
-                rejudge_outdated=rejudge_outdated,
-                include_subagents=include_subagents,
-            )
+            r for r in store.fetch_unjudged_sessions(**fetch_kwargs)
             if r["id"] not in attempted_ids
         ]
         if not pending:
@@ -457,7 +486,7 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                     "title": base_title,
                     "base_title": base_title,
                     "primary_model": r.get("primary_model") or "",
-                    "message_count": len(r.get("messages") or []),
+                    "message_count": int(r.get("message_count") or len(r.get("messages") or [])),
                     "phase": "judging",
                     "chunk_done": 0,
                     "chunk_total": 0,
@@ -537,8 +566,13 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                     and isinstance(cached_chunks_meta.get("hashes"), list)
                 ):
                     known_clean_hashes = cached_chunks_meta["hashes"]
+                row_msgs = (
+                    r["messages"]
+                    if "messages" in r and r["messages"] is not None
+                    else (store.get_session_messages(sid_local) if can_lazy_load_msgs else [])
+                )
                 return chosen_client.judge_messages(
-                    r["messages"],
+                    row_msgs,
                     int(r.get("tool_error_count") or 0),
                     chunk_workers=bg_chunk_workers,
                     progress_cb=_on_chunk,
@@ -598,6 +632,7 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
         log.info("LLM judge batch complete: scored=%d failed=%d", total_scored, total_failed)
     if total_scored > 0:
         maybe_run_archive_backup(store, dirty=True)
+    _release_idle_memory()
     return {"scored": total_scored, "failed": total_failed}
 
 
@@ -768,6 +803,7 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
     log.info("Auto-scrub quarantined finished: promoted=%d kept_quarantined=%d", promoted, kept)
     if promoted > 0:
         maybe_run_archive_backup(store, dirty=True)
+    _release_idle_memory()
     return {"promoted": promoted, "kept_quarantined": kept}
 
 

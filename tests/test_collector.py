@@ -3779,7 +3779,7 @@ class CollectorTestSuite(unittest.TestCase):
 
         # 1. Verify changelog bump >= v1.10.2
         loc = load_local_changelog()
-        self.assertEqual(loc["version"], "1.10.5")
+        self.assertEqual(loc["version"], "1.10.6")
         self.assertEqual(loc["released_at"], "2026-12-22")
 
         # 2. Verify single <script> tag invariant & zero-CDN CSS/HTML markers
@@ -5209,6 +5209,60 @@ class CollectorTestSuite(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_mega_session_slice_api_and_partial_pii_rescan_route(self) -> None:
+        """Verify auto_slice_over/turn_limit mega-session slicing and POST /api/llm/rescan-partial-coverage."""
+        import threading
+        import urllib.request
+
+        from src.server import DualProtocolHTTPServer, create_handler
+
+        huge_msgs = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"turn {i}"} for i in range(1500)]
+        small_msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+
+        class _SliceMockStore:
+            def __init__(self) -> None:
+                self.rescan_calls = 0
+
+            def get_session(self, sid: str) -> Optional[dict]:
+                if sid == "codex:mega":
+                    return {"id": sid, "agent": "codex", "messages": huge_msgs}
+                if sid == "codex:small":
+                    return {"id": sid, "agent": "codex", "messages": small_msgs}
+                return None
+
+            def queue_partial_pii_rescan(self) -> int:
+                self.rescan_calls += 1
+                return 58
+
+        ms = _SliceMockStore()
+        httpd = DualProtocolHTTPServer(("127.0.0.1", 0), create_handler(ms), ssl_context=None)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        th.start()
+        try:
+            # Mega session (>1200) gets sliced to 240 turns
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sessions/codex%3Amega?view=archive&auto_slice_over=1200&turn_limit=240", timeout=5) as r1:
+                d1 = json.loads(r1.read().decode("utf-8"))
+                self.assertTrue(d1["messages_sliced"])
+                self.assertEqual(d1["messages_total"], 1500)
+                self.assertEqual(len(d1["session"]["messages"]), 240)
+            # Normal session (<=1200) stays unsliced
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sessions/codex%3Asmall?view=archive&auto_slice_over=1200&turn_limit=240", timeout=5) as r2:
+                d2 = json.loads(r2.read().decode("utf-8"))
+                self.assertFalse(d2["messages_sliced"])
+                self.assertEqual(d2["messages_total"], 2)
+                self.assertEqual(len(d2["session"]["messages"]), 2)
+            # Partial-coverage rescan endpoint queues partial sessions
+            req_p = urllib.request.Request(f"http://127.0.0.1:{port}/api/llm/rescan-partial-coverage", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req_p, timeout=5) as r3:
+                d3 = json.loads(r3.read().decode("utf-8"))
+                self.assertTrue(d3["ok"])
+                self.assertEqual(d3["queued"], 58)
+                self.assertEqual(ms.rescan_calls, 1)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

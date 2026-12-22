@@ -2596,6 +2596,77 @@ class PostgresTraceStore:
         with self.connect() as conn:
             return conn.execute("SELECT * FROM sessions WHERE id = %s", (session_id,)).fetchone()
 
+    def get_session_messages(self, session_id: str) -> List[Dict[str, Any]]:
+        """Fetch only the `messages` JSONB array for a single session (keeps batch RAM bounded)."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT messages FROM sessions WHERE id = %s", (session_id,)).fetchone()
+            return list((row or {}).get("messages") or [])
+
+    def get_session_slice(
+        self,
+        session_id: str,
+        *,
+        turn_offset: int = 0,
+        turn_limit: int = 240,
+        auto_slice_over: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch session metadata and (when oversized or explicitly requested) slice `messages`
+        directly inside PostgreSQL so mega-sessions (7,000+ turns / 30+ MB JSON) open in <30 ms."""
+        off = max(0, int(turn_offset))
+        lim = max(1, int(turn_limit))
+        with self.connect() as conn:
+            meta_row = conn.execute(
+                """
+                SELECT id, agent, raw_session_id, parent_session_id, is_subagent, source_key,
+                       source_deleted, source_deleted_at, project, cwd, title, primary_model, models_used,
+                       started_at, updated_at, ingested_at, message_count, user_turn_count, assistant_turn_count,
+                       tool_call_count, tool_success_count, tool_error_count, has_thinking, has_verification,
+                       outcome, heuristic_score, llm_score, effective_score, judged_by_model, judged_at,
+                       task_type, difficulty, llm_pii_clean, llm_pii_findings, privacy_quarantine,
+                       privacy_approved, privacy_risk, judge, input_tokens, output_tokens,
+                       cache_read_tokens, cache_write_tokens, estimated_sft_tokens,
+                       COALESCE(estimated_cost_usd, 0)::float AS estimated_cost_usd,
+                       COALESCE(cache_savings_usd, 0)::float AS cache_savings_usd,
+                       tools_used, tool_definitions, COALESCE(tech_tags, '[]'::jsonb) AS tech_tags,
+                       COALESCE(signals, '[]'::jsonb) AS signals, metadata,
+                       jsonb_array_length(COALESCE(messages, '[]'::jsonb)) AS _actual_msg_len
+                FROM sessions
+                WHERE id = %s
+                """,
+                (session_id,),
+            ).fetchone()
+            if not meta_row:
+                return None
+            total_msgs = int(meta_row.pop("_actual_msg_len", 0) or 0)
+            if auto_slice_over > 0 and total_msgs <= auto_slice_over and off == 0:
+                full_row = conn.execute("SELECT messages FROM sessions WHERE id = %s", (session_id,)).fetchone()
+                meta_row["messages"] = list((full_row or {}).get("messages") or [])
+                meta_row["messages_total"] = total_msgs
+                meta_row["messages_sliced"] = False
+                return meta_row
+
+            sl_row = conn.execute(
+                """
+                SELECT COALESCE(
+                    (
+                        SELECT jsonb_agg(elem ORDER BY ord)
+                        FROM jsonb_array_elements(COALESCE(messages, '[]'::jsonb)) WITH ORDINALITY AS t(elem, ord)
+                        WHERE ord > %s AND ord <= %s
+                    ),
+                    '[]'::jsonb
+                ) AS sliced_messages
+                FROM sessions
+                WHERE id = %s
+                """,
+                (off, off + lim, session_id),
+            ).fetchone()
+            meta_row["messages"] = list((sl_row or {}).get("sliced_messages") or [])
+            meta_row["messages_total"] = total_msgs
+            meta_row["messages_offset"] = off
+            meta_row["messages_limit"] = lim
+            meta_row["messages_sliced"] = (off > 0) or (len(meta_row["messages"]) < total_msgs)
+            return meta_row
+
     def get_session_family(
         self,
         session_id: str,
@@ -2861,6 +2932,7 @@ class PostgresTraceStore:
         target_model: str = "",
         rejudge_outdated: bool = False,
         include_subagents: bool = False,
+        include_messages: bool = True,
     ) -> List[Dict[str, Any]]:
         clauses = [
             "(COALESCE(judged_by_model, '') = 'pending_single_rejudge' OR (COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE AND COALESCE(judged_by_model, '') <> 'skipped_by_user'))"
@@ -2877,10 +2949,11 @@ class PostgresTraceStore:
             clauses.append("(llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan'))")
         params.append(int(limit))
         where_sql = " AND ".join(clauses)
+        msg_col = ", messages" if include_messages else ""
         with self.connect() as conn:
             return conn.execute(
                 f"""
-                SELECT id, agent, primary_model, project, title, judged_by_model, privacy_quarantine, is_subagent, tool_error_count, messages, metadata
+                SELECT id, agent, primary_model, project, cwd, title, message_count, judged_by_model, privacy_quarantine, is_subagent, tool_error_count{msg_col}, metadata
                 FROM sessions
                 WHERE {where_sql}
                 ORDER BY (COALESCE(judged_by_model, '') = 'pending_single_rejudge') DESC,
@@ -2894,6 +2967,25 @@ class PostgresTraceStore:
                 """,
                 params,
             ).fetchall()
+
+    def queue_partial_pii_rescan(self) -> int:
+        """Queue sessions previously judged with partial PII chunk coverage for full-coverage re-scan."""
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE sessions
+                SET judged_by_model = 'pending_privacy_rescan'
+                WHERE llm_score IS NOT NULL
+                  AND COALESCE((metadata->'privacy'->>'pii_full_coverage')::boolean, TRUE) = FALSE
+                  AND COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE
+                  AND COALESCE(judged_by_model, '') NOT IN ('skipped_by_user', 'pending_single_rejudge', 'pending_privacy_rescan')
+                """
+            )
+            queued = int(cur.rowcount or 0)
+            if queued > 0:
+                conn.execute("SELECT pg_notify('trace_scan_wake', 'run_llm_judge')")
+            conn.commit()
+            return queued
 
     def count_pending_llm_sessions(self, *, target_model: str = "", rejudge_outdated: bool = False, include_subagents: bool = False) -> int:
         clauses = [
@@ -3769,6 +3861,12 @@ class PostgresTraceStore:
                           AND COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE
                           AND COALESCE(judged_by_model, '') <> 'skipped_by_user'
                     ) AS unjudged_backlog_count,
+                    COUNT(*) FILTER (
+                        WHERE llm_score IS NOT NULL
+                          AND COALESCE((metadata->'privacy'->>'pii_full_coverage')::boolean, TRUE) = FALSE
+                          AND COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE
+                          AND COALESCE(judged_by_model, '') NOT IN ('skipped_by_user', 'pending_single_rejudge', 'pending_privacy_rescan')
+                    ) AS partial_pii_cov_count,
                     (SELECT COUNT(*) FROM worker_heartbeats WHERE worker_id = 'primary') AS has_worker_hb,
                     (SELECT (last_heartbeat_at > NOW() - INTERVAL '3 minutes') FROM worker_heartbeats WHERE worker_id = 'primary') AS worker_fresh,
                     (SELECT EXTRACT(EPOCH FROM (NOW() - last_heartbeat_at))::int FROM worker_heartbeats WHERE worker_id = 'primary') AS worker_age_sec,
@@ -3876,7 +3974,20 @@ class PostgresTraceStore:
                 ),
             })
 
-        # 6. worker_alive
+        # 6. partial_pii_coverage (sessions previously judged under smaller chunk cap)
+        part_cnt = int(r.get("partial_pii_cov_count") or 0)
+        if llm_cfg.get("enabled", True) and part_cnt > 0:
+            part_pct = round((part_cnt / total_n) * 100.0, 1) if total_n > 0 else 0.0
+            checks.append({
+                "id": "partial_pii_coverage",
+                "label": "Partial PII Coverage",
+                "status": "info",
+                "count": part_cnt,
+                "pct": part_pct,
+                "message": f"{part_cnt} large session(s) ({part_pct}%) have partial chunk PII coverage — click Re-scan Partial to complete full sweep",
+            })
+
+        # 7. worker_alive
         has_hb = int(r.get("has_worker_hb") or 0) > 0
         worker_fresh = bool(r.get("worker_fresh"))
         worker_age = int(r["worker_age_sec"]) if r.get("worker_age_sec") is not None else None
@@ -3975,18 +4086,19 @@ class PostgresTraceStore:
             conn.commit()
         return updated
 
-    def export_backup_snapshot(self, out_path: str, keep_daily: int = 7) -> int:
+    def export_backup_snapshot(self, out_path: str, keep_daily: Optional[int] = None) -> int:
         """Atomically stream all archived sessions (including rescued `source_deleted=TRUE` rows
         and LLM curation judgments) to a gzipped JSONL snapshot on the host-mounted volume.
         Refuses to overwrite an existing non-empty snapshot if the database is unexpectedly empty."""
         abs_out = os.path.abspath(out_path)
         bdir = os.path.dirname(abs_out)
         os.makedirs(bdir, exist_ok=True)
-
-        def _json_default(val: Any) -> Any:
-            if isinstance(val, datetime):
-                return val.isoformat()
-            return str(val)
+        eff_keep_daily = (
+            int(keep_daily)
+            if keep_daily is not None
+            else max(0, int(os.environ.get("BACKUP_KEEP_DAILY", "3")))
+        )
+        comp_level = max(1, min(9, int(os.environ.get("BACKUP_GZIP_LEVEL", "5"))))
 
         with self.connect() as conn:
             total_row = conn.execute("SELECT COUNT(*) AS c FROM sessions").fetchone()
@@ -3997,9 +4109,9 @@ class PostgresTraceStore:
             tmp_path = f"{abs_out}.tmp.{os.getpid()}"
             written = 0
             try:
-                with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=3) as gz:
+                with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=comp_level) as gz:
                     with conn.cursor(name="backup_stream_cursor") as cur:
-                        cur.itersize = 200
+                        cur.itersize = 100
                         cur.execute(
                             "SELECT (to_jsonb(s) - 'effective_score')::text AS line FROM sessions s ORDER BY s.id"
                         )
@@ -4014,23 +4126,27 @@ class PostgresTraceStore:
                     except OSError:
                         pass
 
-        # Maintain one immutable daily snapshot (`sessions-YYYY-MM-DD.jsonl.gz`) for disaster recovery
-        if written > 0 and keep_daily > 0:
+        # Maintain immutable daily snapshots (`sessions-YYYY-MM-DD.jsonl.gz`) using hard-links when
+        # on the same filesystem (0 duplicate bytes for today's snapshot), bounded by BACKUP_KEEP_DAILY.
+        if written > 0 and eff_keep_daily > 0:
             day_tag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             daily_path = os.path.join(bdir, f"sessions-{day_tag}.jsonl.gz")
             if not os.path.isfile(daily_path):
                 try:
-                    import shutil
-                    shutil.copy2(abs_out, daily_path)
+                    os.link(abs_out, daily_path)
                 except OSError:
-                    pass
+                    try:
+                        import shutil
+                        shutil.copy2(abs_out, daily_path)
+                    except OSError:
+                        pass
             try:
                 dailies = sorted(
                     os.path.join(bdir, fn)
                     for fn in os.listdir(bdir)
                     if fn.startswith("sessions-20") and fn.endswith(".jsonl.gz")
                 )
-                for old_p in dailies[:-keep_daily]:
+                for old_p in dailies[:-eff_keep_daily]:
                     try:
                         os.remove(old_p)
                     except OSError:

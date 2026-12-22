@@ -4965,22 +4965,41 @@ function renderCorpusHealthBox(d) {
   const st = String(d.status || 'healthy').toLowerCase();
   let stCls = 'b-sig-ok';
   let stLabel = '✓ Healthy';
-  if (st === 'warning') { stCls = 'b-sig-err'; stLabel = '✕ Warning'; }
-  else if (st === 'advisory') { stCls = 'b-sig-warn'; stLabel = '⚠ Advisory'; }
+  if (st === 'warning' || st === 'error') { stCls = 'b-sig-err'; stLabel = '✕ Warning'; }
+  else if (st === 'advisory' || st === 'warn') { stCls = 'b-sig-warn'; stLabel = '⚠ Advisory'; }
   const checkedTip = `Checked ${fmtNum(d.checked_sessions || 0)} sessions`;
   const parts = [`<span class="badge ${stCls}" title="${esc(checkedTip)}">${stLabel}</span>`];
   (d.checks || []).forEach(c => {
-    const sev = String(c.severity || 'ok').toLowerCase();
-    const failCnt = Number(c.failing_count || 0);
+    const sev = String(c.severity || c.status || 'ok').toLowerCase();
+    const failCnt = Number(c.failing_count != null ? c.failing_count : (c.count || 0));
     let cls = 'b-sig-ok';
-    if (failCnt > 0) {
+    if (failCnt > 0 || sev === 'warn' || sev === 'warning' || sev === 'error') {
       cls = (sev === 'warning' || sev === 'error' || sev === 'high') ? 'b-sig-err' : 'b-sig-warn';
     }
     const lbl = c.label || c.id || 'check';
+    const tipTxt = c.detail || c.message || checkedTip;
     const txt = failCnt > 0 ? `${lbl}: ${fmtNum(failCnt)}` : `${lbl} ✓`;
-    parts.push(`<span class="badge ${cls}" title="${esc(c.detail || checkedTip)}">${esc(txt)}</span>`);
+    parts.push(`<span class="badge ${cls}" title="${esc(tipTxt)}">${esc(txt)}</span>`);
+    if (c.id === 'partial_pii_coverage' && failCnt > 0) {
+      parts.push(`<button type="button" onclick="triggerPartialPiiRescan(this)" style="padding:1px 8px;font-size:11px;border-color:var(--purple);color:var(--purple)" title="Queue all ${fmtNum(failCnt)} partial-coverage sessions for full-coverage PII sweep">↻ Re-scan Partial (${fmtNum(failCnt)})</button>`);
+    }
   });
   box.innerHTML = parts.join('');
+}
+
+async function triggerPartialPiiRescan(btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Queuing…'; }
+  try {
+    const r = await fetch('/api/llm/rescan-partial-coverage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Failed to queue partial rescan');
+    if (btn) btn.textContent = `Queued ${fmtNum(d.queued || 0)}`;
+    maybeLoadHealthChecks(true);
+    loadStats();
+  } catch (err) {
+    if (btn) { btn.disabled = false; btn.textContent = '↻ Retry'; }
+    alert('Partial rescan error: ' + err.message);
+  }
 }
 
 async function maybeLoadHealthChecks(force) {
@@ -8222,7 +8241,7 @@ function toggleFormatAllTurns() {
   }
 }
 
-async function reloadDrawer() {
+async function reloadDrawer(opts) {
   if (!activeSessionId) return;
   if (drawerFetchController) {
     try { drawerFetchController.abort(); } catch (_e) {}
@@ -8230,12 +8249,15 @@ async function reloadDrawer() {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   drawerFetchController = controller;
   const reqSessionId = activeSessionId;
+  const loadFullSession = Boolean(opts && opts.fullSession);
 
   const mode = document.getElementById('dMode').value;
   const reasoning = mode === 'drop' ? 'drop' : 'inline';
   const toolMode = mode === 'unified' ? 'unified' : 'native';
   const url = mode === 'archive'
-    ? `/api/sessions/${reqSessionId}?view=archive`
+    ? (loadFullSession
+        ? `/api/sessions/${reqSessionId}?view=archive`
+        : `/api/sessions/${reqSessionId}?view=archive&auto_slice_over=1200&turn_limit=240`)
     : `/api/sessions/${reqSessionId}?view=sft&reasoning=${reasoning}&tool_mode=${toolMode}`;
 
   let data;
@@ -8359,7 +8381,14 @@ async function reloadDrawer() {
   </div>`;
 
   const navToolbarHtml = renderDrawerNavToolbarHtml(msgs.length);
-  document.getElementById('dBody').innerHTML = auditHtml + navToolbarHtml + `<div id="dTurnsContainer">${renderAllDrawerTurnsHtml()}</div>`;
+  const totalServerMsgs = Number(data.messages_total || s.messages_total || msgs.length);
+  const slicedBannerHtml = (mode === 'archive' && Boolean(data.messages_sliced || s.messages_sliced) && totalServerMsgs > msgs.length)
+    ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;margin-bottom:10px;border:1px solid rgba(88,166,255,0.4);border-radius:8px;background:rgba(88,166,255,0.08);font-size:12px">
+        <span>⚡ <strong>Fast Mega-Session Preview:</strong> loaded first ${fmtNum(msgs.length)} of ${fmtNum(totalServerMsgs)} turns so the Drawer opens instantly.</span>
+        <button type="button" onclick="reloadDrawer({ fullSession: true })" style="padding:3px 10px;font-size:11.5px;border-color:var(--accent);color:var(--accent)">Load All ${fmtNum(totalServerMsgs)} Turns</button>
+      </div>`
+    : '';
+  document.getElementById('dBody').innerHTML = auditHtml + slicedBannerHtml + navToolbarHtml + `<div id="dTurnsContainer">${renderAllDrawerTurnsHtml()}</div>`;
   if (msgs.length > 80) {
     const rawTags = Array.isArray(s.tech_tags) ? s.tech_tags : [];
     const rawPinned = Array.isArray((s.metadata || {}).pinned_tech_tags)

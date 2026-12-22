@@ -1439,6 +1439,12 @@ def create_handler(store: PostgresTraceStore):
                     self._send_json(200, stats)
                     return
 
+                if path == "/api/llm/rescan-partial-coverage":
+                    fn = getattr(store, "queue_partial_pii_rescan", None)
+                    queued = int(fn()) if callable(fn) else 0
+                    self._send_json(200, {"ok": True, "queued": queued})
+                    return
+
                 if path == "/api/llm/config":
                     self._send_json(200, store.get_llm_config(mask_secret=True))
                     return
@@ -1462,7 +1468,42 @@ def create_handler(store: PostgresTraceStore):
 
                 if path.startswith("/api/sessions/"):
                     sid = unquote(path[len("/api/sessions/") :])
-                    row = store.get_session(sid)
+                    view = (qs.get("view") or ["both"])[0].strip().lower()
+                    turn_offset = max(0, int((qs.get("turn_offset") or ["0"])[0] or 0))
+                    raw_turn_limit = (qs.get("turn_limit") or [""])[0].strip()
+                    turn_limit = max(0, min(5000, int(raw_turn_limit))) if raw_turn_limit.isdigit() else 0
+                    raw_auto_over = (qs.get("auto_slice_over") or [""])[0].strip()
+                    auto_slice_over = max(0, int(raw_auto_over)) if raw_auto_over.isdigit() else 0
+
+                    if view == "archive" and (turn_limit > 0 or auto_slice_over > 0):
+                        slice_fn = getattr(store, "get_session_slice", None)
+                        if callable(slice_fn):
+                            row = slice_fn(
+                                sid,
+                                turn_offset=turn_offset,
+                                turn_limit=turn_limit or 240,
+                                auto_slice_over=auto_slice_over,
+                            )
+                        else:
+                            row = store.get_session(sid)
+                            if row:
+                                all_m = list(row.get("messages") or [])
+                                tot_m = len(all_m)
+                                eff_lim = turn_limit or 240
+                                if auto_slice_over > 0 and tot_m <= auto_slice_over and turn_offset == 0:
+                                    row = {**row, "messages_total": tot_m, "messages_sliced": False}
+                                else:
+                                    sl = all_m[turn_offset : turn_offset + eff_lim]
+                                    row = {
+                                        **row,
+                                        "messages": sl,
+                                        "messages_total": tot_m,
+                                        "messages_offset": turn_offset,
+                                        "messages_limit": eff_lim,
+                                        "messages_sliced": (turn_offset > 0) or (len(sl) < tot_m),
+                                    }
+                    else:
+                        row = store.get_session(sid)
                     if not row:
                         self._send_json(404, {"error": "session not found"})
                         return
@@ -1472,13 +1513,15 @@ def create_handler(store: PostgresTraceStore):
                         if callable(fam_fn)
                         else {"parent": None, "children": []}
                     )
-                    view = (qs.get("view") or ["both"])[0].strip().lower()
                     if view == "archive":
                         self._send_json(200, {
                             "session": row,
                             "family": family,
                             "sft_preview": None,
                             "sft_validation_errors": [],
+                            "messages_sliced": bool(row.get("messages_sliced", False)),
+                            "messages_total": int(row.get("messages_total") or len(row.get("messages") or [])),
+                            "messages_offset": int(row.get("messages_offset") or 0),
                         })
                         return
                     reasoning = (qs.get("reasoning") or ["inline"])[0]
@@ -1743,6 +1786,12 @@ def create_handler(store: PostgresTraceStore):
                         "application/json; charset=utf-8",
                         {"Set-Cookie": cookie_val},
                     )
+                    return
+
+                if path == "/api/llm/rescan-partial-coverage":
+                    fn = getattr(store, "queue_partial_pii_rescan", None)
+                    queued = int(fn()) if callable(fn) else 0
+                    self._send_json(200, {"ok": True, "queued": queued})
                     return
 
                 if path == "/api/llm/config":

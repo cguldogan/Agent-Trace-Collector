@@ -1,8 +1,35 @@
 {
-  "version": "1.10.5",
+  "version": "1.10.6",
   "released_at": "2026-12-22",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "1.10.6",
+      "date": "2026-12-22",
+      "title": "10x Lower Idle Worker RAM, 20x Smaller Mega-Session Drawer & Self-Healing Partial-PII Rescan",
+      "highlights": [
+        {
+          "tag": "Performance",
+          "title": "10x Lower Idle Worker Memory & Lazy On-Demand Message Loading",
+          "desc": "Fetches metadata-only batch rows in fetch_unjudged_sessions() and loads messages on demand per active worker thread, paired with gc.collect() + glibc malloc_trim(0) after scan/judge/backup bursts (dropping idle worker RSS from ~573 MiB to ~57 MiB)."
+        },
+        {
+          "tag": "UI",
+          "title": "20x Smaller Mega-Session Drawer Preview (Postgres-Side Turn Slicing)",
+          "desc": "Adds automatic Postgres-side turn slicing (?view=archive&auto_slice_over=1200&turn_limit=240) so 7,500+ turn / 30+ MB trajectories open in ~100ms (~466 KB gzipped instead of 9.3 MB) with a 1-click Load All Turns banner."
+        },
+        {
+          "tag": "Privacy",
+          "title": "Corpus Health Box Fix & 1-Click Partial-Coverage PII Re-Scan",
+          "desc": "Fixes health-check pill field mapping, surfaces large trajectories previously judged under partial chunk caps, and adds POST /api/llm/rescan-partial-coverage + a 1-click Re-scan Partial button."
+        },
+        {
+          "tag": "Storage",
+          "title": "48% Smaller Backup Rotation & PostgreSQL 16 Checkpoint/Autovacuum Tuning",
+          "desc": "Uses gzip level 5, configurable BACKUP_KEEP_DAILY (default 3) with same-filesystem hard-linking, plus checkpoint_timeout=15min and autovacuum_vacuum_scale_factor=0.1 in docker-compose.yml."
+        }
+      ]
+    },
     {
       "version": "1.10.5",
       "date": "2026-12-22",
