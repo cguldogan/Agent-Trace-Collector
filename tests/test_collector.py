@@ -153,6 +153,16 @@ class FakeMemoryStore:
 
 
 class CollectorTestSuite(unittest.TestCase):
+    _shared_rsa_key_pem: Optional[bytes] = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import subprocess
+        openssl_bin = shutil.which("openssl")
+        if openssl_bin:
+            res = subprocess.run([openssl_bin, "genrsa", "2048"], check=True, capture_output=True)
+            cls._shared_rsa_key_pem = res.stdout
+
     def setUp(self) -> None:
         self._old_env = dict(os.environ)
         os.environ["HOST_HOME"] = "/Users/jdoeuser"
@@ -3537,7 +3547,10 @@ class CollectorTestSuite(unittest.TestCase):
                 leaf_crt = cdir / "tls.crt"
                 csr = cdir / "tls.csr"
                 ext = cdir / "tls.ext"
-                subprocess.run([openssl_bin, "genrsa", "-out", str(ca_key), "2048"], check=True, capture_output=True)
+                if self._shared_rsa_key_pem:
+                    ca_key.write_bytes(self._shared_rsa_key_pem)
+                else:
+                    subprocess.run([openssl_bin, "genrsa", "-out", str(ca_key), "2048"], check=True, capture_output=True)
                 subprocess.run(
                     [
                         openssl_bin, "req", "-x509", "-new", "-nodes", "-key", str(ca_key),
@@ -3557,7 +3570,10 @@ class CollectorTestSuite(unittest.TestCase):
                     "keyUsage=digitalSignature,keyEncipherment\n",
                     encoding="utf-8",
                 )
-                subprocess.run([openssl_bin, "genrsa", "-out", str(leaf_key), "2048"], check=True, capture_output=True)
+                if self._shared_rsa_key_pem:
+                    leaf_key.write_bytes(self._shared_rsa_key_pem)
+                else:
+                    subprocess.run([openssl_bin, "genrsa", "-out", str(leaf_key), "2048"], check=True, capture_output=True)
                 subprocess.run([openssl_bin, "req", "-new", "-key", str(leaf_key), "-subj", "/CN=Agent Trace Collector", "-out", str(csr)], check=True, capture_output=True)
                 subprocess.run(
                     [openssl_bin, "x509", "-req", "-in", str(csr), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(leaf_crt), "-days", "825", "-sha256", "-extfile", str(ext)],
@@ -3619,7 +3635,7 @@ class CollectorTestSuite(unittest.TestCase):
                 srv_mod.CERTS_DIR = cdir
                 httpd = DualProtocolHTTPServer(("127.0.0.1", 0), create_handler(_PinMockStore()), ssl_context=ctx, certs_dir=cdir)
                 port = httpd.server_address[1]
-                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
                 th.start()
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tls/status", timeout=5) as r_tls:
@@ -3761,10 +3777,10 @@ class CollectorTestSuite(unittest.TestCase):
         from src.db import _DYNAMIC_EXT_TO_TAG, _TECH_TAG_PATTERNS
         from src.server import load_local_changelog
 
-        # 1. Verify changelog bump >= v1.10.2 (2026-12-21)
+        # 1. Verify changelog bump >= v1.10.2
         loc = load_local_changelog()
-        self.assertEqual(loc["version"], "1.10.3")
-        self.assertEqual(loc["released_at"], "2026-12-21")
+        self.assertEqual(loc["version"], "1.10.4")
+        self.assertEqual(loc["released_at"], "2026-12-22")
 
         # 2. Verify single <script> tag invariant & zero-CDN CSS/HTML markers
         dash_path = Path(__file__).resolve().parent.parent / "src" / "dashboard.html"
@@ -4370,7 +4386,7 @@ class CollectorTestSuite(unittest.TestCase):
                 mock_store = _SslPrefMockStore()
                 httpd_fb = DualProtocolHTTPServer(("127.0.0.1", 0), create_handler(mock_store), ssl_context=ctx_fb, certs_dir=cdir_fb)
                 port_fb = httpd_fb.server_address[1]
-                th_fb = threading.Thread(target=httpd_fb.serve_forever, daemon=True)
+                th_fb = threading.Thread(target=httpd_fb.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
                 th_fb.start()
                 try:
                     # Auto-fallback cert must serve 200 over HTTP so dashboard loads & opens SSL Setup Popup!
@@ -4662,7 +4678,7 @@ class CollectorTestSuite(unittest.TestCase):
         if (app_src / "favicon.svg").is_file() and (app_src / "favicon.ico").is_file() and (app_src / "apple-touch-icon.png").is_file():
             httpd = DualProtocolHTTPServer(("127.0.0.1", 0), create_handler(u_store), ssl_context=None)
             port = httpd.server_address[1]
-            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             th.start()
             try:
                 for route, expected_mime in (
@@ -4756,6 +4772,290 @@ class CollectorTestSuite(unittest.TestCase):
             """
             proc_h = subprocess.run([node_bin, "-e", js_heur_test], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True, timeout=15)
             self.assertEqual(proc_h.returncode, 0, msg=proc_h.stderr or proc_h.stdout)
+
+    def test_carbon_optimizations_backup_throttle_incremental_sqlite_chunk_memo_gzip_and_etag(self) -> None:
+        """Verify Phase 1-5 optimizations: backup cooldown throttling, zero-TOAST clean verdicts,
+        incremental OpenCode SQLite diffing, Pass-2 clean-chunk SHA-256 memoization, HTTP ETag/304,
+        counts_only /api/sessions, gzip /api/ingest + chunked laptop pusher, opt-in gzip download, and lazy Drawer counts."""
+        import gzip as _gzip
+        import subprocess
+        import threading
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+
+        from src.curation import JudgeClient
+        from src.db import PostgresTraceStore
+        from src.parsers import parse_iso_ts
+        from src.server import DualProtocolHTTPServer, create_handler
+        import src.server as srv_mod
+        from src.worker import is_archive_backup_dirty
+
+        # 1. Archive backup throttling respects min_age_sec & tracks dirty flag until force=True flush
+        mstore = FakeMemoryStore()
+        mstore.sessions["claude-code:s-bak"] = {"id": "claude-code:s-bak", "agent": "claude-code", "messages": []}
+        with tempfile.TemporaryDirectory() as tmpd:
+            bpath = os.path.join(tmpd, "_archive_backup", "sessions-latest.jsonl.gz")
+            self.assertEqual(maybe_run_archive_backup(mstore, dirty=True, min_age_sec=3600, backup_path=bpath), 1)
+            self.assertFalse(is_archive_backup_dirty())
+            # Second call within cooldown must NOT rewrite the 100 MB archive, and marks dirty=True
+            self.assertEqual(maybe_run_archive_backup(mstore, dirty=True, min_age_sec=3600, backup_path=bpath), 0)
+            self.assertTrue(is_archive_backup_dirty())
+            # Forced flush (e.g. SIGTERM / --backup-now) writes and clears dirty flag
+            self.assertEqual(maybe_run_archive_backup(mstore, force=True, backup_path=bpath), 1)
+            self.assertFalse(is_archive_backup_dirty())
+
+        # 2. Zero-TOAST clean verdict in PostgresTraceStore.save_llm_verdict
+        executed_sqls: list[str] = []
+
+        class _NoToastCursor:
+            def __init__(self, row: Any = None):
+                self._row = row
+
+            def fetchone(self) -> Any:
+                return self._row
+
+        class _NoToastConn:
+            def __enter__(self) -> "_NoToastConn":
+                return self
+
+            def __exit__(self, *a: Any) -> None:
+                pass
+
+            def execute(self, sql: str, params: Any = None) -> _NoToastCursor:
+                executed_sqls.append(sql)
+                if "SELECT title, project" in sql:
+                    return _NoToastCursor({
+                        "title": "Fix bug",
+                        "project": "demo",
+                        "cwd": "/workspace",
+                        "assistant_turn_count": 4,
+                        "estimated_sft_tokens": 1200,
+                        "privacy_quarantine": False,
+                        "privacy_risk": "clean",
+                        "metadata": {"privacy": {}},
+                    })
+                return _NoToastCursor(None)
+
+            def commit(self) -> None:
+                pass
+
+        ps = PostgresTraceStore.__new__(PostgresTraceStore)
+        ps._Jsonb = lambda x: x
+        ps.connect = lambda autocommit=False, direct=False: _NoToastConn()  # type: ignore[method-assign]
+        ok_clean = ps.save_llm_verdict(
+            "codex:clean-1",
+            {
+                "score": 5,
+                "completed": True,
+                "task_type": "bugfix",
+                "difficulty": "medium",
+                "topic": "Fix SQLite incremental scan",
+                "reason": "Clean verified fix.",
+                "tech_stacks": ["python", "sql-db"],
+                "pii_clean": True,
+                "pii_findings": [],
+                "pii_replacements": [],
+                "pii_full_coverage": True,
+                "pii_clean_chunk_hashes": ["abc123def456"],
+            },
+            judge_model="GLM-5.3",
+        )
+        self.assertTrue(ok_clean)
+        self.assertFalse(any("SELECT messages FROM sessions" in s for s in executed_sqls))
+        upd_sql = next(s for s in executed_sqls if "UPDATE sessions" in s)
+        self.assertNotIn("messages = %s", upd_sql)
+
+        # 3. Incremental OpenCode SQLite ingestion parses ONLY modified sessions
+        with tempfile.TemporaryDirectory() as tmpd:
+            db_path = os.path.join(tmpd, "opencode.db")
+            con = sqlite3.connect(db_path)
+            con.executescript(
+                """
+                CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, model TEXT, time_created INTEGER, time_updated INTEGER);
+                CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                """
+            )
+            for idx, (sid, upd_ms) in enumerate([("s1", 1700000100000), ("s2", 1700000200000), ("s3", 1700000300000)], start=1):
+                con.execute("INSERT INTO session VALUES (?, NULL, '/Users/jdoeuser/src/demo', ?, 'claude-opus-5-5', ?, ?)", (sid, f"Task {idx}", upd_ms - 1000, upd_ms))
+                con.execute("INSERT INTO message VALUES (?, ?, ?, ?)", (f"u{idx}", sid, upd_ms - 500, json.dumps({"role": "user"})))
+                con.execute("INSERT INTO part VALUES (?, ?, ?, ?, ?)", (f"pu{idx}", f"u{idx}", sid, upd_ms - 500, json.dumps({"type": "text", "text": f"Fix issue {idx}"})))
+                con.execute("INSERT INTO message VALUES (?, ?, ?, ?)", (f"a{idx}", sid, upd_ms, json.dumps({"role": "assistant", "modelID": "claude-opus-5-5"})))
+                con.execute("INSERT INTO part VALUES (?, ?, ?, ?, ?)", (f"pa{idx}", f"a{idx}", sid, upd_ms, json.dumps({"type": "text", "text": f"Resolved issue {idx} and tests pass."})))
+            con.commit()
+            con.close()
+
+            known = {
+                "opencode:s1": (parse_iso_ts(1700000100000), 2),
+                "opencode:s2": (parse_iso_ts(1700000200000), 2),
+                "opencode:s3": (parse_iso_ts(1700000299000), 2),  # stale timestamp -> must re-parse!
+            }
+            inc_sessions = parse_opencode_db(tmpd, known_sessions=known)
+            self.assertEqual([s.id for s in inc_sessions], ["opencode:s3"])
+
+        # 4. Pass-2 clean-chunk SHA-256 memoization skips unchanged prefix chunks
+        jc = JudgeClient.from_config({"max_input_chars": 12000, "enable_pii_audit": True})
+        chunk_calls = {"n": 0}
+
+        def _memo_post(payload: Any) -> dict:
+            usr_txt = payload["messages"][1]["content"]
+            if usr_txt.startswith("TRANSCRIPT CHUNK "):
+                chunk_calls["n"] += 1
+                return {"choices": [{"message": {"content": '{"pii_clean": true, "sensitive_domain": false, "pii_findings": [], "pii_replacements": []}'}}]}
+            return {"choices": [{"message": {"content": '{"score": 5, "completed": true, "task_type": "feature", "difficulty": "medium", "topic": "API", "reason": "OK", "pii_clean": true, "sensitive_domain": false, "pii_findings": [], "pii_replacements": []}'}}]}
+
+        jc._post_chat = _memo_post  # type: ignore[method-assign]
+        long_msgs = [
+            {"role": "user", "content": "Build service"},
+            *[{"role": "tool", "content": "\n".join(f"rec_{b}_{k} = {k * 13}" for k in range(400))} for b in range(4)],
+            {"role": "assistant", "content": "Built cleanly."},
+        ]
+        v1 = jc.judge_messages(long_msgs, chunk_workers=2)
+        assert v1 is not None
+        first_chunk_calls = chunk_calls["n"]
+        self.assertGreaterEqual(first_chunk_calls, 2)
+        saved_hashes = v1.get("pii_clean_chunk_hashes") or []
+        self.assertEqual(len(saved_hashes), first_chunk_calls)
+
+        # Re-judging the exact same chunks with known_clean_chunk_hashes performs 0 Pass-2 calls!
+        chunk_calls["n"] = 0
+        v2 = jc.judge_messages(long_msgs, chunk_workers=2, known_clean_chunk_hashes=saved_hashes)
+        assert v2 is not None
+        self.assertEqual(chunk_calls["n"], 0)
+        self.assertTrue(v2["pii_full_coverage"])
+
+        # 5. Server ETag/304, cached /api/tls/status, counts_only /api/sessions, gzip /api/ingest & laptop pusher, opt-in gzip download
+        with tempfile.TemporaryDirectory() as tmpd:
+            exp_dir = Path(tmpd) / "exp1"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            train_payload = (json.dumps({"messages": [{"role": "user", "content": "hi"}]}) + "\n").encode("utf-8") * 20
+            (exp_dir / "train.jsonl").write_bytes(train_payload)
+
+            ingested_batches: list[int] = []
+            list_limits_seen: list[int] = []
+
+            class _OptMockStore:
+                def list_sessions(self, filters: dict, limit: int = 100, offset: int = 0) -> dict:
+                    list_limits_seen.append(limit)
+                    return {"total": 7, "total_estimated_sft_tokens": 42000, "sessions": [], "active_items": []}
+
+                def get_export_run(self, rid: int) -> dict:
+                    return {"id": rid, "name": "opt-exp", "output_dir": str(exp_dir)}
+
+                def upsert_remote_sessions_batch(self, items: list) -> int:
+                    ingested_batches.append(len(items))
+                    return len(items)
+
+            orig_tok = srv_mod.INGEST_TOKEN
+            srv_mod.INGEST_TOKEN = "test-opt-token-123"
+            httpd = DualProtocolHTTPServer(("127.0.0.1", 0), create_handler(_OptMockStore()), ssl_context=None, certs_dir=Path(tmpd))
+            httpd.tls_info = {
+                "present": False, "ca_present": False, "sans": [], "auto_fallback": False,
+                "ssl_configured": False, "mode": "none", "apple_398d_compliant": True,
+            }
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            th.start()
+            try:
+                # 5a. ETag & 304 Not Modified on GET /
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r1:
+                    etag = r1.headers.get("ETag")
+                    self.assertTrue(etag)
+                    self.assertEqual(r1.headers.get("Cache-Control"), "no-cache")
+                req_304 = urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"If-None-Match": etag})
+                with self.assertRaises(urllib.error.HTTPError) as cm304:
+                    urllib.request.urlopen(req_304, timeout=5)
+                self.assertEqual(cm304.exception.code, 304)
+                cm304.exception.close()
+
+                # 5b. Cached /api/tls/status never calls inspect_tls_certificate (0 openssl forks)
+                with patch.object(srv_mod, "inspect_tls_certificate", side_effect=AssertionError("must use cached tls_info")):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tls/status", timeout=5) as r_tls:
+                        self.assertEqual(r_tls.status, 200)
+
+                # 5c. counts_only=1 passes limit=0
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sessions?counts_only=1&limit=1", timeout=5) as r_cnt:
+                    cnt_doc = json.loads(r_cnt.read().decode("utf-8"))
+                    self.assertEqual(cnt_doc["total"], 7)
+                    self.assertEqual(list_limits_seen[-1], 0)
+
+                # 5d. Opt-in streaming gzip on /api/exports/1/download?file=train&compress=gzip
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/exports/1/download?file=train&compress=gzip", timeout=5) as r_gz:
+                    self.assertEqual(r_gz.headers.get("Content-Type"), "application/gzip")
+                    self.assertEqual(_gzip.decompress(r_gz.read()), train_payload)
+
+                # 5e. Chunked gzipped laptop/push_traces.py + state.json checkpointing
+                import laptop.push_traces as pusher
+
+                cc_dir = Path(tmpd) / "claude_proj" / "demo"
+                (cc_dir / "ses-main" / "subagents").mkdir(parents=True, exist_ok=True)
+                sample_lines = [
+                    {"type": "user", "uuid": "u1", "parentUuid": None, "cwd": "/Users/jdoeuser/src/demo", "timestamp": "2026-12-20T10:00:00Z", "message": {"role": "user", "content": "Run pytest " + ("x" * 600)}},
+                    {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "timestamp": "2026-12-20T10:00:05Z", "message": {"id": "m1", "role": "assistant", "model": "claude-opus-5-5", "usage": {"input_tokens": 50, "output_tokens": 20}, "content": [{"type": "text", "text": "All tests pass cleanly."}]}},
+                ]
+                (cc_dir / "ses-main.jsonl").write_text("\n".join(json.dumps(x) for x in sample_lines) + "\n", encoding="utf-8")
+                (cc_dir / "ses-main" / "subagents" / "agent-sub1.jsonl").write_text("\n".join(json.dumps(x) for x in sample_lines) + "\n", encoding="utf-8")
+                st_file = os.path.join(tmpd, "push_state.json")
+                rc1 = pusher.main([
+                    "--url", f"http://127.0.0.1:{port}",
+                    "--token", "test-opt-token-123",
+                    "--device-id", "macbook",
+                    "--claude-dir", str(Path(tmpd) / "claude_proj"),
+                    "--state-path", st_file,
+                    "--batch-sessions", "1",
+                ])
+                self.assertEqual(rc1, 0)
+                self.assertEqual(ingested_batches, [1, 1])
+                self.assertTrue(os.path.isfile(st_file))
+                # Second run must push 0 sessions because state.json checkpointed both files
+                ingested_batches.clear()
+                rc2 = pusher.main([
+                    "--url", f"http://127.0.0.1:{port}",
+                    "--token", "test-opt-token-123",
+                    "--device-id", "macbook",
+                    "--claude-dir", str(Path(tmpd) / "claude_proj"),
+                    "--state-path", st_file,
+                    "--batch-sessions", "1",
+                ])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(ingested_batches, [])
+            finally:
+                srv_mod.INGEST_TOKEN = orig_tok
+                httpd.shutdown()
+                httpd.server_close()
+
+        # 6. Frontend deferred tech-pin counts skip synchronous full-corpus regex scanning on first paint
+        node_bin = shutil.which("node")
+        if node_bin:
+            js_defer = r"""
+            const fs = require('fs'), vm = require('vm');
+            const html = fs.readFileSync('src/dashboard.html', 'utf8');
+            const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+            const els = {};
+            const mkEl = (id) => ({ id, innerHTML:'', textContent:'', value:'', classList:{add(){},remove(){},toggle(){},contains:()=>false}, style:{}, addEventListener(){}, options:[], add(){}, querySelectorAll:()=>[] });
+            const sb = {
+              console, setTimeout: () => 1, clearTimeout: () => {}, encodeURIComponent, decodeURIComponent, URLSearchParams,
+              Option: function(){}, navigator: {}, localStorage: { getItem: () => '', setItem: () => {} },
+              window: { innerWidth: 1280, location: { protocol: 'http:', host: '127.0.0.1:8430', pathname: '/', search: '', origin: 'http://127.0.0.1:8430' }, isSecureContext: false },
+              fetch: async () => ({ ok: true, json: async () => ({}) }),
+              document: { visibilityState: 'visible', cookie: '', body: mkEl('body'), activeElement: null, addEventListener(){}, querySelectorAll:()=>[], querySelector:()=>mkEl(''), createElement:()=>mkEl(''), getElementById: id => (els[id] = els[id] || mkEl(id)) },
+            };
+            vm.createContext(sb);
+            vm.runInContext(script, sb);
+            vm.runInContext(`
+              activeDrawerSession = { id: 'codex:big', tech_tags: ['python', 'go', 'rust'], metadata: {} };
+              activeDrawerMsgs = Array.from({length: 400}, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'turn ' + i + ' go test ./...' }));
+              drawerTechIndexCache = null;
+              drawerTechIndexMsgsRef = null;
+              activeDrawerTechSlug = '';
+              const hDeferred = renderDrawerTechPinsSection(activeDrawerSession, { deferCounts: true });
+              if (!hDeferred.includes("onDrawerTechPinClick('go', event)")) throw new Error('Missing deferred pin');
+              if (drawerTechIndexCache && drawerTechIndexCache.size > 0) throw new Error('Expected 0 sync regex indexes when deferCounts=true, got ' + drawerTechIndexCache.size);
+            `, sb);
+            """
+            proc_d = subprocess.run([node_bin, "-e", js_defer], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc_d.returncode, 0, msg=proc_d.stderr or proc_d.stdout)
 
 
 if __name__ == "__main__":

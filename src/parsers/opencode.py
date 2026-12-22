@@ -23,7 +23,7 @@ import tempfile
 from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session
+from . import NormalizedSession, finalize_session, parse_iso_ts
 
 
 # Tables the parser may read. Everything else (OpenCode/Kilo `credential` with plaintext provider keys,
@@ -504,8 +504,35 @@ def _convert_v2_session(
     )
 
 
+def _chunked_ids(ids: List[str], chunk_size: int = 400) -> List[List[str]]:
+    return [ids[i : i + chunk_size] for i in range(0, len(ids), chunk_size)]
+
+
+def _session_needs_ingest(
+    full_id: str,
+    sdict: Dict[str, Any],
+    known_sessions: Optional[Dict[str, Tuple[Optional[str], int]]],
+) -> bool:
+    if not known_sessions:
+        return True
+    prev = known_sessions.get(full_id)
+    if prev is None:
+        return True
+    prev_upd_iso, prev_msg_cnt = prev
+    if prev_msg_cnt <= 0:
+        return True
+    cur_upd_iso = parse_iso_ts(sdict.get("time_updated"))
+    if not cur_upd_iso or not prev_upd_iso:
+        return True
+    return cur_upd_iso != prev_upd_iso
+
+
 def parse_opencode_db(
-    root_dir: str, *, db_filename: str = "opencode.db", agent: str = "opencode"
+    root_dir: str,
+    *,
+    db_filename: str = "opencode.db",
+    agent: str = "opencode",
+    known_sessions: Optional[Dict[str, Tuple[Optional[str], int]]] = None,
 ) -> List[NormalizedSession]:
     db_path = os.path.join(root_dir, db_filename)
     if not os.path.isfile(db_path):
@@ -518,36 +545,90 @@ def parse_opencode_db(
         tables = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
         if {"session", "message", "part"}.issubset(tables):
-            parts_by_msg: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-            for prow in con.execute("SELECT message_id, data FROM part ORDER BY time_created ASC, id ASC"):
-                try:
-                    parts_by_msg[str(prow["message_id"])].append(json.loads(prow["data"]))
-                except Exception:
-                    continue
-
-            msgs_by_ses: Dict[str, List[Tuple[str, int, str]]] = defaultdict(list)
-            for mrow in con.execute("SELECT id, session_id, time_created, data FROM message ORDER BY time_created ASC, id ASC"):
-                msgs_by_ses[str(mrow["session_id"])].append((str(mrow["id"]), int(mrow["time_created"] or 0), str(mrow["data"])))
-
+            v1_sessions: List[Dict[str, Any]] = []
             for srow in con.execute(_session_select(con, "session")):
                 sdict = dict(srow)
                 sid = str(sdict["id"])
-                norm = _convert_v1_session(sdict, msgs_by_ses.get(sid, []), parts_by_msg, db_path, agent=agent)
-                if norm:
-                    emitted[norm.id] = norm
+                full_id = f"{agent}:{sid}"
+                if _session_needs_ingest(full_id, sdict, known_sessions):
+                    v1_sessions.append(sdict)
+
+            if v1_sessions:
+                changed_ids = [str(s["id"]) for s in v1_sessions]
+                part_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(part)")}
+                msgs_by_ses: Dict[str, List[Tuple[str, int, str]]] = defaultdict(list)
+                parts_by_msg: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+
+                if known_sessions:
+                    for batch in _chunked_ids(changed_ids):
+                        ph = ",".join("?" for _ in batch)
+                        for mrow in con.execute(
+                            f"SELECT id, session_id, time_created, data FROM message WHERE session_id IN ({ph}) ORDER BY time_created ASC, id ASC",
+                            batch,
+                        ):
+                            msgs_by_ses[str(mrow["session_id"])].append(
+                                (str(mrow["id"]), int(mrow["time_created"] or 0), str(mrow["data"]))
+                            )
+                        if "session_id" in part_cols:
+                            p_sql = f"SELECT message_id, data FROM part WHERE session_id IN ({ph}) ORDER BY time_created ASC, id ASC"
+                        else:
+                            p_sql = f"SELECT message_id, data FROM part WHERE message_id IN (SELECT id FROM message WHERE session_id IN ({ph})) ORDER BY time_created ASC, id ASC"
+                        for prow in con.execute(p_sql, batch):
+                            try:
+                                parts_by_msg[str(prow["message_id"])].append(json.loads(prow["data"]))
+                            except Exception:
+                                continue
+                else:
+                    for prow in con.execute("SELECT message_id, data FROM part ORDER BY time_created ASC, id ASC"):
+                        try:
+                            parts_by_msg[str(prow["message_id"])].append(json.loads(prow["data"]))
+                        except Exception:
+                            continue
+                    for mrow in con.execute("SELECT id, session_id, time_created, data FROM message ORDER BY time_created ASC, id ASC"):
+                        msgs_by_ses[str(mrow["session_id"])].append(
+                            (str(mrow["id"]), int(mrow["time_created"] or 0), str(mrow["data"]))
+                        )
+
+                for sdict in v1_sessions:
+                    sid = str(sdict["id"])
+                    norm = _convert_v1_session(sdict, msgs_by_ses.get(sid, []), parts_by_msg, db_path, agent=agent)
+                    if norm:
+                        emitted[norm.id] = norm
 
         if {"session_v2", "session_message"}.issubset(tables):
-            v2_msgs: Dict[str, List[Tuple[str, str, str]]] = defaultdict(list)
-            for mrow in con.execute("SELECT id, session_id, type, data FROM session_message ORDER BY seq ASC, time_created ASC"):
-                v2_msgs[str(mrow["session_id"])].append((str(mrow["id"]), str(mrow["type"]), str(mrow["data"])))
-
+            v2_sessions: List[Dict[str, Any]] = []
             for srow in con.execute(_session_select(con, "session_v2")):
                 sdict = dict(srow)
                 sid = str(sdict["id"])
                 full_id = f"{agent}:{sid}"
-                norm = _convert_v2_session(sdict, v2_msgs.get(sid, []), db_path, agent=agent)
-                if norm and (full_id not in emitted or norm.message_count > emitted[full_id].message_count):
-                    emitted[full_id] = norm
+                if _session_needs_ingest(full_id, sdict, known_sessions):
+                    v2_sessions.append(sdict)
+
+            if v2_sessions:
+                v2_msgs: Dict[str, List[Tuple[str, str, str]]] = defaultdict(list)
+                if known_sessions:
+                    changed_v2_ids = [str(s["id"]) for s in v2_sessions]
+                    for batch in _chunked_ids(changed_v2_ids):
+                        ph = ",".join("?" for _ in batch)
+                        for mrow in con.execute(
+                            f"SELECT id, session_id, type, data FROM session_message WHERE session_id IN ({ph}) ORDER BY seq ASC, time_created ASC",
+                            batch,
+                        ):
+                            v2_msgs[str(mrow["session_id"])].append(
+                                (str(mrow["id"]), str(mrow["type"]), str(mrow["data"]))
+                            )
+                else:
+                    for mrow in con.execute("SELECT id, session_id, type, data FROM session_message ORDER BY seq ASC, time_created ASC"):
+                        v2_msgs[str(mrow["session_id"])].append(
+                            (str(mrow["id"]), str(mrow["type"]), str(mrow["data"]))
+                        )
+
+                for sdict in v2_sessions:
+                    sid = str(sdict["id"])
+                    full_id = f"{agent}:{sid}"
+                    norm = _convert_v2_session(sdict, v2_msgs.get(sid, []), db_path, agent=agent)
+                    if norm and (full_id not in emitted or norm.message_count > emitted[full_id].message_count):
+                        emitted[full_id] = norm
     finally:
         con.close()
         if tmpdir:

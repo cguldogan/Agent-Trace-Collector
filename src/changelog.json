@@ -1,8 +1,35 @@
 {
-  "version": "1.10.3",
-  "released_at": "2026-12-21",
+  "version": "1.10.4",
+  "released_at": "2026-12-22",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "1.10.4",
+      "date": "2026-12-22",
+      "title": "End-to-End Performance Overhaul: Connection Pooling, Zero-TOAST Verdicts, Incremental SQLite, Streaming Exports & Smooth UI",
+      "highlights": [
+        {
+          "tag": "Performance",
+          "title": "Backup Cooldown Throttling, psycopg Connection Pooling & PostgreSQL 16 Tuning",
+          "desc": "Stops back-to-back full-DB .jsonl.gz re-dumps on single-session updates (honoring BACKUP_MIN_INTERVAL_SEC with dirty tracking and SIGTERM flush), adds thread-safe psycopg_pool connection pooling, debounces worker heartbeats, tunes Postgres 16 memory/WAL/JIT flags, and drops unused metadata GIN bloat while adding timeline & unjudged-queue indexes."
+        },
+        {
+          "tag": "Database",
+          "title": "Watermark-Cached /api/stats, Zero-TOAST Clean Verdicts & 75%+ Lower Export Peak RAM",
+          "desc": "Eliminates duplicate JSONB unnest scans on 2.2s live polls, skips reading/rewriting multi-MB messages TOAST blobs on clean LLM verdicts, adds counts_only=1 for Dataset Builder preview, and streams SFT/DPO/GRPO exports via server-side Postgres cursors without duplicating the corpus in RAM."
+        },
+        {
+          "tag": "Ingestion",
+          "title": "Incremental OpenCode/Kilo SQLite Diffing, 3x Faster Privacy Regexes & Keep-Alive Parallel Judge",
+          "desc": "Parses only changed sessions from opencode.db/kilo.db instead of rescanning full history, unifies file discovery onto single-pass os.scandir, adds C-level literal pre-guards to the privacy firewall, adds HTTP keep-alive + semaphore-bounded parallel Pass-2 chunks + SHA-256 clean-chunk memoization, and upgrades laptop/push_traces.py to chunked gzipped uploads with per-chunk resume checkpoints."
+        },
+        {
+          "tag": "UI",
+          "title": "Instant Drawer First Paint, Fingerprint-Gated Auto-Polling, Bounded DOM Virtualization & ETag Caching",
+          "desc": "Defers heavy multi-tag regex turn counting to requestIdleCallback, skips redundant innerHTML rebuilds during 2.2s polling (protecting active clicks & tooltips), bounds infinite scroll to 300 live DOM turn cards, chunks Format All via requestAnimationFrame, reuses cached TLS cert status (0 openssl forks), and adds ETag/304 caching on GET /."
+        }
+      ]
+    },
     {
       "version": "1.10.3",
       "date": "2026-12-21",

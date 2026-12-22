@@ -6,7 +6,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import curation as _curation_mod
 from ..curation import derive_outcome_and_verdict
@@ -59,8 +59,78 @@ class NormalizedSession:
     estimated_sft_tokens: int = 0
     tools_used: List[str] = field(default_factory=list)
     tool_definitions: List[Dict[str, Any]] = field(default_factory=list)
+    tech_tags: Optional[List[str]] = None
     messages: List[Dict[str, Any]] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def scandir_files_with_stat(
+    root_dir: str,
+    *,
+    suffix: str = ".jsonl",
+    exclude_basenames: Tuple[str, ...] = (),
+) -> List[Tuple[str, int, int]]:
+    """Single-pass recursive `os.scandir` returning sorted `(path, mtime_ns, size_bytes)` tuples.
+    Avoids 3x redundant VirtioFS `stat()` syscalls compared to `glob.glob` + `isfile` + `os.stat`."""
+    if not root_dir or not os.path.isdir(root_dir):
+        return []
+    out: List[Tuple[str, int, int]] = []
+    stack: List[str] = [root_dir]
+    excl = set(exclude_basenames)
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=True):
+                            if suffix and not name.endswith(suffix):
+                                continue
+                            if excl and name in excl:
+                                continue
+                            st = entry.stat(follow_symlinks=True)
+                            out.append((entry.path, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def _fast_msgs_chars(messages: Sequence[Dict[str, Any]]) -> int:
+    """Estimate JSON payload character length without allocating a full `json.dumps` string."""
+    total = 2
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        total += 48
+        c = m.get("content")
+        if isinstance(c, str):
+            total += len(c)
+        elif c is not None:
+            total += len(str(c))
+        rc = m.get("reasoning_content")
+        if isinstance(rc, str):
+            total += len(rc) + 24
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                total += 64
+                fn = tc.get("function") or {}
+                if isinstance(fn, dict):
+                    total += len(str(fn.get("name") or ""))
+                    args = fn.get("arguments")
+                    if isinstance(args, str):
+                        total += len(args)
+                    elif args is not None:
+                        total += len(str(args))
+    return total
 
 
 def parse_iso_ts(val: Any) -> Optional[str]:
@@ -168,17 +238,16 @@ def finalize_session(
     title = fw.scrub_text(title, is_assistant_target=False)[:160]
     safe_project = fw.scrub_text(project, is_assistant_target=False)[:120]
 
-    # 4. Quality scoring, verification detection & trajectory signals
+    # 4. Quality scoring, verification detection & trajectory signals (single pass — zero duplicate calls)
     outcome, verif_info, verdict = derive_outcome_and_verdict(scrubbed_messages, tool_outcomes)
-    detect_fn = getattr(_curation_mod, "detect_trajectory_signals", None)
-    sig_info: Optional[Dict[str, Any]] = None
-    if callable(detect_fn):
-        sig_info = detect_fn(scrubbed_messages, tool_outcomes)
-        signals_list = list((sig_info or {}).get("flags") or [])
-    else:
-        signals_list = list(verdict.get("signals") or [])
+    sig_info: Optional[Dict[str, Any]] = verdict.pop("_signals_detail", None)
+    if sig_info is None:
+        detect_fn = getattr(_curation_mod, "detect_trajectory_signals", None)
+        if callable(detect_fn):
+            sig_info = detect_fn(scrubbed_messages, tool_outcomes, verification_info=verif_info)
+    signals_list = list((sig_info or {}).get("flags") or verdict.get("signals") or [])
 
-    # 5. Tool schemas & summary statistics
+    # 5. Tool schemas, tech tags (computed on worker threads, not inside PG txn!) & summary statistics
     tool_defs = synthesize_tool_schemas(scrubbed_messages, captured_tools)
     tools_used = [t["function"]["name"] for t in tool_defs]
     has_thinking = bool((extra_metadata or {}).get("has_redacted_thinking")) or any(
@@ -195,8 +264,20 @@ def finalize_session(
         ordered_models = []
         primary_model = "unknown"
 
-    est_tokens = len(json.dumps(scrubbed_messages, ensure_ascii=False)) // 4
+    est_tokens = _fast_msgs_chars(scrubbed_messages) // 4
     audit_dict = fw.audit.to_dict()
+    computed_tech_tags: Optional[List[str]] = None
+    try:
+        from ..db import detect_tech_tags as _detect_tech_tags
+
+        computed_tech_tags = _detect_tech_tags(
+            scrubbed_messages,
+            project=safe_project,
+            title=title or f"{agent} session {raw_session_id[:8]}",
+            cwd=WORKSPACE if raw_cwd else "",
+        )
+    except Exception:
+        computed_tech_tags = None
 
     meta = {
         **(extra_metadata or {}),
@@ -245,6 +326,7 @@ def finalize_session(
         estimated_sft_tokens=est_tokens,
         tools_used=tools_used,
         tool_definitions=tool_defs,
+        tech_tags=computed_tech_tags,
         messages=scrubbed_messages,
         metadata=meta,
     )

@@ -6,20 +6,21 @@ import glob
 import json
 import os
 from collections import Counter
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session
+from . import NormalizedSession, finalize_session, scandir_files_with_stat
 
 
-def discover_omp_files(root_dir: str) -> List[str]:
+def discover_omp_entries(root_dir: str) -> List[Tuple[str, int, int]]:
     if not os.path.isdir(root_dir):
         return []
     sessions_dir = os.path.join(root_dir, "agent", "sessions")
     search_root = sessions_dir if os.path.isdir(sessions_dir) else root_dir
-    return sorted(
-        p for p in glob.glob(os.path.join(search_root, "**", "*.jsonl"), recursive=True)
-        if os.path.isfile(p) and os.path.basename(p) != "changes.jsonl"
-    )
+    return scandir_files_with_stat(search_root, suffix=".jsonl", exclude_basenames=("changes.jsonl",))
+
+
+def discover_omp_files(root_dir: str) -> List[str]:
+    return [p for p, _, _ in discover_omp_entries(root_dir)]
 
 
 def _extract_omp_text(content: Any) -> str:

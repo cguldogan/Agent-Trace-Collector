@@ -19,6 +19,7 @@ import os
 import select
 import signal
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -28,11 +29,11 @@ from .curation import JudgeClient
 from .db import PostgresTraceStore
 from .parsers import NormalizedSession
 from .parsers.antigravity import discover_antigravity_files, parse_antigravity_file
-from .parsers.claude_code import discover_claude_files, parse_claude_file
-from .parsers.codex import discover_codex_files, parse_codex_file
-from .parsers.copilot import discover_copilot_files, parse_copilot_file
+from .parsers.claude_code import discover_claude_entries, discover_claude_files, parse_claude_file
+from .parsers.codex import discover_codex_entries, discover_codex_files, parse_codex_file
+from .parsers.copilot import discover_copilot_entries, discover_copilot_files, parse_copilot_file
 from .parsers.kilo import get_kilo_signature, parse_kilo_db
-from .parsers.omp import discover_omp_files, parse_omp_file
+from .parsers.omp import discover_omp_entries, discover_omp_files, parse_omp_file
 from .parsers.opencode import get_opencode_signature, parse_opencode_db
 
 log = logging.getLogger("trace_worker")
@@ -52,6 +53,13 @@ def default_trace_roots() -> Dict[str, str]:
         or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"), "kilo"),
     }
 
+
+_FAST_ENTRY_DISCOVERERS: Dict[str, Callable[[str], List[Tuple[str, int, int]]]] = {
+    "claude-code": discover_claude_entries,
+    "codex": discover_codex_entries,
+    "omp": discover_omp_entries,
+    "copilot-cli": discover_copilot_entries,
+}
 
 FILE_AGENTS: List[Tuple[str, Callable[[str], List[str]], Callable[[str], List[NormalizedSession]]]] = [
     ("claude-code", discover_claude_files, parse_claude_file),
@@ -77,30 +85,62 @@ def default_backup_path() -> Optional[str]:
     return os.path.join(exports_dir, "_archive_backup", "sessions-latest.jsonl.gz")
 
 
+_BACKUP_DIRTY_LOCK = threading.Lock()
+_BACKUP_DIRTY = False
+
+
+def mark_archive_backup_dirty() -> None:
+    global _BACKUP_DIRTY
+    with _BACKUP_DIRTY_LOCK:
+        _BACKUP_DIRTY = True
+
+
+def is_archive_backup_dirty() -> bool:
+    with _BACKUP_DIRTY_LOCK:
+        return _BACKUP_DIRTY
+
+
 def maybe_run_archive_backup(
     store: Any,
     *,
     force: bool = False,
-    min_age_sec: int = 3600,
+    dirty: bool = True,
+    min_age_sec: Optional[int] = None,
     backup_path: Optional[str] = None,
 ) -> int:
     """Write an atomic rolling `.jsonl.gz` snapshot to the host-mounted exports folder so
-    rescued trajectories and LLM judgments survive even if the Docker DB volume is deleted."""
+    rescued trajectories and LLM judgments survive even if the Docker DB volume is deleted.
+    Respects `BACKUP_MIN_INTERVAL_SEC` (default 3600s) unless `force=True`."""
+    global _BACKUP_DIRTY
     if not hasattr(store, "export_backup_snapshot"):
         return 0
     bpath = backup_path or default_backup_path()
     if not bpath:
         return 0
-    if not force and os.path.isfile(bpath):
-        try:
-            age = time.time() - os.stat(bpath).st_mtime
-            if age < min_age_sec:
-                return 0
-        except OSError:
-            pass
+    eff_min_age = (
+        int(min_age_sec)
+        if min_age_sec is not None
+        else max(0, int(os.environ.get("BACKUP_MIN_INTERVAL_SEC", "3600")))
+    )
+    file_exists = os.path.isfile(bpath)
+    if not force:
+        if not dirty and file_exists:
+            return 0
+        if file_exists:
+            try:
+                age = time.time() - os.stat(bpath).st_mtime
+                if age < eff_min_age:
+                    if dirty:
+                        with _BACKUP_DIRTY_LOCK:
+                            _BACKUP_DIRTY = True
+                    return 0
+            except OSError:
+                pass
     try:
         written = store.export_backup_snapshot(bpath)
         if written > 0:
+            with _BACKUP_DIRTY_LOCK:
+                _BACKUP_DIRTY = False
             log.info("archive backup snapshot updated: %d session(s) -> %s", written, bpath)
         return written
     except Exception as exc:
@@ -138,8 +178,20 @@ def run_scan_cycle(
         )
 
         known_sigs = store.load_source_signatures(agent=agent_name)
-        discovered_paths = discover_fn(root_dir)
-        seen_keys = set(discovered_paths)
+        entry_discover_fn = _FAST_ENTRY_DISCOVERERS.get(agent_name)
+        if entry_discover_fn is not None:
+            discovered_entries = entry_discover_fn(root_dir)
+            seen_keys = {p for p, _, _ in discovered_entries}
+        else:
+            discovered_paths = discover_fn(root_dir)
+            seen_keys = set(discovered_paths)
+            discovered_entries = []
+            for path in discovered_paths:
+                try:
+                    st = os.stat(path)
+                    discovered_entries.append((path, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    continue
 
         # Detect files deleted by CLI cleanup -> mark rescued!
         # Guard against transient empty VirtioFS/Docker bind-mount blips during macOS sleep/wake:
@@ -156,16 +208,12 @@ def run_scan_cycle(
             )
 
         to_parse: List[Tuple[str, int, int]] = []
-        for path in discovered_paths:
-            try:
-                st = os.stat(path)
-            except OSError:
-                continue
+        for path, mtime_ns, size_b in discovered_entries:
             prev = known_sigs.get(path)
-            if not force and prev and prev[0] == st.st_mtime_ns and prev[1] == st.st_size and prev[2] == "active":
+            if not force and prev and prev[0] == mtime_ns and prev[1] == size_b and prev[2] == "active":
                 total_files_skipped += 1
                 continue
-            to_parse.append((path, st.st_mtime_ns, st.st_size))
+            to_parse.append((path, mtime_ns, size_b))
 
         if not to_parse:
             continue
@@ -239,7 +287,16 @@ def run_scan_cycle(
                 current_agent=sq_agent,
             )
             try:
-                sq_sessions = parse_fn(sq_root)
+                known_watermarks = (
+                    store.load_session_watermarks(sq_agent)
+                    if (not force and hasattr(store, "load_session_watermarks"))
+                    else None
+                )
+                sq_sessions = (
+                    parse_fn(sq_root, known_sessions=known_watermarks)
+                    if known_watermarks
+                    else parse_fn(sq_root)
+                )
                 up = store.upsert_source_and_sessions(
                     source_key=db_path,
                     agent=sq_agent,
@@ -302,7 +359,7 @@ def run_scan_cycle(
     )
     maybe_run_archive_backup(
         store,
-        force=(total_sessions_upserted > 0 or total_files_rescued > 0),
+        dirty=(total_sessions_upserted > 0 or total_files_rescued > 0),
     )
     return {
         "files_ingested": total_files_ingested,
@@ -420,17 +477,24 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                 active_items=snap,
             )
 
+            last_hb_ts = [0.0]
+
             def _on_chunk(done_c: int, tot_c: int) -> None:
                 if tot_c <= 1:
                     return
                 if tot_c > 24 and done_c not in (0, 1, tot_c) and done_c % 2 != 0:
                     return
+                now_mono = time.monotonic()
+                is_boundary = done_c in (0, 1, tot_c)
                 with active_lock:
                     if sid_local in active_map:
                         active_map[sid_local]["phase"] = "pii_chunks"
                         active_map[sid_local]["chunk_done"] = int(done_c)
                         active_map[sid_local]["chunk_total"] = int(tot_c)
                         active_map[sid_local]["title"] = f"[Chunk {done_c}/{tot_c}] {base_title}"
+                    if not is_boundary and (now_mono - last_hb_ts[0]) < 1.5:
+                        return
+                    last_hb_ts[0] = now_mono
                     csnap = list(active_map.values())
                 store.update_heartbeat(
                     scan_interval_sec=interval_sec,
@@ -452,28 +516,53 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                 chosen_client = pass1_only_client
             else:
                 chosen_client = client
-            cancel_fn = (
-                (lambda: store.is_session_judge_skipped(sid_local))
-                if hasattr(store, "is_session_judge_skipped")
-                else None
-            )
+            cancel_fn = None
+            if hasattr(store, "is_session_judge_skipped"):
+                _skip_cache: Dict[str, Any] = {"ts": 0.0, "val": False}
+
+                def _cached_cancel() -> bool:
+                    now_m = time.monotonic()
+                    if _skip_cache["ts"] > 0.0 and (now_m - _skip_cache["ts"]) < 2.5:
+                        return bool(_skip_cache["val"])
+                    val = bool(store.is_session_judge_skipped(sid_local))
+                    _skip_cache["ts"] = now_m
+                    _skip_cache["val"] = val
+                    return val
+
+                cancel_fn = _cached_cancel
             try:
                 if cancel_fn and cancel_fn():
                     return {"pii_cancelled": True}
+                meta_obj = r.get("metadata") or {}
+                cached_chunks_meta = meta_obj.get("pii_clean_chunks") if isinstance(meta_obj, dict) else None
+                known_clean_hashes = None
+                if (
+                    not is_single_uncapped
+                    and r.get("judged_by_model") != "pending_privacy_rescan"
+                    and isinstance(cached_chunks_meta, dict)
+                    and cached_chunks_meta.get("model") == model_label
+                    and isinstance(cached_chunks_meta.get("hashes"), list)
+                ):
+                    known_clean_hashes = cached_chunks_meta["hashes"]
                 return chosen_client.judge_messages(
                     r["messages"],
                     int(r.get("tool_error_count") or 0),
+                    chunk_workers=bg_chunk_workers,
                     progress_cb=_on_chunk,
                     skip_pass2_if_unusable=(not is_single_uncapped and bool(r.get("privacy_quarantine"))),
                     cancel_check=cancel_fn,
                     project=str(r.get("project") or ""),
                     cwd=str(r.get("cwd") or ""),
                     title=str(r.get("title") or ""),
+                    known_clean_chunk_hashes=known_clean_hashes,
+                    chunk_semaphore=chunk_sem,
                 )
             finally:
                 with active_lock:
                     active_map.pop(sid_local, None)
 
+        bg_chunk_workers = max(1, min(4, workers))
+        chunk_sem = threading.Semaphore(max(2, workers * 2))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {pool.submit(_judge_row, row): row for row in pending}
             for fut in as_completed(futs):
@@ -515,7 +604,7 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
     if total_scored > 0 or total_failed > 0:
         log.info("LLM judge batch complete: scored=%d failed=%d", total_scored, total_failed)
     if total_scored > 0:
-        maybe_run_archive_backup(store, force=True)
+        maybe_run_archive_backup(store, dirty=True)
     return {"scored": total_scored, "failed": total_failed}
 
 
@@ -609,16 +698,23 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
                 active_items=ssnap,
             )
 
+            last_scrub_hb = [0.0]
+
             def _on_scrub_chunk(done_c: int, tot_c: int) -> None:
                 if tot_c <= 1:
                     return
                 if tot_c > 24 and done_c not in (0, 1, tot_c) and done_c % 2 != 0:
                     return
+                now_mono = time.monotonic()
+                is_boundary = done_c in (0, 1, tot_c)
                 with scrub_lock:
                     if sid_local in scrub_active:
                         scrub_active[sid_local]["chunk_done"] = int(done_c)
                         scrub_active[sid_local]["chunk_total"] = int(tot_c)
                         scrub_active[sid_local]["title"] = f"[Chunk {done_c}/{tot_c}] {base_title}"
+                    if not is_boundary and (now_mono - last_scrub_hb[0]) < 1.5:
+                        return
+                    last_scrub_hb[0] = now_mono
                     csnap = list(scrub_active.values())
                 store.update_heartbeat(
                     scan_interval_sec=interval_sec,
@@ -631,12 +727,16 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
                 return client.judge_messages(
                     r["messages"],
                     int(r.get("tool_error_count") or 0),
+                    chunk_workers=scrub_chunk_workers,
                     progress_cb=_on_scrub_chunk,
+                    chunk_semaphore=scrub_chunk_sem,
                 )
             finally:
                 with scrub_lock:
                     scrub_active.pop(sid_local, None)
 
+        scrub_chunk_workers = max(1, min(4, workers))
+        scrub_chunk_sem = threading.Semaphore(max(2, workers * 2))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {pool.submit(_scrub_row, r): r["id"] for r in needs_llm}
             for fut in as_completed(futs):
@@ -674,7 +774,7 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
     store.update_heartbeat(scan_interval_sec=interval_sec, mode="idle", current_agent=None)
     log.info("Auto-scrub quarantined finished: promoted=%d kept_quarantined=%d", promoted, kept)
     if promoted > 0:
-        maybe_run_archive_backup(store, force=True)
+        maybe_run_archive_backup(store, dirty=True)
     return {"promoted": promoted, "kept_quarantined": kept}
 
 
@@ -826,14 +926,14 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
 
-    lock_conn = store.connect(autocommit=True)
+    lock_conn = store.connect(autocommit=True, direct=True)
     got_lock = lock_conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (ADVISORY_LOCK_ID,)).fetchone()["ok"]
     if not got_lock:
         log.error("Another agent-trace-worker already holds advisory lock %d; exiting.", ADVISORY_LOCK_ID)
         lock_conn.close()
         return 1
 
-    listen_conn = store.connect(autocommit=True)
+    listen_conn = store.connect(autocommit=True, direct=True)
     listen_conn.execute("LISTEN trace_scan_wake;")
     log.info("agent-trace-worker started (default interval=%ds, concurrency=%d)", default_interval, concurrency)
 
@@ -974,8 +1074,18 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
                         mode="idle",
                     )
     finally:
+        if stop_requested and is_archive_backup_dirty():
+            try:
+                maybe_run_archive_backup(store, force=True)
+            except Exception:
+                pass
         listen_conn.close()
         lock_conn.close()
+        if hasattr(store, "close"):
+            try:
+                store.close()
+            except Exception:
+                pass
     return 0
 
 

@@ -13,7 +13,7 @@ import threading
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session
+from . import NormalizedSession, finalize_session, scandir_files_with_stat
 
 ROLLOUT_UUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
 
@@ -112,18 +112,20 @@ def _load_codex_state_threads(codex_root: Optional[str]) -> Dict[str, Dict[str, 
     return threads
 
 
-def discover_codex_files(root_dir: str) -> List[str]:
+def discover_codex_entries(root_dir: str) -> List[Tuple[str, int, int]]:
     if not os.path.isdir(root_dir):
         return []
-    files: List[str] = []
+    seen: Dict[str, Tuple[str, int, int]] = {}
     for sub in ("sessions", "archived_sessions"):
         sub_dir = os.path.join(root_dir, sub)
         if os.path.isdir(sub_dir):
-            files.extend(
-                p for p in glob.glob(os.path.join(sub_dir, "**", "*.jsonl"), recursive=True)
-                if os.path.isfile(p)
-            )
-    return sorted(set(files))
+            for entry in scandir_files_with_stat(sub_dir, suffix=".jsonl"):
+                seen[entry[0]] = entry
+    return sorted(seen.values(), key=lambda x: x[0])
+
+
+def discover_codex_files(root_dir: str) -> List[str]:
+    return [p for p, _, _ in discover_codex_entries(root_dir)]
 
 
 def _extract_codex_content_text(content: Any) -> str:

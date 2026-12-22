@@ -4,7 +4,7 @@ FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 WORKDIR /app
 
-RUN uv pip install --system --no-cache "psycopg[binary]>=3.2,<4" "Faker>=28.0"
+RUN uv pip install --system --no-cache "psycopg[binary,pool]>=3.2,<4" "Faker>=28.0"
 
 COPY src/ /app/src/
 

@@ -6,6 +6,7 @@ import base64
 import gzip
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import logging
@@ -20,6 +21,8 @@ import threading
 import time
 import urllib.request
 import uuid
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,7 +31,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .curation import DEFAULT_BASE_URL, JudgeClient
 from .db import PostgresTraceStore, normalize_tech_tag
-from .parsers import finalize_session
+from .parsers import _fast_msgs_chars, finalize_session
 from .sft_pipeline import SUPPORTED_DATASET_FORMATS, export_sft_dataset, prepare_portable_record
 
 log = logging.getLogger("trace_web")
@@ -185,7 +188,7 @@ CHANGELOG_PATH = os.path.join(APP_DIR, "changelog.json")
 _REMOTE_CHANGELOG_LOCK = threading.Lock()
 _REMOTE_CHANGELOG_CACHE: Dict[str, Any] = {"fetched_at": 0.0, "data": None}
 _DASHBOARD_CACHE_LOCK = threading.Lock()
-_DASHBOARD_CACHE: Dict[str, Any] = {"sig": None, "raw": b"", "gz": b""}
+_DASHBOARD_CACHE: Dict[str, Any] = {"sig": None, "raw": b"", "gz": b"", "etag": ""}
 
 
 def _accepts_gzip(accept_encoding: Optional[str]) -> bool:
@@ -206,20 +209,22 @@ def _accepts_gzip(accept_encoding: Optional[str]) -> bool:
     return False
 
 
-def _get_dashboard_html_cached(html_path: str) -> tuple[bytes, bytes]:
+def _get_dashboard_html_cached(html_path: str) -> tuple[bytes, bytes, str]:
     st = os.stat(html_path)
     sig = (st.st_mtime_ns, st.st_size)
     with _DASHBOARD_CACHE_LOCK:
         if _DASHBOARD_CACHE["sig"] == sig:
-            return _DASHBOARD_CACHE["raw"], _DASHBOARD_CACHE["gz"]
+            return _DASHBOARD_CACHE["raw"], _DASHBOARD_CACHE["gz"], _DASHBOARD_CACHE["etag"]
     with open(html_path, "rb") as fh:
         raw = fh.read()
     gz = gzip.compress(raw, compresslevel=5)
+    etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
     with _DASHBOARD_CACHE_LOCK:
         _DASHBOARD_CACHE["sig"] = sig
         _DASHBOARD_CACHE["raw"] = raw
         _DASHBOARD_CACHE["gz"] = gz
-    return raw, gz
+        _DASHBOARD_CACHE["etag"] = etag
+    return raw, gz, etag
 
 
 def _resolve_remote_urls() -> tuple[str, str]:
@@ -849,6 +854,18 @@ class DualProtocolHTTPServer(ThreadingHTTPServer):
         self._tls_sig: Optional[tuple[int, int, bool]] = self._read_tls_sig()
         self.tls_info: Dict[str, Any] = self._read_tls_info()
         self.tls_sans: List[str] = list(self.tls_info.get("sans") or [])
+        max_http_workers = max(4, int(os.environ.get("HTTP_MAX_WORKERS", "32")))
+        self._req_pool = ThreadPoolExecutor(max_workers=max_http_workers, thread_name_prefix="http-worker")
+        self._keepalive_timeout_sec = float(os.environ.get("HTTP_KEEPALIVE_TIMEOUT_SEC", "30.0"))
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        self._req_pool.submit(self.process_request_thread, request, client_address)
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            self._req_pool.shutdown(wait=False)
 
     def _read_tls_info(self) -> Dict[str, Any]:
         if self.certs_dir is None:
@@ -897,18 +914,24 @@ class DualProtocolHTTPServer(ThreadingHTTPServer):
                     log.warning("TLS hot-reload skipped (keeping active context): %s", exc)
         return self.ssl_context
 
+    def serve_forever(self, poll_interval: float = 0.1) -> None:
+        super().serve_forever(poll_interval=poll_interval)
+
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         ctx = self._maybe_reload_ssl_context()
         if ctx is not None:
             try:
                 request.settimeout(5.0)
                 first_byte = request.recv(1, socket.MSG_PEEK)
-                request.settimeout(None)
                 if first_byte == b"\x16":
                     request = ctx.wrap_socket(request, server_side=True)
             except (ssl.SSLError, OSError):
                 self.shutdown_request(request)
                 return
+        try:
+            request.settimeout(self._keepalive_timeout_sec)
+        except OSError:
+            pass
         super().process_request_thread(request, client_address)
 
 
@@ -1003,6 +1026,29 @@ def create_handler(store: PostgresTraceStore):
     sync_active_map: Dict[str, Dict[str, Any]] = {}
     ssl_pref_cache: Dict[str, Any] = {"fetched_at": 0.0, "rejected": False}
     ssl_pref_lock = threading.Lock()
+    export_disk_cache_lock = threading.Lock()
+    export_disk_cache: Dict[str, tuple[float, bool, bool]] = {}
+
+    def _get_export_disk_flags(out_d: str) -> tuple[bool, bool]:
+        if not out_d:
+            return False, False
+        now_m = time.monotonic()
+        with export_disk_cache_lock:
+            entry = export_disk_cache.get(out_d)
+            if entry is not None and (now_m - entry[0]) < 15.0:
+                return entry[1], entry[2]
+        has_train = (Path(out_d) / "train.jsonl").is_file()
+        has_valid = (Path(out_d) / "valid.jsonl").is_file()
+        with export_disk_cache_lock:
+            export_disk_cache[out_d] = (now_m, has_train, has_valid)
+        return has_train, has_valid
+
+    def _invalidate_export_disk_cache(out_d: Optional[str] = None) -> None:
+        with export_disk_cache_lock:
+            if out_d:
+                export_disk_cache.pop(out_d, None)
+            else:
+                export_disk_cache.clear()
 
     def _get_cached_ssl_rejected(force: bool = False) -> bool:
         now = time.monotonic()
@@ -1077,7 +1123,10 @@ def create_handler(store: PostgresTraceStore):
                 self.send_header(hk, hv)
             self.end_headers()
             if not getattr(self, "_head_only", False):
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
 
         def _stream_file(
             self,
@@ -1181,7 +1230,10 @@ def create_handler(store: PostgresTraceStore):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             if not getattr(self, "_head_only", False):
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
             return True
 
         def do_HEAD(self) -> None:
@@ -1221,20 +1273,37 @@ def create_handler(store: PostgresTraceStore):
 
                 if path in ("/", "/index.html"):
                     html_path = os.path.join(APP_DIR, "dashboard.html")
-                    raw_html, gz_html = _get_dashboard_html_cached(html_path)
+                    raw_html, gz_html, etag = _get_dashboard_html_cached(html_path)
+                    inm = (self.headers.get("If-None-Match") or "").strip()
+                    if etag and inm and (inm == etag or inm == f"W/{etag}" or etag in [t.strip().lstrip("W/") for t in inm.split(",")]):
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Vary", "Accept-Encoding")
+                        self.end_headers()
+                        return
                     if _accepts_gzip(self.headers.get("Accept-Encoding")):
                         self._send(
                             200,
                             gz_html,
                             "text/html; charset=utf-8",
-                            {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+                            {
+                                "Content-Encoding": "gzip",
+                                "Vary": "Accept-Encoding",
+                                "ETag": etag,
+                                "Cache-Control": "no-cache",
+                            },
                         )
                     else:
                         self._send(
                             200,
                             raw_html,
                             "text/html; charset=utf-8",
-                            {"Vary": "Accept-Encoding"},
+                            {
+                                "Vary": "Accept-Encoding",
+                                "ETag": etag,
+                                "Cache-Control": "no-cache",
+                            },
                         )
                     return
 
@@ -1264,9 +1333,20 @@ def create_handler(store: PostgresTraceStore):
                     return
 
                 if path in ("/api/tls/status", "/api/ssl/status"):
-                    active_certs_dir = getattr(self.server, "certs_dir", None) or CERTS_DIR
+                    srv_certs_dir = getattr(self.server, "certs_dir", None)
+                    active_certs_dir = srv_certs_dir or CERTS_DIR
+                    if hasattr(self.server, "_maybe_reload_ssl_context"):
+                        self.server._maybe_reload_ssl_context()
                     has_tls = getattr(self.server, "ssl_context", None) is not None
-                    tls_info = inspect_tls_certificate(active_certs_dir)
+                    if (
+                        srv_certs_dir is not None
+                        and active_certs_dir == srv_certs_dir
+                        and isinstance(getattr(self.server, "tls_info", None), dict)
+                        and "ca_present" in self.server.tls_info
+                    ):
+                        tls_info = self.server.tls_info
+                    else:
+                        tls_info = inspect_tls_certificate(active_certs_dir)
                     cert_sans = tls_info.get("sans") or ()
                     ts_dns = _extract_tailscale_dns_san(cert_sans)
                     req_host_hdr = (self.headers.get("Host") or "").strip()
@@ -1349,8 +1429,9 @@ def create_handler(store: PostgresTraceStore):
                     for exp_item in stats.get("recent_exports") or []:
                         if isinstance(exp_item, dict):
                             out_d = str(exp_item.get("output_dir") or "").strip()
-                            exp_item["files_on_disk"] = bool(out_d and (Path(out_d) / "train.jsonl").is_file())
-                            exp_item["valid_on_disk"] = bool(out_d and (Path(out_d) / "valid.jsonl").is_file())
+                            has_train, has_valid = _get_export_disk_flags(out_d)
+                            exp_item["files_on_disk"] = has_train
+                            exp_item["valid_on_disk"] = has_valid
                     with sync_lock:
                         has_sync = bool(sync_active_map)
                     if has_sync and isinstance(stats.get("worker"), dict) and stats["worker"].get("mode") == "idle":
@@ -1370,10 +1451,12 @@ def create_handler(store: PostgresTraceStore):
 
                 if path == "/api/sessions":
                     filters = _query_to_filters(qs)
-                    limit = min(500, max(1, int((qs.get("limit") or ["100"])[0])))
+                    counts_only = _parse_bool((qs.get("counts_only") or ["0"])[0], False)
+                    limit = 0 if counts_only else min(500, max(0, int((qs.get("limit") or ["100"])[0])))
                     offset = max(0, int((qs.get("offset") or ["0"])[0]))
                     payload = store.list_sessions(filters, limit=limit, offset=offset)
-                    payload["active_items"] = _merge_active_items(payload.get("active_items"))
+                    if limit > 0:
+                        payload["active_items"] = _merge_active_items(payload.get("active_items"))
                     self._send_json(200, payload)
                     return
 
@@ -1535,6 +1618,34 @@ def create_handler(store: PostgresTraceStore):
                         self._send_json(404, {"error": f"{fname} not found on disk"})
                         return
                     dl_name = f"{run['name']}-{fname}"
+                    want_gzip = (
+                        _parse_bool((qs.get("gzip") or ["0"])[0], False)
+                        or (qs.get("compress") or [""])[0].strip().lower() == "gzip"
+                    )
+                    if want_gzip and not getattr(self, "_head_only", False):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/gzip")
+                        self.send_header("Content-Disposition", f'attachment; filename="{dl_name}.gz"')
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.close_connection = True
+                        comp = zlib.compressobj(level=4, method=zlib.DEFLATED, wbits=16 + zlib.MAX_WBITS)
+                        try:
+                            with fpath.open("rb") as fh:
+                                while True:
+                                    chunk = fh.read(262144)
+                                    if not chunk:
+                                        break
+                                    out_c = comp.compress(chunk)
+                                    if out_c:
+                                        self.wfile.write(out_c)
+                            tail = comp.flush()
+                            if tail:
+                                self.wfile.write(tail)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                        return
                     self._stream_file(
                         fpath,
                         "application/octet-stream",
@@ -1559,6 +1670,25 @@ def create_handler(store: PostgresTraceStore):
                 self._send_json(413, {"error": f"request payload exceeds {MAX_POST_BODY_BYTES} bytes"})
                 return
             raw_body = self.rfile.read(length) if length > 0 else b""
+            if raw_body and (self.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
+                max_uncompressed = MAX_POST_BODY_BYTES * 4
+                try:
+                    chunks_out: List[bytes] = []
+                    total_dec = 0
+                    with gzip.GzipFile(fileobj=io.BytesIO(raw_body), mode="rb") as gzf:
+                        while True:
+                            part = gzf.read(262144)
+                            if not part:
+                                break
+                            total_dec += len(part)
+                            if total_dec > max_uncompressed:
+                                self._send_json(413, {"error": f"decompressed payload exceeds {max_uncompressed} bytes"})
+                                return
+                            chunks_out.append(part)
+                    raw_body = b"".join(chunks_out)
+                except Exception as gexc:
+                    self._send_json(400, {"error": f"invalid gzip request body: {gexc}"})
+                    return
 
             try:
                 body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
@@ -1901,6 +2031,7 @@ def create_handler(store: PostgresTraceStore):
                                 files_deleted = not target_dir.exists()
                         except Exception as rm_exc:
                             log.warning("Failed to delete export directory for run %s: %s", run_id, rm_exc)
+                    _invalidate_export_disk_cache(str(deleted.get("output_dir") or "").strip() or None)
                     self._send_json(200, {"ok": True, "deleted_id": run_id, "files_deleted": files_deleted})
                     return
 
@@ -1958,8 +2089,9 @@ def create_handler(store: PostgresTraceStore):
                     safe_name = SAFE_NAME_RE.sub("-", raw_name).strip("-") or f"{dataset_format}-{ts_slug}"
                     out_dir = EXPORTS_DIR / safe_name
 
-                    rows = store.fetch_sessions_for_export(filters)
-                    negative_rows = []
+                    iter_fn = getattr(store, "iter_sessions_for_export", None)
+                    rows = iter_fn(filters) if callable(iter_fn) else store.fetch_sessions_for_export(filters)
+                    negative_rows: Any = []
                     if dataset_format in ("preference", "kto"):
                         neg_filters = {
                             **filters,
@@ -1972,7 +2104,11 @@ def create_handler(store: PostgresTraceStore):
                         neg_filters.pop("exclude_doom_loops", None)
                         neg_filters.pop("exclude_frustrated", None)
                         neg_filters.pop("min_tool_efficiency", None)
-                        negative_rows = store.fetch_sessions_for_export(neg_filters)
+                        negative_rows = (
+                            list(iter_fn(neg_filters))
+                            if callable(iter_fn)
+                            else store.fetch_sessions_for_export(neg_filters)
+                        )
 
                     report = export_sft_dataset(
                         rows,
@@ -2011,6 +2147,7 @@ def create_handler(store: PostgresTraceStore):
                         report=report,
                         output_dir=str(out_dir),
                     )
+                    _invalidate_export_disk_cache(str(out_dir))
                     self._send_json(200, {"ok": True, "export_run": run_row, "report": report})
                     return
 
@@ -2055,7 +2192,8 @@ def create_handler(store: PostgresTraceStore):
                     if not isinstance(incoming, list):
                         raise ValueError("sessions must be an array")
                     batch_device_id = SAFE_NAME_RE.sub("-", str(body.get("device_id") or "")).strip("-")
-                    accepted = 0
+                    ready_items: List[tuple[str, str, int, int, Any]] = []
+                    now_ns = int(datetime.now(timezone.utc).timestamp() * 1e9)
                     for item in incoming:
                         if not isinstance(item, dict):
                             continue
@@ -2094,12 +2232,19 @@ def create_handler(store: PostgresTraceStore):
                             extra_metadata=extra_meta,
                         )
                         if norm:
+                            ready_items.append((norm.source_key, agent, now_ns, _fast_msgs_chars(msgs), norm))
+                    batch_fn = getattr(store, "upsert_remote_sessions_batch", None)
+                    if callable(batch_fn) and ready_items:
+                        accepted = int(batch_fn(ready_items))
+                    else:
+                        accepted = 0
+                        for src_k, ag_k, m_ns, sz_b, norm_obj in ready_items:
                             store.upsert_source_and_sessions(
-                                source_key=norm.source_key,
-                                agent=agent,
-                                mtime_ns=int(datetime.now(timezone.utc).timestamp() * 1e9),
-                                size_bytes=len(json.dumps(msgs)),
-                                sessions=[norm],
+                                source_key=src_k,
+                                agent=ag_k,
+                                mtime_ns=m_ns,
+                                size_bytes=sz_b,
+                                sessions=[norm_obj],
                             )
                             accepted += 1
                     self._send_json(200, {"ok": True, "accepted": accepted})

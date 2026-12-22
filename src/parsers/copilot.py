@@ -6,9 +6,9 @@ import glob
 import json
 import os
 from collections import Counter
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session
+from . import NormalizedSession, finalize_session, scandir_files_with_stat
 
 # High-volume telemetry / full-context snapshot events in Copilot CLI JSONLs
 FAST_SKIP_MARKERS = (
@@ -19,26 +19,28 @@ FAST_SKIP_MARKERS = (
 )
 
 
-def discover_copilot_files(root_dir: str) -> List[str]:
+def discover_copilot_entries(root_dir: str) -> List[Tuple[str, int, int]]:
     if not os.path.isdir(root_dir):
         return []
     state_dir = os.path.join(root_dir, "session-state")
     search_root = state_dir if os.path.isdir(state_dir) else root_dir
 
     # Prefer `<uuid>/events.jsonl` when both `<uuid>/events.jsonl` and `<uuid>.jsonl` exist
-    by_sid: Dict[str, str] = {}
-    for p in sorted(glob.glob(os.path.join(search_root, "**", "*.jsonl"), recursive=True)):
-        if not os.path.isfile(p):
-            continue
+    by_sid: Dict[str, Tuple[str, int, int]] = {}
+    for p, mtime_ns, size_b in scandir_files_with_stat(search_root, suffix=".jsonl"):
         base = os.path.basename(p)
         if base == "events.jsonl":
             sid = os.path.basename(os.path.dirname(p))
-            by_sid[sid] = p
+            by_sid[sid] = (p, mtime_ns, size_b)
         else:
             sid = os.path.splitext(base)[0]
-            if sid not in by_sid or os.path.getsize(p) > os.path.getsize(by_sid[sid]):
-                by_sid[sid] = p
-    return sorted(by_sid.values())
+            if sid not in by_sid or size_b > by_sid[sid][2]:
+                by_sid[sid] = (p, mtime_ns, size_b)
+    return sorted(by_sid.values(), key=lambda x: x[0])
+
+
+def discover_copilot_files(root_dir: str) -> List[str]:
+    return [p for p, _, _ in discover_copilot_entries(root_dir)]
 
 
 def _extract_result_text(result_obj: Any) -> str:

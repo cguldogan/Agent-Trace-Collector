@@ -3,6 +3,22 @@ services:
     image: postgres:16-alpine
     container_name: agent-trace-db
     restart: unless-stopped
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=512MB"
+      - "-c"
+      - "effective_cache_size=1536MB"
+      - "-c"
+      - "work_mem=32MB"
+      - "-c"
+      - "maintenance_work_mem=128MB"
+      - "-c"
+      - "wal_compression=lz4"
+      - "-c"
+      - "random_page_cost=1.1"
+      - "-c"
+      - "jit=off"
     ports:
       - "127.0.0.1:5433:5432"
     environment:

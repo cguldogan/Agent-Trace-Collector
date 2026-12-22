@@ -3269,7 +3269,7 @@ def _deep_scrub_record(rec: Dict[str, Any], fw: SessionPrivacyFirewall) -> Dict[
 
 
 def export_sft_dataset(
-    session_rows: Sequence[Dict[str, Any]],
+    session_rows: Any,
     output_dir: Path,
     reasoning_mode: str = "drop",
     student_context: int = 32768,
@@ -3280,14 +3280,14 @@ def export_sft_dataset(
     split_strategy: str = "repo_grouped",
     deduplicate_prefixes: bool = True,
     dataset_format: str = "sft",
-    negative_rows: Sequence[Dict[str, Any]] = (),
+    negative_rows: Any = (),
     test_ratio: float = 0.0,
     split_long_sessions: bool = True,
     trust_pre_scrubbed: bool = False,
     strip_harness_scaffolding: bool = False,
 ) -> Dict[str, Any]:
     """Prepare, validate, deduplicate, split into train.jsonl + valid.jsonl (+ optional test.jsonl), and write report.json.
-    Never modifies the stored PostgreSQL archive; derives trainer-ready views non-destructively."""
+    Never modifies the stored PostgreSQL archive; derives trainer-ready views non-destructively with low peak RSS."""
     output_dir.mkdir(parents=True, exist_ok=True)
     stats: Counter = Counter()
     sft_with_rows: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
@@ -3311,7 +3311,9 @@ def export_sft_dataset(
             strip_harness_scaffolding=strip_harness_scaffolding,
         )
         if rec is not None:
-            sft_with_rows.append((rec, row))
+            # Release heavy raw `messages` & `tool_definitions` immediately so we never duplicate corpus RAM
+            row_lite = {k: v for k, v in row.items() if k not in ("messages", "tool_definitions")}
+            sft_with_rows.append((rec, row_lite))
         else:
             rejected.append({"id": row.get("id"), "errors": errs})
 
@@ -3322,9 +3324,9 @@ def export_sft_dataset(
         sft_with_rows = [(r, row) for r, row in sft_with_rows if id(r) in kept_ids]
     dedup_dropped = pre_dedup_count - len(sft_with_rows)
 
-    # Keep pre-windowed trajectories for step-level preference/KTO mining so error->recovery
-    # pairs across window boundaries and trailing tool observations are never lost.
-    unsplit_sft_with_rows = list(sft_with_rows)
+    # Only retain pre-windowed trajectories for step-level preference/KTO mining
+    needs_unsplit = dataset_format in ("preference", "kto")
+    unsplit_sft_with_rows = list(sft_with_rows) if needs_unsplit else []
 
     # Apply `<= student_context` turn-checkpoint window splitting (or unsplit tightening) for multi-turn formats
     # (Skip for single-prompt RL formats `grpo`, `online_rl`, `verl` and step-mining `preference`, `kto`)
@@ -3365,9 +3367,10 @@ def export_sft_dataset(
     row_by_conv: Dict[str, Dict[str, Any]] = {}
     for rec, row in (*unsplit_sft_with_rows, *sft_with_rows):
         rm = rec.get("metadata") or {}
+        slim_meta = {"id": row.get("id"), "cwd": row.get("cwd")}
         for ck in (rm.get("conversation_id"), rm.get("parent_conversation_id")):
             if ck:
-                row_by_conv[str(ck)] = row
+                row_by_conv[str(ck)] = slim_meta
 
     prepared: List[Dict[str, Any]] = []
     if dataset_format == "sft":
@@ -3465,15 +3468,17 @@ def export_sft_dataset(
                 continue
             prepared.append(nm_rec)
 
-    # Single authoritative JSON serialization + zero-leak verification pass across ALL emitted records
+    # Release pre-format containers before zero-leak check to keep peak RSS bounded
+    sft_with_rows.clear()
+    unsplit_sft_with_rows.clear()
+
+    # Single authoritative JSON zero-leak verification pass (without pinning serialized JSON strings in RAM)
     verified_prepared: List[Dict[str, Any]] = []
-    serialized_by_id: Dict[int, str] = {}
     for rec in prepared:
         line = json.dumps(rec, ensure_ascii=False)
         leaks = verify_zero_leaks(line)
         if not leaks:
             verified_prepared.append(rec)
-            serialized_by_id[id(rec)] = line
             continue
 
         rec_meta = rec.get("metadata") or {}
@@ -3489,7 +3494,6 @@ def export_sft_dataset(
             if not verify_zero_leaks(scrubbed_line) and (dataset_format != "sft" or not validate_record(scrubbed_rec)):
                 stats["fallback_rescrubbed_records"] += 1
                 verified_prepared.append(scrubbed_rec)
-                serialized_by_id[id(scrubbed_rec)] = scrubbed_line
                 continue
 
         rejected.append({
@@ -3497,6 +3501,7 @@ def export_sft_dataset(
             "errors": [f"privacy_leak:{lk}" for lk in leaks],
         })
     prepared = verified_prepared
+    row_by_conv.clear()
 
     train_records, valid_records, test_records, effective_split = split_train_valid_test(
         prepared,
@@ -3518,7 +3523,6 @@ def export_sft_dataset(
                 if isinstance(r.get("extra_info"), dict):
                     r["extra_info"]["split"] = split_label
                     r["extra_info"]["index"] = idx
-                serialized_by_id[id(r)] = json.dumps(r, ensure_ascii=False)
 
     train_path = output_dir / "train.jsonl"
     valid_path = output_dir / "valid.jsonl"
@@ -3534,17 +3538,17 @@ def export_sft_dataset(
 
     with train_path.open("w", encoding="utf-8") as fh:
         for r in train_records:
-            fh.write(serialized_by_id.get(id(r), json.dumps(r, ensure_ascii=False)) + "\n")
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
     if valid_records:
         with valid_path.open("w", encoding="utf-8") as fh:
             for r in valid_records:
-                fh.write(serialized_by_id.get(id(r), json.dumps(r, ensure_ascii=False)) + "\n")
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
     if test_records:
         with test_path.open("w", encoding="utf-8") as fh:
             for r in test_records:
-                fh.write(serialized_by_id.get(id(r), json.dumps(r, ensure_ascii=False)) + "\n")
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
     if dataset_format == "llama_factory":
         ds_base = output_dir.name

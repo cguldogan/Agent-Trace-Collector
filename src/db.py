@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import gzip
 import json
 import os
 import re
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -1220,10 +1223,16 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_filter
     ON sessions (agent, primary_model, effective_score DESC, is_subagent, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_timeline
+    ON sessions (is_subagent, COALESCE(started_at, ingested_at) DESC)
+    INCLUDE (effective_score, estimated_sft_tokens, estimated_cost_usd, cache_savings_usd);
+CREATE INDEX IF NOT EXISTS idx_sessions_unjudged_queue
+    ON sessions (is_subagent, privacy_quarantine, COALESCE(estimated_sft_tokens, 0))
+    WHERE llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan');
 CREATE INDEX IF NOT EXISTS idx_sessions_rescued ON sessions (source_deleted) WHERE source_deleted = TRUE;
 CREATE INDEX IF NOT EXISTS idx_sessions_privacy ON sessions (privacy_quarantine, privacy_approved);
 CREATE INDEX IF NOT EXISTS idx_sessions_tools_gin ON sessions USING GIN (tools_used);
-CREATE INDEX IF NOT EXISTS idx_sessions_meta_gin ON sessions USING GIN (metadata);
+DROP INDEX IF EXISTS idx_sessions_meta_gin;
 CREATE INDEX IF NOT EXISTS idx_sessions_fts ON sessions
     USING GIN (to_tsvector('english', coalesce(title, '') || ' ' || coalesce(project, '')));
 
@@ -1313,23 +1322,86 @@ def _import_psycopg():
     import psycopg
     from psycopg.rows import dict_row
     from psycopg.types.json import Jsonb
+    try:
+        from psycopg_pool import ConnectionPool
+    except ImportError:
+        ConnectionPool = None  # type: ignore[assignment]
 
-    return psycopg, dict_row, Jsonb
+    return psycopg, dict_row, Jsonb, ConnectionPool
+
+
+_BACKFILL_ADVISORY_LOCK_ID = 84302027
 
 
 class PostgresTraceStore:
-    """Production PostgreSQL 16 JSONB repository."""
+    """Production PostgreSQL 16 JSONB repository backed by a thread-safe connection pool."""
 
     def __init__(self, database_url: Optional[str] = None):
         self.database_url = database_url or os.environ["DATABASE_URL"]
-        self._psycopg, self._dict_row, self._Jsonb = _import_psycopg()
+        self._psycopg, self._dict_row, self._Jsonb, self._ConnectionPool = _import_psycopg()
+        self._pool_lock = threading.Lock()
+        self._pool: Any = None
+        self._stats_cache_lock = threading.Lock()
+        self._stats_cache: Dict[str, Any] = {"sig": None, "fetched_at": 0.0, "rollups": None}
 
-    def connect(self, autocommit: bool = False):
-        return self._psycopg.connect(
-            self.database_url,
-            autocommit=autocommit,
-            row_factory=self._dict_row,
-        )
+    def _get_pool(self) -> Any:
+        if self._ConnectionPool is None:
+            return None
+        pool = self._pool
+        if pool is not None:
+            return pool
+        with self._pool_lock:
+            if self._pool is None:
+                min_sz = max(1, int(os.environ.get("PG_POOL_MIN", "2")))
+                max_sz = max(min_sz, int(os.environ.get("PG_POOL_MAX", "12")))
+                self._pool = self._ConnectionPool(
+                    self.database_url,
+                    min_size=min_sz,
+                    max_size=max_sz,
+                    kwargs={"row_factory": self._dict_row},
+                    open=True,
+                )
+            return self._pool
+
+    def close(self) -> None:
+        with self._pool_lock:
+            if self._pool is not None:
+                try:
+                    self._pool.close()
+                finally:
+                    self._pool = None
+
+    @contextmanager
+    def _pooled_connection(self, autocommit: bool = False):
+        pool = self._get_pool()
+        with pool.connection() as conn:
+            prev_ac = bool(getattr(conn, "autocommit", False))
+            if prev_ac != autocommit:
+                conn.autocommit = autocommit
+            try:
+                yield conn
+            except Exception:
+                if not autocommit:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if bool(getattr(conn, "autocommit", False)) != False:
+                    try:
+                        conn.autocommit = False
+                    except Exception:
+                        pass
+
+    def connect(self, autocommit: bool = False, direct: bool = False):
+        if direct or self._ConnectionPool is None:
+            return self._psycopg.connect(
+                self.database_url,
+                autocommit=autocommit,
+                row_factory=self._dict_row,
+            )
+        return self._pooled_connection(autocommit=autocommit)
 
     def init_schema(self, default_interval_sec: int = 3600) -> None:
         with self.connect() as conn:
@@ -1419,7 +1491,33 @@ class PostgresTraceStore:
     def backfill_session_enrichment(self, batch_size: int = 120) -> int:
         """Idempotent batched backfill of `tech_tags`, `signals` (plus `metadata->'signals_detail'`),
         `estimated_cost_usd`, and `cache_savings_usd` for pre-existing rows (including automatic one-time
-        upgrade when `TECH_TAGS_ALGO_VERSION` advances)."""
+        upgrade when `TECH_TAGS_ALGO_VERSION` advances). Protected by a non-blocking PG advisory lock so
+        `web` and `worker` containers never run concurrent backfills."""
+        lock_conn = self.connect(autocommit=True, direct=True)
+        try:
+            got_lock = bool(
+                (
+                    lock_conn.execute(
+                        "SELECT pg_try_advisory_lock(%s) AS ok",
+                        (_BACKFILL_ADVISORY_LOCK_ID,),
+                    ).fetchone()
+                    or {}
+                ).get("ok")
+            )
+            if not got_lock:
+                return 0
+            return self._run_backfill_session_enrichment_locked(batch_size=batch_size)
+        finally:
+            try:
+                lock_conn.execute("SELECT pg_advisory_unlock(%s)", (_BACKFILL_ADVISORY_LOCK_ID,))
+            except Exception:
+                pass
+            try:
+                lock_conn.close()
+            except Exception:
+                pass
+
+    def _run_backfill_session_enrichment_locked(self, batch_size: int = 120) -> int:
         updated = 0
         Jsonb = self._Jsonb
         needs_algo_upgrade = False
@@ -1722,6 +1820,25 @@ class PostgresTraceStore:
             for r in rows
         }
 
+    def load_session_watermarks(self, agent: str) -> Dict[str, Tuple[Optional[str], int]]:
+        """Return `{session_id: (updated_at_iso, message_count)}` for incremental SQLite ingestion."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, updated_at, message_count FROM sessions WHERE agent = %s",
+                (agent,),
+            ).fetchall()
+        out: Dict[str, Tuple[Optional[str], int]] = {}
+        for r in rows:
+            upd = r.get("updated_at")
+            if isinstance(upd, datetime):
+                upd_iso: Optional[str] = upd.astimezone(timezone.utc).isoformat()
+            elif upd is not None:
+                upd_iso = str(upd)
+            else:
+                upd_iso = None
+            out[str(r["id"])] = (upd_iso, int(r.get("message_count") or 0))
+        return out
+
     def upsert_source_and_sessions(
         self,
         *,
@@ -1731,14 +1848,69 @@ class PostgresTraceStore:
         size_bytes: int,
         sessions: Sequence[NormalizedSession],
         error: Optional[str] = None,
+        conn: Optional[Any] = None,
     ) -> int:
         """Atomically upsert extracted sessions for a source file with per-session SAVEPOINT isolation,
         mid-stream growth capture, and monotonic anti-truncation protection."""
+        if conn is not None:
+            return self._upsert_source_and_sessions_on_conn(
+                conn,
+                source_key=source_key,
+                agent=agent,
+                mtime_ns=mtime_ns,
+                size_bytes=size_bytes,
+                sessions=sessions,
+                error=error,
+            )
+        with self.connect() as pooled_conn:
+            upserted = self._upsert_source_and_sessions_on_conn(
+                pooled_conn,
+                source_key=source_key,
+                agent=agent,
+                mtime_ns=mtime_ns,
+                size_bytes=size_bytes,
+                sessions=sessions,
+                error=error,
+            )
+            pooled_conn.commit()
+        return upserted
+
+    def upsert_remote_sessions_batch(
+        self,
+        items: Sequence[Tuple[str, str, int, int, NormalizedSession]],
+    ) -> int:
+        """Upsert a batch of remote `/api/ingest` sessions inside ONE PostgreSQL connection & transaction."""
+        if not items:
+            return 0
+        total = 0
+        with self.connect() as conn:
+            for source_key, agent, mtime_ns, size_bytes, norm in items:
+                total += self._upsert_source_and_sessions_on_conn(
+                    conn,
+                    source_key=source_key,
+                    agent=agent,
+                    mtime_ns=mtime_ns,
+                    size_bytes=size_bytes,
+                    sessions=[norm],
+                )
+            conn.commit()
+        return total
+
+    def _upsert_source_and_sessions_on_conn(
+        self,
+        conn: Any,
+        *,
+        source_key: str,
+        agent: str,
+        mtime_ns: int,
+        size_bytes: int,
+        sessions: Sequence[NormalizedSession],
+        error: Optional[str] = None,
+    ) -> int:
         Jsonb = self._Jsonb
         upserted = 0
         first_err: Optional[str] = error
-        with self.connect() as conn:
-            with conn.cursor() as cur:
+        with conn.cursor() as cur:
                 for idx, s in enumerate(sessions):
                     sp_name = f"sp_sess_{idx}"
                     cur.execute(f"SAVEPOINT {sp_name}")
@@ -1840,6 +2012,7 @@ class PostgresTraceStore:
                                         || CASE WHEN COALESCE((sessions.metadata->>'judge_skipped')::boolean, FALSE) THEN '{"judge_skipped": true}'::jsonb ELSE '{}'::jsonb END
                                         || CASE WHEN jsonb_typeof(sessions.metadata->'pinned_tech_tags') = 'array' THEN jsonb_build_object('pinned_tech_tags', sessions.metadata->'pinned_tech_tags') ELSE '{}'::jsonb END
                                         || CASE WHEN jsonb_typeof(sessions.metadata->'hidden_tech_tags') = 'array' THEN jsonb_build_object('hidden_tech_tags', sessions.metadata->'hidden_tech_tags') ELSE '{}'::jsonb END
+                                        || CASE WHEN jsonb_typeof(sessions.metadata->'pii_clean_chunks') = 'object' THEN jsonb_build_object('pii_clean_chunks', sessions.metadata->'pii_clean_chunks') ELSE '{}'::jsonb END
                                     ELSE sessions.metadata
                                 END,
                                 message_count = GREATEST(sessions.message_count, EXCLUDED.message_count),
@@ -1932,7 +2105,9 @@ class PostgresTraceStore:
                                 "tools_used": Jsonb(s.tools_used),
                                 "tool_definitions": Jsonb(s.tool_definitions),
                                 "tech_tags": Jsonb(
-                                    detect_tech_tags(
+                                    s.tech_tags
+                                    if s.tech_tags is not None
+                                    else detect_tech_tags(
                                         s.messages,
                                         project=s.project,
                                         title=s.title,
@@ -1980,7 +2155,6 @@ class PostgresTraceStore:
                         first_err,
                     ),
                 )
-            conn.commit()
         return upserted
 
     def mark_missing_sources_deleted(self, agent: str, seen_keys: Set[str]) -> int:
@@ -2282,6 +2456,7 @@ class PostgresTraceStore:
 
     def list_sessions(self, filters: Dict[str, Any], limit: int = 100, offset: int = 0) -> Dict[str, Any]:
         where_sql, params = self._build_session_where(filters)
+        eff_limit = int(limit)
         with self.connect() as conn:
             tot = conn.execute(
                 f"""
@@ -2294,6 +2469,16 @@ class PostgresTraceStore:
                 """,
                 params,
             ).fetchone()
+            if eff_limit <= 0:
+                return {
+                    "total": int(tot["cnt"] or 0),
+                    "total_estimated_sft_tokens": int(tot["sft_tokens"] or 0),
+                    "total_cost_usd": float(tot["total_cost_usd"] or 0.0),
+                    "total_cache_savings_usd": float(tot["total_cache_savings_usd"] or 0.0),
+                    "worker_mode": "idle",
+                    "active_items": [],
+                    "sessions": [],
+                }
             rows = conn.execute(
                 f"""
                 SELECT
@@ -2318,7 +2503,7 @@ class PostgresTraceStore:
                 ORDER BY COALESCE(started_at, ingested_at) DESC
                 LIMIT %s OFFSET %s
                 """,
-                [*params, int(limit), int(offset)],
+                [*params, eff_limit, int(offset)],
             ).fetchall()
             hb = conn.execute(
                 "SELECT mode, current_agent, active_items FROM worker_heartbeats WHERE worker_id = 'primary'"
@@ -2337,6 +2522,43 @@ class PostgresTraceStore:
             "active_items": active_items,
             "sessions": rows,
         }
+
+    def iter_sessions_for_export(
+        self,
+        filters: Dict[str, Any],
+        limit: int = 50000,
+        batch_size: int = 200,
+    ):
+        """Stream export sessions via a server-side named Postgres cursor so large corpora
+        never materialize all multi-MB JSONB `messages` payloads in RAM simultaneously."""
+        export_filters = {
+            **filters,
+            "exclude_quarantined": filters.get("exclude_quarantined", True),
+            "exclude_non_coding": filters.get("exclude_non_coding", True),
+        }
+        where_sql, params = self._build_session_where(export_filters)
+        with self.connect() as conn:
+            with conn.cursor(name="export_stream_cursor") as cur:
+                cur.itersize = max(20, int(batch_size))
+                cur.execute(
+                    f"""
+                    SELECT
+                        id, agent, raw_session_id, is_subagent, cwd, project, primary_model,
+                        has_verification, outcome, heuristic_score, llm_score, effective_score,
+                        task_type, difficulty, judge,
+                        privacy_quarantine, privacy_approved,
+                        COALESCE(tech_tags, '[]'::jsonb) AS tech_tags,
+                        COALESCE(signals, '[]'::jsonb) AS signals,
+                        tool_definitions, messages, metadata
+                    FROM sessions
+                    WHERE {where_sql}
+                    ORDER BY COALESCE(started_at, ingested_at) ASC
+                    LIMIT %s
+                    """,
+                    [*params, int(limit)],
+                )
+                for row in cur:
+                    yield row
 
     def fetch_sessions_for_export(self, filters: Dict[str, Any], limit: int = 50000) -> List[Dict[str, Any]]:
         export_filters = {
@@ -2979,20 +3201,42 @@ class PostgresTraceStore:
 
         with self.connect() as conn:
             existing = conn.execute(
-                "SELECT title, project, cwd, assistant_turn_count, privacy_quarantine, privacy_risk, messages, metadata FROM sessions WHERE id = %s",
+                """
+                SELECT title, project, cwd, assistant_turn_count, estimated_sft_tokens,
+                       privacy_quarantine, privacy_risk, metadata
+                FROM sessions WHERE id = %s
+                """,
                 (session_id,),
             ).fetchone()
             if not existing:
                 return False
 
-            msgs = existing["messages"] or []
             title = existing["title"] or ""
             project = existing["project"] or ""
             cwd_val = existing.get("cwd") or ""
             meta = dict(existing["metadata"] or {})
             priv = dict(meta.get("privacy") or {})
             applied_spans: List[Dict[str, Any]] = []
-            full_transcript_chars = len(json.dumps(msgs, ensure_ascii=False))
+
+            llm_tech_stacks = normalize_llm_tech_list(verdict.get("tech_stacks"))
+            if str(verdict.get("task_type") or "").strip().lower() == "non_coding":
+                llm_tech_stacks = []
+            need_scrub_msgs = bool(pii_clean is False and auto_scrub_pii and replacements)
+            need_fallback_tech = llm_tech_stacks is None and not isinstance(meta.get("llm_tech_tags"), list)
+            msgs: Optional[List[Dict[str, Any]]] = None
+            if need_scrub_msgs or need_fallback_tech:
+                msg_row = conn.execute(
+                    "SELECT messages FROM sessions WHERE id = %s",
+                    (session_id,),
+                ).fetchone()
+                msgs = list((msg_row or {}).get("messages") or [])
+
+            est_chars = max(0, int(existing.get("estimated_sft_tokens") or 0) * 4)
+            full_transcript_chars = (
+                len(json.dumps(msgs, ensure_ascii=False))
+                if (msgs is not None and ("pii_full_coverage" not in verdict or need_scrub_msgs))
+                else est_chars
+            )
             pii_full_coverage = bool(verdict.get("pii_full_coverage", full_transcript_chars <= 48000))
 
             priv["llm_sensitive_domain"] = sensitive_domain
@@ -3000,6 +3244,12 @@ class PostgresTraceStore:
                 priv["pii_chunks_scanned"] = int(verdict.get("pii_chunks_scanned") or 0)
                 priv["pii_chunks_total"] = int(verdict.get("pii_chunks_total") or 0)
                 priv["pii_full_coverage"] = pii_full_coverage
+            clean_chunk_hashes = verdict.get("pii_clean_chunk_hashes")
+            if isinstance(clean_chunk_hashes, list) and clean_chunk_hashes:
+                meta["pii_clean_chunks"] = {
+                    "model": judge_model or verdict.get("model") or "llm",
+                    "hashes": [str(h) for h in clean_chunk_hashes[:256] if h],
+                }
 
             # Scrub diagnostic text (`pii_findings`, `reason`, `topic`) using HMAC-seeded Faker vault
             # and NEVER store raw `pii_replacements.find` in Postgres!
@@ -3013,9 +3263,9 @@ class PostgresTraceStore:
                     session_id=session_id,
                 )
                 verdict = {**verdict, "reason": scrubbed_diag[0], "topic": scrubbed_diag[1], "pii_findings": pii_findings}
-            verdict = {k: v for k, v in verdict.items() if k != "pii_replacements"}
+            verdict = {k: v for k, v in verdict.items() if k not in ("pii_replacements", "pii_clean_chunk_hashes")}
 
-            if pii_clean is False and auto_scrub_pii and replacements:
+            if need_scrub_msgs and msgs is not None:
                 msgs, title, project, applied_spans = apply_llm_pii_replacements(
                     msgs, title, project, replacements, session_id=session_id
                 )
@@ -3077,9 +3327,6 @@ class PostgresTraceStore:
             priv["privacy_risk"] = new_risk
             meta["privacy"] = priv
 
-            llm_tech_stacks = normalize_llm_tech_list(verdict.get("tech_stacks"))
-            if str(verdict.get("task_type") or "").strip().lower() == "non_coding":
-                llm_tech_stacks = []
             if llm_tech_stacks is not None:
                 meta["llm_tech_tags"] = llm_tech_stacks
                 meta["tech_tags_verified_by"] = judge_model or verdict.get("model") or "llm"
@@ -3090,7 +3337,7 @@ class PostgresTraceStore:
                 base_tech_tags = normalize_llm_tech_list(meta.get("llm_tech_tags")) or []
             else:
                 base_tech_tags = detect_tech_tags(
-                    msgs,
+                    msgs or [],
                     project=project,
                     title=title,
                     cwd=cwd_val,
@@ -3099,44 +3346,79 @@ class PostgresTraceStore:
 
             refreshed_tech_tags = _merge_pinned_and_hidden_tech_tags(base_tech_tags, meta)
 
-            conn.execute(
-                """
-                UPDATE sessions
-                SET title = %s,
-                    project = %s,
-                    messages = %s,
-                    metadata = %s,
-                    tech_tags = %s,
-                    llm_score = %s,
-                    judged_by_model = %s,
-                    judged_at = NOW(),
-                    task_type = COALESCE(%s, task_type),
-                    difficulty = COALESCE(%s, difficulty),
-                    llm_pii_clean = COALESCE(%s, llm_pii_clean),
-                    llm_pii_findings = %s,
-                    privacy_quarantine = %s,
-                    privacy_risk = %s,
-                    judge = %s
-                WHERE id = %s
-                """,
-                (
-                    title,
-                    project,
-                    self._Jsonb(msgs),
-                    self._Jsonb(meta),
-                    self._Jsonb(refreshed_tech_tags),
-                    int(verdict["score"]),
-                    judge_model or verdict.get("model") or "llm",
-                    verdict.get("task_type") or None,
-                    verdict.get("difficulty") or None,
-                    pii_clean,
-                    self._Jsonb(pii_findings),
-                    new_quarantine,
-                    new_risk,
-                    self._Jsonb(verdict),
-                    session_id,
-                ),
-            )
+            # Only rewrite the multi-MB TOASTed `messages` column when semantic PII spans were actually scrubbed!
+            if applied_spans and msgs is not None:
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET title = %s,
+                        project = %s,
+                        messages = %s,
+                        metadata = %s,
+                        tech_tags = %s,
+                        llm_score = %s,
+                        judged_by_model = %s,
+                        judged_at = NOW(),
+                        task_type = COALESCE(%s, task_type),
+                        difficulty = COALESCE(%s, difficulty),
+                        llm_pii_clean = COALESCE(%s, llm_pii_clean),
+                        llm_pii_findings = %s,
+                        privacy_quarantine = %s,
+                        privacy_risk = %s,
+                        judge = %s
+                    WHERE id = %s
+                    """,
+                    (
+                        title,
+                        project,
+                        self._Jsonb(msgs),
+                        self._Jsonb(meta),
+                        self._Jsonb(refreshed_tech_tags),
+                        int(verdict["score"]),
+                        judge_model or verdict.get("model") or "llm",
+                        verdict.get("task_type") or None,
+                        verdict.get("difficulty") or None,
+                        pii_clean,
+                        self._Jsonb(pii_findings),
+                        new_quarantine,
+                        new_risk,
+                        self._Jsonb(verdict),
+                        session_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET metadata = %s,
+                        tech_tags = %s,
+                        llm_score = %s,
+                        judged_by_model = %s,
+                        judged_at = NOW(),
+                        task_type = COALESCE(%s, task_type),
+                        difficulty = COALESCE(%s, difficulty),
+                        llm_pii_clean = COALESCE(%s, llm_pii_clean),
+                        llm_pii_findings = %s,
+                        privacy_quarantine = %s,
+                        privacy_risk = %s,
+                        judge = %s
+                    WHERE id = %s
+                    """,
+                    (
+                        self._Jsonb(meta),
+                        self._Jsonb(refreshed_tech_tags),
+                        int(verdict["score"]),
+                        judge_model or verdict.get("model") or "llm",
+                        verdict.get("task_type") or None,
+                        verdict.get("difficulty") or None,
+                        pii_clean,
+                        self._Jsonb(pii_findings),
+                        new_quarantine,
+                        new_risk,
+                        self._Jsonb(verdict),
+                        session_id,
+                    ),
+                )
             conn.commit()
             return not new_quarantine
 
@@ -3192,128 +3474,192 @@ class PostgresTraceStore:
             return row
 
     def get_dashboard_stats(self) -> Dict[str, Any]:
+        cache_lock = getattr(self, "_stats_cache_lock", None)
+        cache_dict = getattr(self, "_stats_cache", None)
         with self.connect() as conn:
-            totals = conn.execute(
+            wm = conn.execute(
                 """
                 SELECT
-                    COUNT(*) AS total_sessions,
-                    COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level_sessions,
-                    COUNT(*) FILTER (WHERE is_subagent) AS subagent_sessions,
-                    COUNT(*) FILTER (WHERE effective_score >= 4 AND NOT is_subagent AND (NOT privacy_quarantine OR privacy_approved)) AS sft_ready_sessions,
-                    COUNT(*) FILTER (WHERE source_deleted) AS rescued_sessions,
-                    COUNT(*) FILTER (WHERE privacy_quarantine AND NOT privacy_approved) AS quarantined_sessions,
-                    COUNT(*) FILTER (WHERE privacy_risk = 'scrubbed') AS scrubbed_sessions,
-                    COUNT(*) FILTER (WHERE has_thinking) AS thinking_sessions,
-                    COUNT(*) FILTER (WHERE has_verification) AS verified_sessions,
-                    COUNT(*) FILTER (WHERE llm_score IS NOT NULL) AS llm_judged_sessions,
-                    COUNT(*) FILTER (WHERE llm_pii_clean = FALSE) AS llm_pii_flagged_sessions,
-                    COUNT(*) FILTER (WHERE COALESCE(signals, '[]'::jsonb) ?| ARRAY['doom_loop', 'tool_thrash']) AS doom_loop_sessions,
-                    COALESCE(SUM(tool_call_count), 0) AS total_tool_calls,
-                    COALESCE(SUM(estimated_sft_tokens), 0) AS total_sft_tokens,
-                    COALESCE(SUM(input_tokens + output_tokens), 0) AS total_api_tokens,
-                    COALESCE(SUM(cache_read_tokens), 0) AS total_cache_read_tokens,
-                    COALESCE(SUM(cache_write_tokens), 0) AS total_cache_write_tokens,
-                    COALESCE(SUM(estimated_cost_usd), 0)::float AS total_cost_usd,
-                    COALESCE(SUM(cache_savings_usd), 0)::float AS total_cache_savings_usd
+                    COUNT(*) AS wm_cnt,
+                    MAX(ingested_at) AS wm_ing,
+                    MAX(judged_at) AS wm_jud,
+                    COUNT(*) FILTER (WHERE privacy_approved) AS wm_app,
+                    COUNT(*) FILTER (WHERE privacy_quarantine) AS wm_quar,
+                    COUNT(*) FILTER (WHERE source_deleted) AS wm_del,
+                    COALESCE(SUM(estimated_sft_tokens), 0) AS wm_tok
                 FROM sessions
                 """
             ).fetchone()
+            wm_sig = (
+                (
+                    wm.get("wm_cnt"),
+                    wm.get("wm_ing"),
+                    wm.get("wm_jud"),
+                    wm.get("wm_app"),
+                    wm.get("wm_quar"),
+                    wm.get("wm_del"),
+                    wm.get("wm_tok"),
+                )
+                if isinstance(wm, dict) and "wm_cnt" in wm
+                else None
+            )
 
-            by_agent = conn.execute(
-                """
-                SELECT
-                    agent,
-                    COUNT(*) AS sessions,
-                    COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level,
-                    COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
-                    COUNT(*) FILTER (WHERE source_deleted) AS rescued,
-                    COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
-                    COALESCE(SUM(tool_call_count), 0) AS tool_calls,
-                    COALESCE(SUM(estimated_cost_usd), 0)::float AS cost_usd,
-                    COALESCE(SUM(cache_savings_usd), 0)::float AS cache_savings_usd
-                FROM sessions
-                GROUP BY agent
-                ORDER BY sessions DESC
-                """
-            ).fetchall()
+            now_mono = time.monotonic()
+            rollups: Optional[Dict[str, Any]] = None
+            if wm_sig is not None and cache_lock is not None and cache_dict is not None:
+                with cache_lock:
+                    if (
+                        cache_dict.get("rollups") is not None
+                        and cache_dict.get("sig") == wm_sig
+                        and (now_mono - float(cache_dict.get("fetched_at") or 0.0)) < 5.0
+                    ):
+                        rollups = cache_dict["rollups"]
 
-            by_model = conn.execute(
-                """
-                SELECT
-                    primary_model AS model,
-                    agent,
-                    COUNT(*) AS sessions,
-                    COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level,
-                    COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
-                    ROUND(AVG(effective_score), 2)::float AS avg_score,
-                    COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
-                    COALESCE(SUM(estimated_cost_usd), 0)::float AS cost_usd,
-                    COALESCE(SUM(cache_savings_usd), 0)::float AS cache_savings_usd
-                FROM sessions
-                GROUP BY primary_model, agent
-                ORDER BY sessions DESC
-                LIMIT 30
-                """
-            ).fetchall()
+            if rollups is None:
+                totals = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_sessions,
+                        COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level_sessions,
+                        COUNT(*) FILTER (WHERE is_subagent) AS subagent_sessions,
+                        COUNT(*) FILTER (WHERE effective_score >= 4 AND NOT is_subagent AND (NOT privacy_quarantine OR privacy_approved)) AS sft_ready_sessions,
+                        COUNT(*) FILTER (WHERE source_deleted) AS rescued_sessions,
+                        COUNT(*) FILTER (WHERE privacy_quarantine AND NOT privacy_approved) AS quarantined_sessions,
+                        COUNT(*) FILTER (WHERE privacy_risk = 'scrubbed') AS scrubbed_sessions,
+                        COUNT(*) FILTER (WHERE has_thinking) AS thinking_sessions,
+                        COUNT(*) FILTER (WHERE has_verification) AS verified_sessions,
+                        COUNT(*) FILTER (WHERE llm_score IS NOT NULL) AS llm_judged_sessions,
+                        COUNT(*) FILTER (WHERE llm_pii_clean = FALSE) AS llm_pii_flagged_sessions,
+                        COUNT(*) FILTER (WHERE COALESCE(signals, '[]'::jsonb) ?| ARRAY['doom_loop', 'tool_thrash']) AS doom_loop_sessions,
+                        COALESCE(SUM(tool_call_count), 0) AS total_tool_calls,
+                        COALESCE(SUM(estimated_sft_tokens), 0) AS total_sft_tokens,
+                        COALESCE(SUM(input_tokens + output_tokens), 0) AS total_api_tokens,
+                        COALESCE(SUM(cache_read_tokens), 0) AS total_cache_read_tokens,
+                        COALESCE(SUM(cache_write_tokens), 0) AS total_cache_write_tokens,
+                        COALESCE(SUM(estimated_cost_usd), 0)::float AS total_cost_usd,
+                        COALESCE(SUM(cache_savings_usd), 0)::float AS total_cache_savings_usd
+                    FROM sessions
+                    """
+                ).fetchone()
 
-            by_signal = conn.execute(
-                """
-                SELECT sig AS signal, COUNT(*) AS count
-                FROM sessions, jsonb_array_elements_text(COALESCE(signals, '[]'::jsonb)) AS sig
-                GROUP BY sig
-                ORDER BY count DESC
-                """
-            ).fetchall()
+                by_agent = conn.execute(
+                    """
+                    SELECT
+                        agent,
+                        COUNT(*) AS sessions,
+                        COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level,
+                        COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
+                        COUNT(*) FILTER (WHERE source_deleted) AS rescued,
+                        COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
+                        COALESCE(SUM(tool_call_count), 0) AS tool_calls,
+                        COALESCE(SUM(estimated_cost_usd), 0)::float AS cost_usd,
+                        COALESCE(SUM(cache_savings_usd), 0)::float AS cache_savings_usd
+                    FROM sessions
+                    GROUP BY agent
+                    ORDER BY sessions DESC
+                    """
+                ).fetchall()
 
-            by_tech = conn.execute(
-                """
-                SELECT
-                    tag,
-                    tag AS tech,
-                    COUNT(*) AS sessions,
-                    COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level,
-                    COUNT(*) FILTER (WHERE COALESCE(llm_score, heuristic_score) >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
-                    COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
-                    COALESCE(SUM(estimated_cost_usd), 0)::float AS cost_usd
-                FROM sessions, jsonb_array_elements_text(COALESCE(tech_tags, '[]'::jsonb)) AS tag
-                GROUP BY tag
-                ORDER BY sessions DESC, sft_tokens DESC
-                LIMIT 30
-                """
-            ).fetchall()
+                by_model = conn.execute(
+                    """
+                    SELECT
+                        primary_model AS model,
+                        agent,
+                        COUNT(*) AS sessions,
+                        COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level,
+                        COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
+                        ROUND(AVG(effective_score), 2)::float AS avg_score,
+                        COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
+                        COALESCE(SUM(estimated_cost_usd), 0)::float AS cost_usd,
+                        COALESCE(SUM(cache_savings_usd), 0)::float AS cache_savings_usd
+                    FROM sessions
+                    GROUP BY primary_model, agent
+                    ORDER BY sessions DESC
+                    LIMIT 30
+                    """
+                ).fetchall()
 
-            by_score = conn.execute(
-                """
-                SELECT effective_score AS score, COUNT(*) AS count
-                FROM sessions
-                WHERE NOT is_subagent
-                GROUP BY effective_score
-                ORDER BY effective_score DESC
-                """
-            ).fetchall()
+                by_signal = conn.execute(
+                    """
+                    SELECT sig AS signal, COUNT(*) AS count
+                    FROM sessions, jsonb_array_elements_text(COALESCE(signals, '[]'::jsonb)) AS sig
+                    GROUP BY sig
+                    ORDER BY count DESC
+                    """
+                ).fetchall()
 
-            top_tools = conn.execute(
-                """
-                SELECT tool_name, COUNT(*) AS session_count
-                FROM sessions, jsonb_array_elements_text(tools_used) AS tool_name
-                GROUP BY tool_name
-                ORDER BY session_count DESC
-                LIMIT 20
-                """
-            ).fetchall()
+                by_tech_raw = conn.execute(
+                    """
+                    SELECT
+                        tag,
+                        tag AS tech,
+                        COUNT(*) AS sessions,
+                        COUNT(*) FILTER (WHERE NOT is_subagent) AS top_level,
+                        COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS high_quality,
+                        COALESCE(SUM(estimated_sft_tokens), 0) AS sft_tokens,
+                        COALESCE(SUM(estimated_cost_usd), 0)::float AS cost_usd
+                    FROM sessions, jsonb_array_elements_text(COALESCE(tech_tags, '[]'::jsonb)) AS tag
+                    GROUP BY tag
+                    ORDER BY sessions DESC, sft_tokens DESC
+                    LIMIT 32
+                    """
+                ).fetchall()
+                by_tech = by_tech_raw[:30]
+                top_tech_tags = [
+                    {
+                        "tag": r["tag"],
+                        "session_count": r["sessions"],
+                        "clean_high_score": r["high_quality"],
+                    }
+                    for r in by_tech_raw
+                ]
 
-            top_tech_tags = conn.execute(
-                """
-                SELECT
-                    tag,
-                    COUNT(*) AS session_count,
-                    COUNT(*) FILTER (WHERE effective_score >= 4 AND (NOT privacy_quarantine OR privacy_approved)) AS clean_high_score
-                FROM sessions, jsonb_array_elements_text(COALESCE(tech_tags, '[]'::jsonb)) AS tag
-                GROUP BY tag
-                ORDER BY session_count DESC
-                LIMIT 32
-                """
-            ).fetchall()
+                by_score = conn.execute(
+                    """
+                    SELECT effective_score AS score, COUNT(*) AS count
+                    FROM sessions
+                    WHERE NOT is_subagent
+                    GROUP BY effective_score
+                    ORDER BY effective_score DESC
+                    """
+                ).fetchall()
+
+                top_tools = conn.execute(
+                    """
+                    SELECT tool_name, COUNT(*) AS session_count
+                    FROM sessions, jsonb_array_elements_text(tools_used) AS tool_name
+                    GROUP BY tool_name
+                    ORDER BY session_count DESC
+                    LIMIT 20
+                    """
+                ).fetchall()
+
+                by_task = conn.execute(
+                    """
+                    SELECT task_type, COUNT(*) AS count
+                    FROM sessions
+                    WHERE task_type IS NOT NULL AND task_type <> ''
+                    GROUP BY task_type
+                    ORDER BY count DESC
+                    """
+                ).fetchall()
+
+                rollups = {
+                    "totals": totals,
+                    "by_agent": by_agent,
+                    "by_model": by_model,
+                    "by_score": by_score,
+                    "by_signal": by_signal,
+                    "by_tech": by_tech,
+                    "by_task_type": by_task,
+                    "top_tools": top_tools,
+                    "top_tech_tags": top_tech_tags,
+                }
+                if wm_sig is not None and cache_lock is not None and cache_dict is not None:
+                    with cache_lock:
+                        cache_dict["sig"] = wm_sig
+                        cache_dict["fetched_at"] = now_mono
+                        cache_dict["rollups"] = rollups
 
             worker = conn.execute(
                 "SELECT * FROM worker_heartbeats WHERE worker_id = 'primary'"
@@ -3331,15 +3677,6 @@ class PostgresTraceStore:
 
             scan_interval = self.get_scan_interval(conn=conn)
             llm_cfg = self.get_llm_config(mask_secret=True, conn=conn)
-            by_task = conn.execute(
-                """
-                SELECT task_type, COUNT(*) AS count
-                FROM sessions
-                WHERE task_type IS NOT NULL AND task_type <> ''
-                GROUP BY task_type
-                ORDER BY count DESC
-                """
-            ).fetchall()
 
             # Build live Worker & LLM Judge Queue Preview for hover popover
             active_items = list((worker or {}).get("active_items") or []) if isinstance((worker or {}).get("active_items"), list) else []
@@ -3388,15 +3725,7 @@ class PostgresTraceStore:
             }
 
         return {
-            "totals": totals,
-            "by_agent": by_agent,
-            "by_model": by_model,
-            "by_score": by_score,
-            "by_signal": by_signal,
-            "by_tech": by_tech,
-            "by_task_type": by_task,
-            "top_tools": top_tools,
-            "top_tech_tags": top_tech_tags,
+            **rollups,
             "worker": worker,
             "worker_queue": worker_queue,
             "scan_interval_sec": scan_interval,
@@ -3662,14 +3991,14 @@ class PostgresTraceStore:
             tmp_path = f"{abs_out}.tmp.{os.getpid()}"
             written = 0
             try:
-                with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=6) as gz:
+                with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=3) as gz:
                     with conn.cursor(name="backup_stream_cursor") as cur:
-                        cur.itersize = 100
-                        cur.execute("SELECT * FROM sessions ORDER BY id")
+                        cur.itersize = 200
+                        cur.execute(
+                            "SELECT (to_jsonb(s) - 'effective_score')::text AS line FROM sessions s ORDER BY s.id"
+                        )
                         for row in cur:
-                            rec = dict(row)
-                            rec.pop("effective_score", None)
-                            gz.write(json.dumps(rec, ensure_ascii=False, default=_json_default) + "\n")
+                            gz.write(row["line"] + "\n")
                             written += 1
                 os.replace(tmp_path, abs_out)
             finally:

@@ -109,6 +109,17 @@ VENDOR_PATTERNS: List[Tuple[str, re.Pattern, str]] = [
     ("corp_feed_id", re.compile(r"\b(?:TGB|EDP)_[A-Za-z0-9_.-]+"), "EXAMPLE_FEED_ID"),
 ]
 
+# Fast C-level literal pre-guards (zero false negatives; avoids scanning 18+ complex regexes on clean code)
+_VENDOR_LITERALS: Tuple[str, ...] = (
+    "sk-", "sk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+    "glpat-", "hf_", "AKIA", "ASIA", "AIza", "ya29.", "xox", "tskey-",
+    "npm_", "pypi-", "dckr_pat_", "eyJ", "pkgs.dev.azure.com", "TGB_", "EDP_",
+)
+_MAC_OR_IPV6_HINT_RE = re.compile(r"(?:^|[^A-Za-z0-9_])[0-9A-Fa-f]{1,4}:(?::|[0-9A-Fa-f]{1,4}:)")
+_FOUR_DIGITS_RE = re.compile(r"\d{4}")
+_IBAN_HINT_RE = re.compile(r"\b[A-Z]{2}\d{2}")
+_UK_NI_HINT_RE = re.compile(r"\b[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z]\s*\d{2}")
+
 # Financial / Bank Statement (OFX) & Personal Cloud Workspace Identifiers
 OFX_SENSITIVE_TAG_RE = re.compile(
     r"(?i)(<(?:ACCTID|BANKID|NAME|MEMO|FITID)>)([^\r\n<]+)"
@@ -497,62 +508,72 @@ class SessionPrivacyFirewall:
                 if is_assistant_target:
                     self.audit.assistant_secret_hits += n
 
-        # 3. Vendor API keys & tokens -> format-preserving test tokens
-        for name, pattern, prefix in VENDOR_PATTERNS:
-            def _vendor_repl(m: re.Match, _name=name, _prefix=prefix) -> str:
-                self.audit.counts[_name] += 1
-                if is_assistant_target:
-                    self.audit.assistant_secret_hits += 1
-                if _name in ("jwt", "private_nuget", "corp_feed_id"):
-                    return _prefix
-                suffix_len = 8 if _name == "aws_access_key" else 16
-                tag = self._short_hmac(_name, m.group(0), suffix_len)
-                return _prefix + (tag.upper() if _name == "aws_access_key" else tag)
+        # 3. Vendor API keys & tokens -> format-preserving test tokens (fast C-level literal pre-guard)
+        if any(lit in text for lit in _VENDOR_LITERALS):
+            for name, pattern, prefix in VENDOR_PATTERNS:
+                if not pattern.search(text):
+                    continue
 
-            text = pattern.sub(_vendor_repl, text)
+                def _vendor_repl(m: re.Match, _name=name, _prefix=prefix) -> str:
+                    self.audit.counts[_name] += 1
+                    if is_assistant_target:
+                        self.audit.assistant_secret_hits += 1
+                    if _name in ("jwt", "private_nuget", "corp_feed_id"):
+                        return _prefix
+                    suffix_len = 8 if _name == "aws_access_key" else 16
+                    tag = self._short_hmac(_name, m.group(0), suffix_len)
+                    return _prefix + (tag.upper() if _name == "aws_access_key" else tag)
+
+                text = pattern.sub(_vendor_repl, text)
+
+        # Single lowercase copy for cheap C-level substring guards across auth/secret/context-PII regexes
+        text_low = text.lower()
 
         # 4. URI embedded passwords (postgres://user:pass@host)
-        def _uri_repl(m: re.Match) -> str:
-            pw = m.group(2)
-            if pw in ("local_dev_pw", "[REDACTED]") or pw.startswith("$"):
-                return m.group(0)
-            self.audit.counts["uri_password"] += 1
-            if is_assistant_target:
-                self.audit.assistant_secret_hits += 1
-            return f"{m.group(1)}local_dev_pw{m.group(3)}"
+        if "://" in text and "@" in text:
+            def _uri_repl(m: re.Match) -> str:
+                pw = m.group(2)
+                if pw in ("local_dev_pw", "[REDACTED]") or pw.startswith("$"):
+                    return m.group(0)
+                self.audit.counts["uri_password"] += 1
+                if is_assistant_target:
+                    self.audit.assistant_secret_hits += 1
+                return f"{m.group(1)}local_dev_pw{m.group(3)}"
 
-        text = URI_CRED_RE.sub(_uri_repl, text)
+            text = URI_CRED_RE.sub(_uri_repl, text)
 
         # 5. Authorization Bearer / Basic headers
-        def _auth_repl(m: re.Match) -> str:
-            self.audit.counts["auth_header"] += 1
-            if is_assistant_target:
-                self.audit.assistant_secret_hits += 1
-            prefix = m.group(1)
-            if prefix.lower().endswith("basic"):
-                return f"{prefix} dGVzdDp0ZXN0"
-            return f"{prefix} tok_test_0000{self._short_hmac('bearer', m.group(2), 12)}"
+        if "bearer" in text_low or "authorization" in text_low:
+            def _auth_repl(m: re.Match) -> str:
+                self.audit.counts["auth_header"] += 1
+                if is_assistant_target:
+                    self.audit.assistant_secret_hits += 1
+                prefix = m.group(1)
+                if prefix.lower().endswith("basic"):
+                    return f"{prefix} dGVzdDp0ZXN0"
+                return f"{prefix} tok_test_0000{self._short_hmac('bearer', m.group(2), 12)}"
 
-        text = AUTH_HEADER_RE.sub(_auth_repl, text)
+            text = AUTH_HEADER_RE.sub(_auth_repl, text)
 
-        # 6. Secret-named env/config/CLI assignments + entropy check
-        def _assign_repl(m: re.Match) -> str:
-            val = m.group("val")
-            if is_safe_assignment_value(val):
-                return m.group(0)
-            # High-entropy or non-trivial secret literal
-            if shannon_entropy(val) < 2.3 and len(val) < 14:
-                return m.group(0)
-            self.audit.counts["secret_assignment"] += 1
-            if is_assistant_target:
-                self.audit.assistant_secret_hits += 1
-            key_low = (m.group("key") or "").lower()
-            if key_low.endswith(("accountkey", "account_key", "account-key", "sharedaccesskey", "shared_access_key", "shared-access-key")):
-                return m.group(1) + DUMMY_B64_ACCOUNT_KEY
-            surrogate = f"test_secret_{self._short_hmac('assign', val, 10)}"
-            return m.group(1) + surrogate
+        # 6. Secret-named env/config/CLI assignments + entropy check (pre-guarded to skip identifier backtracking)
+        if "key" in text_low or "token" in text_low or "secret" in text_low or "pass" in text_low:
+            def _assign_repl(m: re.Match) -> str:
+                val = m.group("val")
+                if is_safe_assignment_value(val):
+                    return m.group(0)
+                # High-entropy or non-trivial secret literal
+                if shannon_entropy(val) < 2.3 and len(val) < 14:
+                    return m.group(0)
+                self.audit.counts["secret_assignment"] += 1
+                if is_assistant_target:
+                    self.audit.assistant_secret_hits += 1
+                key_low = (m.group("key") or "").lower()
+                if key_low.endswith(("accountkey", "account_key", "account-key", "sharedaccesskey", "shared_access_key", "shared-access-key")):
+                    return m.group(1) + DUMMY_B64_ACCOUNT_KEY
+                surrogate = f"test_secret_{self._short_hmac('assign', val, 10)}"
+                return m.group(1) + surrogate
 
-        text = SECRET_ASSIGNMENT_RE.sub(_assign_repl, text)
+            text = SECRET_ASSIGNMENT_RE.sub(_assign_repl, text)
 
         if "sig=" in text:
             def _sas_repl(m: re.Match) -> str:
@@ -568,18 +589,20 @@ class SessionPrivacyFirewall:
             text = EMAIL_RE.sub(lambda m: self._email_surrogate(m.group(0), m.group(2)), text)
 
         # 8. IPv4, IPv6, and MAC hardware addresses (Presidio IpRecognizer & MacAddressRecognizer)
-        def _ip_repl(m: re.Match) -> str:
-            rep = self._ip_surrogate(m.group(1))
-            return rep if rep is not None else m.group(0)
-
-        text = IPV4_RE.sub(_ip_repl, text)
-
-        if ":" in text:
-            def _mac_repl(m: re.Match) -> str:
-                rep = self._mac_surrogate(m.group(0))
+        if "." in text:
+            def _ip_repl(m: re.Match) -> str:
+                rep = self._ip_surrogate(m.group(1))
                 return rep if rep is not None else m.group(0)
 
-            text = MAC_ADDRESS_RE.sub(_mac_repl, text)
+            text = IPV4_RE.sub(_ip_repl, text)
+
+        if ":" in text and text.count(":") >= 2 and _MAC_OR_IPV6_HINT_RE.search(text):
+            if text.count(":") >= 5:
+                def _mac_repl(m: re.Match) -> str:
+                    rep = self._mac_surrogate(m.group(0))
+                    return rep if rep is not None else m.group(0)
+
+                text = MAC_ADDRESS_RE.sub(_mac_repl, text)
 
             def _ipv6_repl(m: re.Match) -> str:
                 rep = self._ipv6_surrogate(m.group(0))
@@ -588,7 +611,7 @@ class SessionPrivacyFirewall:
             text = IPV6_CANDIDATE_RE.sub(_ipv6_repl, text)
 
         # 9. Financial OFX bank statement fields, UK VAT / IBAN numbers, & Google Drive/Gmail links
-        if OFX_MARKER_RE.search(text) or "<ACCTID>" in text or "<BANKID>" in text:
+        if "<" in text and (OFX_MARKER_RE.search(text) or "<ACCTID>" in text or "<BANKID>" in text):
             self.audit.financial_records_detected = True
 
             def _ofx_repl(m: re.Match) -> str:
@@ -622,61 +645,68 @@ class SessionPrivacyFirewall:
             if n_vat:
                 self.audit.counts["vat_number"] += n_vat
 
-        def _iban_repl(m: re.Match) -> str:
-            cand = m.group(0)
-            compact = re.sub(r"\s+", "", cand)
-            if not (is_valid_iban_mod97(compact) or re.fullmatch(r"[A-Z]{2}\d{2}[A-Z]{4}\d{14,22}", compact)):
-                return cand
-            self.audit.counts["iban"] += 1
-            self.audit.financial_records_detected = True
-            return "GB00EXAM00000000000000"
+        if _IBAN_HINT_RE.search(text):
+            def _iban_repl(m: re.Match) -> str:
+                cand = m.group(0)
+                compact = re.sub(r"\s+", "", cand)
+                if not (is_valid_iban_mod97(compact) or re.fullmatch(r"[A-Z]{2}\d{2}[A-Z]{4}\d{14,22}", compact)):
+                    return cand
+                self.audit.counts["iban"] += 1
+                self.audit.financial_records_detected = True
+                return "GB00EXAM00000000000000"
 
-        text = IBAN_RE.sub(_iban_repl, text)
+            text = IBAN_RE.sub(_iban_repl, text)
 
         # 9b. Presidio-style checksum & context recognizers (Luhn Credit Cards, UK NI, Sort Code, SSN, Phone)
-        def _cc_repl(m: re.Match) -> str:
-            cand = m.group(0)
-            if not is_valid_luhn(cand):
-                return cand
-            self.audit.counts["credit_card"] += 1
-            return "4111-1111-1111-1111"
+        if _FOUR_DIGITS_RE.search(text):
+            def _cc_repl(m: re.Match) -> str:
+                cand = m.group(0)
+                if not is_valid_luhn(cand):
+                    return cand
+                self.audit.counts["credit_card"] += 1
+                return "4111-1111-1111-1111"
 
-        text = CREDIT_CARD_RE.sub(_cc_repl, text)
+            text = CREDIT_CARD_RE.sub(_cc_repl, text)
 
-        text, n_ni = UK_NI_RE.subn("QQ123456C", text)
-        if n_ni:
-            self.audit.counts["uk_ni_number"] += n_ni
+        if _UK_NI_HINT_RE.search(text):
+            text, n_ni = UK_NI_RE.subn("QQ123456C", text)
+            if n_ni:
+                self.audit.counts["uk_ni_number"] += n_ni
 
-        text, n_sc = UK_SORT_CODE_CONTEXT_RE.subn(r"\g<1>00-00-00", text)
-        if n_sc:
-            self.audit.counts["uk_sort_code"] += n_sc
-            self.audit.financial_records_detected = True
+        if "sort" in text_low:
+            text, n_sc = UK_SORT_CODE_CONTEXT_RE.subn(r"\g<1>00-00-00", text)
+            if n_sc:
+                self.audit.counts["uk_sort_code"] += n_sc
+                self.audit.financial_records_detected = True
 
-        text, n_ssn = US_SSN_CONTEXT_RE.subn(r"\g<1>000-00-0000", text)
-        if n_ssn:
-            self.audit.counts["us_ssn"] += n_ssn
+        if "ssn" in text_low or "social" in text_low:
+            text, n_ssn = US_SSN_CONTEXT_RE.subn(r"\g<1>000-00-0000", text)
+            if n_ssn:
+                self.audit.counts["us_ssn"] += n_ssn
 
-        def _nhs_repl(m: re.Match) -> str:
-            if not is_valid_uk_nhs_mod11(m.group(2)):
-                return m.group(0)
-            self.audit.counts["uk_nhs_number"] += 1
-            return f"{m.group(1)}999 999 9999"
+        if "nhs" in text_low:
+            def _nhs_repl(m: re.Match) -> str:
+                if not is_valid_uk_nhs_mod11(m.group(2)):
+                    return m.group(0)
+                self.audit.counts["uk_nhs_number"] += 1
+                return f"{m.group(1)}999 999 9999"
 
-        text = UK_NHS_CONTEXT_RE.sub(_nhs_repl, text)
+            text = UK_NHS_CONTEXT_RE.sub(_nhs_repl, text)
 
-        def _phone_repl(m: re.Match) -> str:
-            raw_p = m.group(0)
-            digits_key = re.sub(r"\D+", "", raw_p)
-            if len(digits_key) < 10 or len(digits_key) > 15:
-                return raw_p
-            if digits_key not in self._phone_map:
-                idx = (len(self._phone_map) % 890) + 100
-                # Ofcom officially reserved non-routable drama range: +44 1632 960100..960989
-                self._phone_map[digits_key] = f"+44 1632 960{idx}"
-            self.audit.counts["phone_number"] += 1
-            return self._phone_map[digits_key]
+        if "+" in text or "07" in text:
+            def _phone_repl(m: re.Match) -> str:
+                raw_p = m.group(0)
+                digits_key = re.sub(r"\D+", "", raw_p)
+                if len(digits_key) < 10 or len(digits_key) > 15:
+                    return raw_p
+                if digits_key not in self._phone_map:
+                    idx = (len(self._phone_map) % 890) + 100
+                    # Ofcom officially reserved non-routable drama range: +44 1632 960100..960989
+                    self._phone_map[digits_key] = f"+44 1632 960{idx}"
+                self.audit.counts["phone_number"] += 1
+                return self._phone_map[digits_key]
 
-        text = PHONE_RE.sub(_phone_repl, text)
+            text = PHONE_RE.sub(_phone_repl, text)
 
         # 10. Bare OS username -> dev
         if self._user_re:
@@ -1129,9 +1159,11 @@ def verify_zero_leaks(serialized_json: str, host_user: Optional[str] = None) -> 
             leaks.append("unredacted host username")
     if "PRIVATE KEY-----" in serialized_json and "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7example00000" not in serialized_json:
         leaks.append("unredacted PEM private key")
-    if re.search(r"(?i)<ACCTID>(?!00000000)[^\r\n<]+", serialized_json):
-        leaks.append("unredacted OFX bank account identifier")
-    for name, pattern, _prefix in VENDOR_PATTERNS:
-        if pattern.search(serialized_json):
-            leaks.append(f"unredacted vendor secret ({name})")
+    if "<ACCTID>" in serialized_json or "<acctid>" in serialized_json:
+        if re.search(r"(?i)<ACCTID>(?!00000000)[^\r\n<]+", serialized_json):
+            leaks.append("unredacted OFX bank account identifier")
+    if any(lit in serialized_json for lit in _VENDOR_LITERALS):
+        for name, pattern, _prefix in VENDOR_PATTERNS:
+            if pattern.search(serialized_json):
+                leaks.append(f"unredacted vendor secret ({name})")
     return leaks

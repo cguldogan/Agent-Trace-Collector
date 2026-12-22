@@ -4204,9 +4204,47 @@ function renderOverviewTechCard(techStats) {
   }).join('');
 }
 
-function renderDrawerTechPinsSection(s) {
+let _drawerTechHydrateGen = 0;
+
+function scheduleDrawerTechCountsHydration(expectedSid, slugs) {
+  const gen = ++_drawerTechHydrateGen;
+  if (!expectedSid || !Array.isArray(slugs) || !slugs.length) return;
+  const msgs = activeDrawerMsgs || [];
+  if (!msgs.length) return;
+  const cache = getDrawerTechIndex(msgs);
+  const pending = slugs.filter(sl => sl && !cache.has(sl));
+  if (!pending.length) return;
+
+  let idx = 0;
+  const step = () => {
+    if (gen !== _drawerTechHydrateGen || activeSessionId !== expectedSid || activeDrawerMsgs !== msgs) return;
+    if (idx < pending.length) {
+      getTechHitsForSlug(pending[idx++]);
+      if (idx < pending.length) {
+        if (typeof requestIdleCallback === 'function') {
+          requestIdleCallback(step, { timeout: 250 });
+        } else {
+          setTimeout(step, 16);
+        }
+        return;
+      }
+    }
+    const host = typeof document !== 'undefined' && document.getElementById('dTechPinsHost');
+    if (host && activeDrawerSession && String(activeDrawerSession.id || '') === expectedSid) {
+      host.innerHTML = renderDrawerTechPinsSection(activeDrawerSession);
+    }
+  };
+  if (typeof requestIdleCallback === 'function') {
+    requestIdleCallback(step, { timeout: 250 });
+  } else {
+    setTimeout(step, 16);
+  }
+}
+
+function renderDrawerTechPinsSection(s, opts) {
   const sess = s || activeDrawerSession || {};
   const sid = String(sess.id || '');
+  const deferCounts = Boolean(opts && opts.deferCounts);
   const rawTags = Array.isArray(sess.tech_tags) ? sess.tech_tags : [];
   const rawPinned = Array.isArray((sess.metadata || {}).pinned_tech_tags)
     ? sess.metadata.pinned_tech_tags
@@ -4224,19 +4262,24 @@ function renderDrawerTechPinsSection(s) {
   });
 
   const hasMsgs = Array.isArray(activeDrawerMsgs) && activeDrawerMsgs.length > 0;
+  const techCache = hasMsgs ? getDrawerTechIndex(activeDrawerMsgs) : null;
   const pinsHtml = allSlugs.length
     ? allSlugs.map(slug => {
         const isManual = pinnedSet.has(slug);
-        const info = hasMsgs ? getTechHitsForSlug(slug) : { hits: [], turnSet: new Set() };
-        const turnCount = info.turnSet.size;
         const isActiveLens = activeDrawerTechSlug === slug;
+        const canComputeSync = !deferCounts || isActiveLens || (techCache && techCache.has(slug));
+        const info = (hasMsgs && canComputeSync) ? getTechHitsForSlug(slug) : null;
+        const turnCount = info ? info.turnSet.size : null;
         const meta = getTechPinMeta(slug);
         const countOpts = {};
-        if (isActiveLens && info.hits.length > 0 && activeDrawerTechCursor >= 0) {
+        if (isActiveLens && info && info.hits.length > 0 && activeDrawerTechCursor >= 0) {
           countOpts.countText = `${activeDrawerTechCursor + 1}/${info.hits.length}`;
-        } else if (hasMsgs) {
+        } else if (turnCount !== null) {
           countOpts.count = turnCount;
         }
+        const countLabel = turnCount !== null
+          ? ` (${fmtNum(turnCount)} matching ${turnCount === 1 ? 'turn' : 'turns'})`
+          : '';
         return renderTechPin(slug, Object.assign({
           active: isActiveLens,
           manualPinned: isManual,
@@ -4244,8 +4287,8 @@ function renderDrawerTechPinsSection(s) {
           sessionId: sid,
           onclickOverride: `onDrawerTechPinClick('${escJsSingle(slug)}', event)`,
           title: isManual
-            ? `Manually pinned ${meta.label} (${fmtNum(turnCount)} matching ${turnCount === 1 ? 'turn' : 'turns'}) — click to light up minimap & jump to line (Shift+click filters Explorer, × unpins)`
-            : `Auto-detected ${meta.label} (${fmtNum(turnCount)} matching ${turnCount === 1 ? 'turn' : 'turns'}) — click to light up minimap & jump to line (Shift+click filters Explorer)`,
+            ? `Manually pinned ${meta.label}${countLabel} — click to light up minimap & jump to line (Shift+click filters Explorer, × unpins)`
+            : `Auto-detected ${meta.label}${countLabel} — click to light up minimap & jump to line (Shift+click filters Explorer)`,
         }, countOpts));
       }).join('')
     : '<span style="font-size:11.5px;color:var(--muted)">None detected yet</span>';
@@ -4483,6 +4526,25 @@ function updateMobileFilterCount() {
 }
 
 let llmFormLoaded = false;
+let _lastStatsRollupSig = '';
+let _statsRollupPendingRender = false;
+let _lastSessionsRenderSig = '';
+let _sessionsPointerDown = false;
+let _sessionsPointerBound = false;
+
+function ensureSessionsPointerGuard() {
+  if (_sessionsPointerBound || typeof document === 'undefined') return;
+  const tbl = document.getElementById('sessionsTable');
+  if (!tbl || typeof tbl.addEventListener !== 'function') return;
+  _sessionsPointerBound = true;
+  tbl.addEventListener('pointerdown', () => { _sessionsPointerDown = true; });
+  const clearDown = () => { _sessionsPointerDown = false; };
+  tbl.addEventListener('pointerup', clearDown);
+  tbl.addEventListener('pointercancel', clearDown);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pointerup', clearDown);
+  }
+}
 
 function switchTab(name, btn, skipLoad) {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -4490,6 +4552,11 @@ function switchTab(name, btn, skipLoad) {
   ['overview', 'explorer', 'builder', 'llm'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
   });
+  if ((name === 'overview' || name === 'builder') && _statsRollupPendingRender && statsCache) {
+    _statsRollupPendingRender = false;
+    _lastStatsRollupSig = '';
+    loadStats();
+  }
   if (name === 'explorer') {
     updateMobileFilterCount();
     renderExplorerTechPinBar();
@@ -4628,6 +4695,33 @@ async function loadStats() {
     }
     sel.value = strVal;
   }
+
+  // Fingerprint-gate heavy KPI/table DOM rebuilds when rollups have not changed or Overview+Builder tabs are hidden
+  const rollupSig = JSON.stringify({
+    totals: data.totals,
+    by_agent: data.by_agent,
+    by_model: data.by_model,
+    by_score: data.by_score,
+    by_signal: data.by_signal,
+    by_tech: data.by_tech,
+    by_task_type: data.by_task_type,
+    top_tools: data.top_tools,
+    top_tech_tags: data.top_tech_tags,
+    recent_exports: data.recent_exports,
+    llm_enabled: lcfg.enabled !== false,
+  });
+  const ovEl = document.getElementById('tab-overview');
+  const bdEl = document.getElementById('tab-builder');
+  const rollupsVisible = (!ovEl || !ovEl.classList.contains('hidden')) || (!bdEl || !bdEl.classList.contains('hidden'));
+  if (_lastStatsRollupSig === rollupSig && !_statsRollupPendingRender) {
+    return;
+  }
+  if (!rollupsVisible && _lastStatsRollupSig) {
+    _statsRollupPendingRender = true;
+    return;
+  }
+  _lastStatsRollupSig = rollupSig;
+  _statsRollupPendingRender = false;
 
   // KPIs
   const cacheRead = Number(t.total_cache_read_tokens || 0);
@@ -5010,8 +5104,10 @@ async function updateInterval(sec) {
   loadStats();
 }
 
-async function loadSessions(offset) {
+async function loadSessions(offset, opts) {
+  const isAutoPoll = Boolean(opts && opts.fromAutoPoll);
   currentOffset = Math.max(0, offset);
+  ensureSessionsPointerGuard();
   updateMobileFilterCount();
   renderExplorerTechPinBar();
   const activeTechSlug = getActiveTechFilter();
@@ -5043,6 +5139,28 @@ async function loadSessions(offset) {
     (activeCountOnPage > 0 ? ` • <span style="color:var(--purple);font-weight:600"><span class="spin-ring"></span>${activeCountOnPage} processing on this page</span>` : '');
   document.getElementById('prevPageBtn').disabled = currentOffset === 0;
   document.getElementById('nextPageBtn').disabled = currentOffset + PAGE_LIMIT >= data.total;
+
+  // Avoid clobbering clicks/tooltips or thrashing identical DOM rows on background auto-polls
+  const sessSig = JSON.stringify({
+    q: p.toString(),
+    total: data.total,
+    sessions: data.sessions,
+    active_items: data.active_items,
+    llm_en: !(statsCache && statsCache.llm_config && statsCache.llm_config.enabled === false),
+  });
+  const activeFocusEl = typeof document !== 'undefined' ? document.activeElement : null;
+  const tipFocusedInTable = Boolean(
+    activeFocusEl && activeFocusEl.classList && activeFocusEl.classList.contains('tip') &&
+    typeof activeFocusEl.closest === 'function' && activeFocusEl.closest('#sessionsTable')
+  );
+  if (isAutoPoll && (_sessionsPointerDown || tipFocusedInTable || sessSig === _lastSessionsRenderSig)) {
+    const stampSkip = document.getElementById('explorerLiveStamp');
+    if (stampSkip) {
+      stampSkip.textContent = '• Updated ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+    }
+    return;
+  }
+  _lastSessionsRenderSig = sessSig;
 
   document.querySelector('#sessionsTable tbody').innerHTML = (data.sessions || []).map(s => {
     const act = getActiveItemForSession(s.id);
@@ -5148,6 +5266,7 @@ function pageSessions(dir) { loadSessions(currentOffset + dir * PAGE_LIMIT); }
 
 const DRAWER_INITIAL_TURNS = 120;
 const DRAWER_BATCH_TURNS = 150;
+const DRAWER_MAX_DOM_TURNS = 300;
 let activeDrawerSession = null;
 let activeDrawerMsgs = [];
 let activeToolCallById = {};
@@ -7138,6 +7257,7 @@ function loadMoreDrawerTurns(count) {
   renderedTurnLimit = nextEnd;
 
   const listEl = typeof document !== 'undefined' && document.getElementById('dTurnsList');
+  const bodyEl = typeof document !== 'undefined' && document.getElementById('dBody');
   if (listEl) {
     const parts = [];
     for (let i = end; i < nextEnd; i++) {
@@ -7146,15 +7266,39 @@ function loadMoreDrawerTurns(count) {
     if (parts.length) {
       listEl.insertAdjacentHTML('beforeend', parts.join(''));
     }
+    // Bound live DOM size on long trajectories by sliding the top of the window forward
+    let effStart = start;
+    if (
+      (nextEnd - start) > DRAWER_MAX_DOM_TURNS &&
+      listEl.children &&
+      listEl.children.length > DRAWER_MAX_DOM_TURNS
+    ) {
+      const trimCount = Math.min(listEl.children.length - DRAWER_MAX_DOM_TURNS, (nextEnd - start) - DRAWER_MAX_DOM_TURNS);
+      if (trimCount > 0) {
+        const prevScrollHeight = bodyEl ? bodyEl.scrollHeight : 0;
+        const prevScrollTop = bodyEl ? bodyEl.scrollTop : 0;
+        for (let t = 0; t < trimCount && listEl.firstElementChild; t++) {
+          listEl.firstElementChild.remove();
+        }
+        effStart = start + trimCount;
+        renderedTurnStart = effStart;
+        if (bodyEl) {
+          const removedHeight = prevScrollHeight - bodyEl.scrollHeight;
+          if (removedHeight > 0) bodyEl.scrollTop = Math.max(0, prevScrollTop - removedHeight);
+        }
+      }
+    }
     const prevBar = document.getElementById('dTurnsPrevBar');
-    if (prevBar) {
-      if (start > 0) prevBar.outerHTML = renderDrawerPrevBarHtml(start, nextEnd, total);
-      else prevBar.remove();
+    if (effStart > 0) {
+      if (prevBar) prevBar.outerHTML = renderDrawerPrevBarHtml(effStart, nextEnd, total);
+      else listEl.insertAdjacentHTML('beforebegin', renderDrawerPrevBarHtml(effStart, nextEnd, total));
+    } else if (prevBar) {
+      prevBar.remove();
     }
     const moreBar = document.getElementById('dTurnsMoreBar');
     if (nextEnd < total) {
-      if (moreBar) moreBar.outerHTML = renderDrawerMoreBarHtml(start, nextEnd, total);
-      else listEl.insertAdjacentHTML('afterend', renderDrawerMoreBarHtml(start, nextEnd, total));
+      if (moreBar) moreBar.outerHTML = renderDrawerMoreBarHtml(effStart, nextEnd, total);
+      else listEl.insertAdjacentHTML('afterend', renderDrawerMoreBarHtml(effStart, nextEnd, total));
     } else if (moreBar) {
       moreBar.remove();
     }
@@ -8015,9 +8159,12 @@ function toggleTurnFormat(idx) {
   updateFormatAllButtonState();
 }
 
+let _formatAllJobGen = 0;
+
 function toggleFormatAllTurns() {
   const total = (activeDrawerMsgs || []).length;
   if (!total) return;
+  const jobGen = ++_formatAllJobGen;
   const allFmt = formattedTurnIndices.size >= total;
   if (allFmt) {
     formattedTurnIndices.clear();
@@ -8026,6 +8173,37 @@ function toggleFormatAllTurns() {
     for (let i = 0; i < total; i++) formattedTurnIndices.add(i);
     drawerFormatAllActive = true;
   }
+  updateFormatAllButtonState();
+
+  const { start, end } = getDrawerRenderBounds(total);
+  const visibleCount = end - start;
+  const listEl = document.getElementById('dTurnsList');
+  if (drawerFormatAllActive && visibleCount > 40 && listEl && typeof requestAnimationFrame === 'function') {
+    const msgs = activeDrawerMsgs || [];
+    let cursor = start;
+    const stepChunk = () => {
+      if (jobGen !== _formatAllJobGen || !drawerFormatAllActive) return;
+      const batchEnd = Math.min(end, cursor + 24);
+      for (let i = cursor; i < batchEnd; i++) {
+        const card = document.getElementById('turn-card-' + i);
+        if (card) card.outerHTML = renderSingleTurnCardHtml(msgs[i], i);
+      }
+      cursor = batchEnd;
+      if (cursor < end) {
+        requestAnimationFrame(stepChunk);
+      } else if (activeDrawerTechSlug && activeDrawerTechCursor >= 0) {
+        const info = getTechHitsForSlug(activeDrawerTechSlug);
+        const curHit = info.hits[activeDrawerTechCursor];
+        if (curHit) {
+          prevTechHighlightedTurnIdx = null;
+          highlightTurnTechMatch(curHit.turnIdx, activeDrawerTechSlug, curHit.occInTurn);
+        }
+      }
+    };
+    stepChunk();
+    return;
+  }
+
   const box = document.getElementById('dTurnsContainer');
   if (box) {
     box.innerHTML = renderAllDrawerTurnsHtml();
@@ -8038,7 +8216,6 @@ function toggleFormatAllTurns() {
       }
     }
   }
-  updateFormatAllButtonState();
 }
 
 async function reloadDrawer() {
@@ -8164,7 +8341,7 @@ async function reloadDrawer() {
     </div>
     ${llmSpans.length ? `<div style="margin-top:6px;color:var(--accent);font-size:12px">✓ Auto-scrubbed by Local LLM: ${llmSpans.map(x => `<span class="mono">${esc(x.category)}→"${esc(x.surrogate)}" (${x.occurrences}x)</span>`).join(', ')}</div>` : ''}
     ${piiFindings.length ? `<div style="margin-top:6px;color:var(--red);font-size:12px">LLM PII Findings: ${esc(piiFindings.join(' • '))}</div>` : ''}
-    <div id="dTechPinsHost">${renderDrawerTechPinsSection(s)}</div>
+    <div id="dTechPinsHost">${renderDrawerTechPinsSection(s, { deferCounts: msgs.length > 80 })}</div>
     ${showJudgeBanner ? `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:12px;color:var(--muted)">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-bottom:${jv.reason ? '5px' : '0'}">
         <strong style="color:var(--purple)">Judge (${esc(s.judged_by_model || jv.method || 'heuristic')}):</strong>
@@ -8179,6 +8356,14 @@ async function reloadDrawer() {
 
   const navToolbarHtml = renderDrawerNavToolbarHtml(msgs.length);
   document.getElementById('dBody').innerHTML = auditHtml + navToolbarHtml + `<div id="dTurnsContainer">${renderAllDrawerTurnsHtml()}</div>`;
+  if (msgs.length > 80) {
+    const rawTags = Array.isArray(s.tech_tags) ? s.tech_tags : [];
+    const rawPinned = Array.isArray((s.metadata || {}).pinned_tech_tags)
+      ? s.metadata.pinned_tech_tags
+      : (Array.isArray(s.pinned_tech_tags) ? s.pinned_tech_tags : []);
+    const hydrateSlugs = [...new Set([...rawPinned, ...rawTags].map(normalizeTechSlug).filter(Boolean))];
+    scheduleDrawerTechCountsHydration(String(s.id || activeSessionId || ''), hydrateSlugs);
+  }
   ensureDrawerScrollListener();
   bindDrawerMinimapEvents();
   if (drawerSearchQuery) {
@@ -8244,7 +8429,8 @@ async function runExportPreviewFetch() {
   const ctxK = Math.round(ctx / 1024) + 'k';
 
   const p = new URLSearchParams({
-    limit: 1,
+    limit: 0,
+    counts_only: '1',
     offset: 0,
     agent: f.agent,
     task_type: f.task_type,
@@ -9338,15 +9524,14 @@ async function checkRemoteUpdatesNow(btn) {
 
 (async function initWhatsNew() {
   try {
-    const r = await fetch('/api/version?check_remote=1');
+    // Load local version metadata immediately (0ms GitHub stall) so modals & SSL prompt never block on cold cache
+    const r = await fetch('/api/version');
     if (!r.ok) return;
     versionPayloadCache = await r.json();
     const curVer = String(versionPayloadCache.version || '');
     const priorSeen = getEffectiveSeenVersion();
     const alreadySeen = hasSeenCurrentVersion(curVer);
     if (!alreadySeen && curVer) {
-      // Show ONCE per local version — persist immediately across localStorage, cookie, and Postgres
-      // so reloads, HTTP<->HTTPS switches, or opening on another device/tab never re-pop the same version.
       openWhatsNewModal(priorSeen);
       persistVersionSeen(
         curVer,
@@ -9354,7 +9539,6 @@ async function checkRemoteUpdatesNow(btn) {
       );
       updateWhatsNewHeaderBadge();
     } else {
-      // Sync localStorage/cookie if DB already marked this version seen on another origin/device
       if (alreadySeen && curVer) {
         try { localStorage.setItem('atc_seen_version', curVer); } catch (_e) {}
       }
@@ -9364,6 +9548,15 @@ async function checkRemoteUpdatesNow(btn) {
   } finally {
     if (_resolveWhatsNewReady) _resolveWhatsNewReady();
   }
+  // Refresh remote GitHub release check asynchronously in background
+  setTimeout(async () => {
+    try {
+      const rRem = await fetch('/api/version?check_remote=1');
+      if (!rRem.ok) return;
+      versionPayloadCache = await rRem.json();
+      updateWhatsNewHeaderBadge();
+    } catch (_e) {}
+  }, 1500);
 })();
 
 // =========================================================================
@@ -9895,7 +10088,7 @@ async function runAutoPollTick() {
     const activeEl = document.activeElement;
     const isTypingQuery = activeEl && activeEl.id === 'fQuery';
     if (explorerVisible && (!autoChk || autoChk.checked) && !isTypingQuery) {
-      await loadSessions(currentOffset);
+      await loadSessions(currentOffset, { fromAutoPoll: true });
     }
   } catch (_e) {
     // ignore transient poll hiccup
@@ -9907,7 +10100,7 @@ async function runAutoPollTick() {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') scheduleNextAutoPoll(400);
 });
-scheduleNextAutoPoll(3000);
+scheduleNextAutoPoll(8000);
 
 function setEndpointPreset(url) {
   const chk = document.getElementById('llmEnabled');

@@ -20,7 +20,7 @@ import re
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session
+from . import NormalizedSession, finalize_session, scandir_files_with_stat
 
 # High-volume non-DAG telemetry event types in Claude Code JSONLs (never carry message parentUuid links).
 # Note: `"type":"attachment"` and `"type":"system"` (including `compact_boundary`) DO participate in
@@ -42,13 +42,12 @@ _FAST_PARENT_UUID_RE = re.compile(r'"parentUuid"\s*:\s*"([^"]+)"')
 _FAST_LOGICAL_PARENT_RE = re.compile(r'"logicalParentUuid"\s*:\s*"([^"]+)"')
 
 
+def discover_claude_entries(root_dir: str) -> List[Tuple[str, int, int]]:
+    return scandir_files_with_stat(root_dir, suffix=".jsonl")
+
+
 def discover_claude_files(root_dir: str) -> List[str]:
-    if not os.path.isdir(root_dir):
-        return []
-    return sorted(
-        p for p in glob.glob(os.path.join(root_dir, "**", "*.jsonl"), recursive=True)
-        if os.path.isfile(p)
-    )
+    return [p for p, _, _ in discover_claude_entries(root_dir)]
 
 
 def _flatten_tool_result_content(content: Any) -> str:

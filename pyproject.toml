@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-trace-collector"
-version = "1.10.3"
+version = "1.10.4"
 description = "Privacy-safe multi-agent coding trajectory archive & SFT/DPO/GRPO/RL dataset builder for NVIDIA CUDA and Apple Silicon MLX"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -38,7 +38,7 @@ classifiers = [
   "Topic :: Software Development :: Quality Assurance",
 ]
 dependencies = [
-  "psycopg[binary]>=3.2,<4",
+  "psycopg[binary,pool]>=3.2,<4",
   "Faker>=28.0",
 ]
 

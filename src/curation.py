@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
+import io
 import json
 import os
 import re
+import ssl
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -450,6 +455,8 @@ def _record_search_output_paths(out_text: str, touched_paths: Set[str]) -> None:
 def detect_trajectory_signals(
     messages: Sequence[Dict[str, Any]],
     tool_outcomes: Optional[Dict[str, str]] = None,
+    *,
+    verification_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Detect deterministic O(N) trajectory anti-pattern signals."""
     tool_out_by_id: Dict[str, str] = {}
@@ -613,8 +620,10 @@ def detect_trajectory_signals(
         flags.append("edit_without_read")
     if duplicate_read_count > 0:
         flags.append("redundant_reads")
-    if has_file_mutation and not detect_verification(list(messages), effective_outcomes)["has_verification"]:
-        flags.append("unverified_edits")
+    if has_file_mutation:
+        verif_obj = verification_info if verification_info is not None else detect_verification(list(messages), effective_outcomes)
+        if not verif_obj.get("has_verification"):
+            flags.append("unverified_edits")
 
     return {
         "flags": flags,
@@ -632,7 +641,7 @@ def derive_outcome_and_verdict(
     """Compute (outcome, verification_info, heuristic_judge_verdict)."""
     verif = detect_verification(messages, tool_outcomes)
     has_verification = verif["has_verification"]
-    sig_info = detect_trajectory_signals(messages, tool_outcomes)
+    sig_info = detect_trajectory_signals(messages, tool_outcomes, verification_info=verif)
     sig_flags = sig_info["flags"]
 
     final_msg = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
@@ -713,6 +722,7 @@ def derive_outcome_and_verdict(
         "tool_correctness": tool_correctness,
         "user_frustration": "none",
         "goal_completeness": goal_completeness,
+        "_signals_detail": sig_info,
     }
     return outcome, verif, verdict
 
@@ -1234,6 +1244,76 @@ class JudgeClient:
         self.system_prompt = (system_prompt or "").strip() or JUDGE_SYSTEM
         raw_mpc = int(max_pii_chunks if max_pii_chunks is not None else 128)
         self.max_pii_chunks = 10000 if raw_mpc <= 0 else max(1, raw_mpc)
+        self._tls_local = threading.local()
+        self._parsed_url = urllib.parse.urlsplit(self.url)
+
+    def _get_keepalive_conn(self) -> http.client.HTTPConnection:
+        p = self._parsed_url
+        scheme = (p.scheme or "http").lower()
+        host = p.hostname or "127.0.0.1"
+        port = p.port or (443 if scheme == "https" else 80)
+        key = (scheme, host, port)
+        conn = getattr(self._tls_local, "conn", None)
+        conn_key = getattr(self._tls_local, "conn_key", None)
+        if conn is not None and conn_key == key:
+            return conn
+        self._close_keepalive_conn()
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=self.timeout, context=ssl.create_default_context())
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
+        self._tls_local.conn = conn
+        self._tls_local.conn_key = key
+        return conn
+
+    def _close_keepalive_conn(self) -> None:
+        conn = getattr(self._tls_local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._tls_local.conn = None
+        self._tls_local.conn_key = None
+
+    def _post_json_keepalive(self, body: bytes) -> Dict[str, Any]:
+        p = self._parsed_url
+        req_path = p.path or "/"
+        if p.query:
+            req_path = f"{req_path}?{p.query}"
+        headers = {**self._headers(), "Connection": "keep-alive"}
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            conn = self._get_keepalive_conn()
+            try:
+                conn.request("POST", req_path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = int(resp.status)
+                if status >= 400:
+                    raise urllib.error.HTTPError(
+                        self.url, status, resp.reason, resp.headers, io.BytesIO(raw)
+                    )
+                return json.loads(raw.decode("utf-8"))
+            except urllib.error.HTTPError:
+                raise
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                http.client.ResponseNotReady,
+                ConnectionResetError,
+                BrokenPipeError,
+            ) as exc:
+                self._close_keepalive_conn()
+                last_exc = exc
+                if attempt == 0:
+                    continue
+                raise
+            except Exception:
+                self._close_keepalive_conn()
+                raise
+        raise last_exc or RuntimeError("keep-alive request failed")
 
     @classmethod
     def from_config(cls, cfg: Dict[str, Any]) -> "JudgeClient":
@@ -1296,19 +1376,13 @@ class JudgeClient:
 
     def _post_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(self.url, data=body, headers=self._headers(), method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            return self._post_json_keepalive(body)
         except urllib.error.HTTPError as err:
             # Automatic fallback if a newly configured model/backend rejects `reasoning_effort` or `response_format`
             if err.code in (400, 422) and ("reasoning_effort" in payload or "response_format" in payload):
                 fallback = {k: v for k, v in payload.items() if k not in ("reasoning_effort", "response_format")}
-                req2 = urllib.request.Request(
-                    self.url, data=json.dumps(fallback).encode("utf-8"), headers=self._headers(), method="POST"
-                )
-                with urllib.request.urlopen(req2, timeout=self.timeout) as resp2:
-                    return json.loads(resp2.read().decode("utf-8"))
+                return self._post_json_keepalive(json.dumps(fallback).encode("utf-8"))
             raise
 
     def test_connection(self) -> Dict[str, Any]:
@@ -1427,6 +1501,8 @@ class JudgeClient:
         project: str = "",
         cwd: str = "",
         title: str = "",
+        known_clean_chunk_hashes: Optional[Sequence[str]] = None,
+        chunk_semaphore: Optional[threading.Semaphore] = None,
     ) -> Optional[Dict[str, Any]]:
         condensed = condense_for_judge(
             messages,
@@ -1500,12 +1576,28 @@ class JudgeClient:
         any_sensitive_domain = bool(verdict.get("sensitive_domain", False))
 
         chunks_to_scan = chunks[: self.max_pii_chunks]
+        chunk_hashes = [hashlib.sha256(ct.encode("utf-8", errors="ignore")).hexdigest()[:20] for ct in chunks_to_scan]
+        known_clean_set = {str(h) for h in (known_clean_chunk_hashes or ()) if h}
         scanned_ok = 0
         chunk_results: List[Optional[Dict[str, Any]]] = [None] * len(chunks_to_scan)
-        active_indices = [i for i, ct in enumerate(chunks_to_scan) if len(ct.strip()) >= 16]
-        scanned_ok += len(chunks_to_scan) - len(active_indices)
+        active_indices: List[int] = []
+        clean_chunk_hashes_out: List[str] = []
+        for i, ct in enumerate(chunks_to_scan):
+            if len(ct.strip()) < 16:
+                scanned_ok += 1
+            elif chunk_hashes[i] in known_clean_set:
+                scanned_ok += 1
+                clean_chunk_hashes_out.append(chunk_hashes[i])
+            else:
+                active_indices.append(i)
         if active_indices and callable(progress_cb):
             progress_cb(0, len(active_indices))
+
+        def _scan_one_chunk(idx: int) -> Optional[Dict[str, Any]]:
+            if chunk_semaphore is not None:
+                with chunk_semaphore:
+                    return self.scan_pii_chunk(chunks_to_scan[idx], idx, len(chunks))
+            return self.scan_pii_chunk(chunks_to_scan[idx], idx, len(chunks))
 
         if chunk_workers > 1 and len(active_indices) > 1:
             from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1513,7 +1605,7 @@ class JudgeClient:
             done_chunks = 0
             with ThreadPoolExecutor(max_workers=min(4, chunk_workers)) as pool:
                 futs = {
-                    pool.submit(self.scan_pii_chunk, chunks_to_scan[i], i, len(chunks)): i
+                    pool.submit(_scan_one_chunk, i): i
                     for i in active_indices
                 }
                 for fut in as_completed(futs):
@@ -1536,7 +1628,7 @@ class JudgeClient:
                     verdict["pii_cancelled"] = True
                     return verdict
                 try:
-                    chunk_results[i] = self.scan_pii_chunk(chunks_to_scan[i], i, len(chunks))
+                    chunk_results[i] = _scan_one_chunk(i)
                 except Exception:
                     chunk_results[i] = None
                 if callable(progress_cb):
@@ -1551,6 +1643,8 @@ class JudgeClient:
                 any_pii = True
             if cv.get("sensitive_domain"):
                 any_sensitive_domain = True
+            if cv.get("pii_clean") and not cv.get("sensitive_domain"):
+                clean_chunk_hashes_out.append(chunk_hashes[i])
             for f in cv.get("pii_findings") or []:
                 fl = f.strip()
                 if fl and fl.lower() not in seen_findings:
@@ -1571,4 +1665,6 @@ class JudgeClient:
         verdict["pii_chunks_scanned"] = scanned_ok
         verdict["pii_chunks_total"] = len(chunks)
         verdict["pii_full_coverage"] = full_coverage
+        if clean_chunk_hashes_out:
+            verdict["pii_clean_chunk_hashes"] = list(dict.fromkeys(clean_chunk_hashes_out))[:256]
         return verdict
