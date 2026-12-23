@@ -289,6 +289,9 @@ def parse_codex_file(path: str) -> List[NormalizedSession]:
     max_ts: Optional[str] = None
     in_tok = out_tok = cr_tok = reasoning_tok = 0
     service_tier = ""
+    harness_version = ""
+    native_system_prompt = ""
+    turn_metrics: List[Dict[str, Any]] = []
     fallback_total_usage: Optional[Dict[str, Any]] = None
     seen_resp_ids = set()
     captured_tools: Dict[str, Dict[str, Any]] = {}
@@ -377,6 +380,14 @@ def parse_codex_file(path: str) -> List[NormalizedSession]:
                         models[current_model] += 1
                     if isinstance(payload.get("model_provider"), str) and payload["model_provider"]:
                         model_provider = payload["model_provider"]
+                    if not harness_version and isinstance(payload.get("cli_version"), str) and payload["cli_version"].strip():
+                        harness_version = payload["cli_version"].strip()[:40]
+                    if not native_system_prompt:
+                        bi = payload.get("base_instructions")
+                        if isinstance(bi, dict) and isinstance(bi.get("text"), str) and bi["text"].strip():
+                            native_system_prompt = bi["text"].strip()[:24000]
+                        elif isinstance(bi, str) and bi.strip():
+                            native_system_prompt = bi.strip()[:24000]
                     for dt in payload.get("dynamic_tools") or []:
                         td = _normalize_codex_tool_def(dt)
                         if td:
@@ -401,6 +412,13 @@ def parse_codex_file(path: str) -> List[NormalizedSession]:
                         details = usage.get("input_tokens_details") or {}
                         if isinstance(details, dict):
                             cr_tok += int(details.get("cached_tokens") or 0)
+                        if len(turn_metrics) < 200:
+                            turn_metrics.append({
+                                "timestamp": ts if isinstance(ts, str) else None,
+                                "input_tokens": int(usage.get("input_tokens") or 0),
+                                "output_tokens": int(usage.get("output_tokens") or 0),
+                                "cache_read_tokens": int((details or {}).get("cached_tokens") or 0) if isinstance(details, dict) else 0,
+                            })
                         out_details = usage.get("output_tokens_details") or {}
                         if isinstance(out_details, dict):
                             reasoning_tok += int(out_details.get("reasoning_tokens") or 0)
@@ -717,6 +735,12 @@ def parse_codex_file(path: str) -> List[NormalizedSession]:
             "reasoning_tokens": reasoning_tok,
             **({"service_tier": service_tier} if service_tier else {}),
         }
+    if harness_version:
+        extra_meta["harness_version"] = harness_version
+    if native_system_prompt:
+        extra_meta["native_system_prompt"] = native_system_prompt
+    if turn_metrics:
+        extra_meta["turn_metrics"] = turn_metrics
 
     norm = finalize_session(
         agent="codex",

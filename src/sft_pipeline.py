@@ -18,6 +18,18 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .media import build_nemo_energon_record
+from .nemo_exporters import (
+    NEMO_DATASET_FORMATS,
+    build_atif_v1_7_record,
+    build_polar_trace_records,
+    extract_nemo_gym_pivot_records,
+    extract_nemo_gym_turn_sim_records,
+    extract_nemo_rl_preference_records,
+    extract_tool_eval_samples,
+    pack_records_for_megatron_sft,
+    write_nemo_config_sidecars,
+)
 from .parquet_export import write_records_to_parquet
 from .privacy import SessionPrivacyFirewall, verify_zero_leaks
 
@@ -34,7 +46,7 @@ ORPHAN_BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{320,}={0,2}(?![
 SVG_BLOCK_RE = re.compile(r"<svg\b[\s\S]*?</svg>", re.IGNORECASE)
 BINARY_NOISE_RE = re.compile(r"[\x00-\x08\x0e-\x1f]{8,}")
 IMPORTANT_LINE_RE = re.compile(
-    r"(?i)(?:\berror\b|\bfail(?:ed|ure)?\b|\bexception\b|\btraceback\b|\bwarning\b|^\s*File \"|exit code)"
+    r"(?i)(?:\berror\b|\bfail(?:ed|ure)?\b|\bexception\b|\btraceback\b|\bwarning\b|\bFile \"|exit code)"
 )
 THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>\s*")
 THINK_CONTENT_RE = re.compile(r"<think>([\s\S]*?)</think>")
@@ -53,6 +65,8 @@ HARNESS_META_TOOLS = frozenset({"toolsearch", "exitplanmode", "enterplanmode"})
 
 _BPE_PUNCT_CHARS = "{}[]()\"':;,./\\=-+<>|\n\t_*#@$"
 _BPE_DIGIT_CHARS = "0123456789"
+_BPE_PUNCT_BYTES = _BPE_PUNCT_CHARS.encode("ascii")
+_BPE_DIGIT_BYTES = _BPE_DIGIT_CHARS.encode("ascii")
 
 _READ_SEARCH_TOOLS = frozenset({
     "read", "read_file", "view", "view_file", "cat",
@@ -92,9 +106,11 @@ def estimate_text_bpe_tokens(text: str) -> int:
     if not text:
         return 0
     n = len(text)
-    punct = sum(text.count(ch) for ch in _BPE_PUNCT_CHARS)
-    digits = sum(text.count(ch) for ch in _BPE_DIGIT_CHARS)
-    utf8_extra = len(text.encode("utf-8", errors="ignore")) - n
+    raw = text.encode("utf-8", errors="ignore")
+    raw_len = len(raw)
+    punct = raw_len - len(raw.translate(None, _BPE_PUNCT_BYTES))
+    digits = raw_len - len(raw.translate(None, _BPE_DIGIT_BYTES))
+    utf8_extra = raw_len - n
     return int(n / 4.0 + punct * 0.44 + digits * 0.78 + utf8_extra * 0.55) + 1
 
 
@@ -432,8 +448,19 @@ def smart_truncate(text: str, budget: int, stats: Optional[Counter] = None) -> s
 
     picked: List[str] = []
     used = 0
-    for line in middle.splitlines():
-        if IMPORTANT_LINE_RE.search(line):
+    if mid_budget > 0 and middle:
+        seen_line_starts: set = set()
+        for m in IMPORTANT_LINE_RE.finditer(middle):
+            ls = middle.rfind("\n", 0, m.start()) + 1
+            if ls in seen_line_starts:
+                continue
+            seen_line_starts.add(ls)
+            le = middle.find("\n", m.end())
+            if le == -1:
+                le = len(middle)
+            line = middle[ls:le]
+            if line.endswith("\r"):
+                line = line[:-1]
             s = line[:240]
             if used + len(s) + 1 > mid_budget:
                 break
@@ -484,9 +511,10 @@ def sanitize_and_cap_messages(
             stats["binary_outputs_suppressed"] += 1
 
         if msg.get("role") == "tool":
-            if HTML_TAG_RE.search(content):
+            head4k = content[:4000]
+            if "<" in head4k and HTML_TAG_RE.search(head4k):
                 cap = limits.html_output_chars
-            elif IMPORTANT_LINE_RE.search(content[:4000]):
+            elif IMPORTANT_LINE_RE.search(head4k):
                 cap = limits.error_output_chars
             else:
                 cap = limits.standard_output_chars
@@ -1018,10 +1046,22 @@ def synthesize_tool_schemas(
     return emitted
 
 
-def apply_reasoning_mode(messages: List[Dict[str, Any]], reasoning_mode: str) -> List[Dict[str, Any]]:
-    """Resolve `reasoning_content` and inline `<think>` blocks into `drop` | `inline` (<think>) | `field`."""
+def apply_reasoning_mode(
+    messages: List[Dict[str, Any]],
+    reasoning_mode: str,
+    reasoning_history_mode: str = "all",
+) -> List[Dict[str, Any]]:
+    """Resolve `reasoning_content` and inline `<think>` blocks into `drop` | `inline` (<think>) | `field`.
+
+    When `reasoning_history_mode == "last_turn_only"`, reasoning is dropped from all assistant turns
+    except the final assistant turn (matching NeMo Automodel `drop_history_reasoning_content=True`
+    for non-interleaved models)."""
+    last_asst_idx = max(
+        (idx for idx, msg in enumerate(messages) if msg.get("role") == "assistant"),
+        default=-1,
+    )
     resolved: List[Dict[str, Any]] = []
-    for raw in messages:
+    for idx, raw in enumerate(messages):
         m = dict(raw)
         m.pop("is_error", None)  # strip internal helper flag before OpenAI SFT serialization
         if m.get("role") != "assistant":
@@ -1044,6 +1084,8 @@ def apply_reasoning_mode(messages: List[Dict[str, Any]], reasoning_mode: str) ->
             clean_content = raw_content
 
         rc = "\n\n".join(rc_parts).strip()
+        if reasoning_history_mode == "last_turn_only" and idx != last_asst_idx:
+            rc = ""
 
         if reasoning_mode == "drop":
             content = clean_content
@@ -1064,6 +1106,136 @@ def apply_reasoning_mode(messages: List[Dict[str, Any]], reasoning_mode: str) ->
         if content.strip() or m.get("tool_calls") or m.get("reasoning_content"):
             resolved.append(m)
     return resolved
+
+
+ABSENT_INPUT_RE = re.compile(
+    r"(?:\[DATA_URI_OMITTED\]|\[SVG_OMITTED\]|\[BASE64_BLOB_OMITTED\]|\[Screenshot omitted\]"
+    r"|\[Image\s*#\d+\]|\[Pasted text\s*#\d+[^\]]*\])",
+    re.IGNORECASE,
+)
+LAST_USER_PLACEHOLDER_RE = re.compile(
+    r"(?:\[REDACTED\]|\[SENSITIVE_FILE_CONTENT_REDACTED[^\]]*\]|EXAMPLE_REDACTED|0000_example_doc_id)"
+)
+FLATTENED_TOOL_HISTORY_RE = re.compile(
+    r"(?:^|\n)\s*(?:\[Tool result:|\[Called tools:)",
+    re.IGNORECASE,
+)
+
+
+def detect_hygiene_issues(
+    messages: Sequence[Dict[str, Any]],
+    *,
+    check_absent_inputs: bool = True,
+    check_last_user_placeholder: bool = True,
+    check_flattened_tool_history: bool = True,
+) -> List[str]:
+    """Detect NeMo Gym `clean_rows`-inspired data-hygiene problems in a normalized message list."""
+    issues: List[str] = []
+    last_user_content = ""
+    for m in messages:
+        role = m.get("role")
+        content = str(m.get("content") or "")
+        if role == "user":
+            if content.strip():
+                last_user_content = content
+            if check_absent_inputs and "absent_input" not in issues and ABSENT_INPUT_RE.search(content):
+                issues.append("absent_input")
+        elif role == "assistant":
+            if (
+                check_flattened_tool_history
+                and "flattened_tool_history" not in issues
+                and FLATTENED_TOOL_HISTORY_RE.search(content)
+            ):
+                issues.append("flattened_tool_history")
+    if check_last_user_placeholder and last_user_content and LAST_USER_PLACEHOLDER_RE.search(last_user_content):
+        issues.append("last_user_placeholder")
+    return issues
+
+
+def build_message_loss_mask(
+    messages: Sequence[Dict[str, Any]],
+    outcomes: Dict[str, str],
+    *,
+    mask_errored_turns: bool = True,
+    masked_turn_indices: Optional[Sequence[int]] = None,
+) -> Optional[List[int]]:
+    """Build a NeMo RL `message_loss_mask` (binary 0/1 aligned with `messages`).
+
+    - Non-assistant turns (`system`, `user`, `tool`) are always `0`.
+    - Assistant turns with failed tool calls or flagged in `masked_turn_indices` (doom-loop / thrash)
+      receive `0` when `mask_errored_turns=True` so the learner conditions on them without taking
+      cross-entropy loss on bad actions.
+    - Returns `None` only if zero assistant turns are eligible for supervision.
+    """
+    tool_content_by_id = {
+        str(m.get("tool_call_id")): str(m.get("content") or "")
+        for m in messages
+        if m.get("role") == "tool" and m.get("tool_call_id")
+    }
+    bad_idx_set = set(int(i) for i in (masked_turn_indices or ()))
+    mask: List[int] = []
+    last_asst_idx = -1
+    last_asst_errored = False
+
+    for idx, m in enumerate(messages):
+        if m.get("role") != "assistant":
+            mask.append(0)
+            continue
+        last_asst_idx = idx
+        tcs = m.get("tool_calls") or []
+        errored = False
+        if mask_errored_turns:
+            if idx in bad_idx_set:
+                errored = True
+            elif tcs:
+                errored = any(
+                    _is_tool_call_failed(
+                        str(((tc.get("function") or {}).get("name")) or ""),
+                        str(tc.get("id") or ""),
+                        outcomes,
+                        tool_content_by_id.get(str(tc.get("id") or ""), ""),
+                    )
+                    for tc in tcs
+                )
+        last_asst_errored = errored
+        mask.append(0 if errored else 1)
+
+    if sum(mask) == 0:
+        if last_asst_idx >= 0 and not last_asst_errored:
+            mask[last_asst_idx] = 1
+        else:
+            return None
+    return mask
+
+
+def convert_tool_args_format(messages: List[Dict[str, Any]], tool_args_format: str = "json_string") -> List[Dict[str, Any]]:
+    """Convert `tool_calls[].function.arguments` between OpenAI wire JSON strings (`json_string`)
+    and parsed JSON dicts (`object`, for direct HuggingFace / NeMo RL `apply_chat_template`)."""
+    if tool_args_format not in ("json_string", "object"):
+        return messages
+    for m in messages:
+        if m.get("role") != "assistant" or not m.get("tool_calls"):
+            continue
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function")
+            if not isinstance(fn, dict) or "arguments" not in fn:
+                continue
+            raw_args = fn.get("arguments")
+            if tool_args_format == "object":
+                if isinstance(raw_args, str):
+                    try:
+                        parsed = json.loads(raw_args)
+                        fn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+                    except Exception:
+                        fn["arguments"] = {"__unparseable_arguments__": raw_args}
+                elif not isinstance(raw_args, dict):
+                    fn["arguments"] = {}
+            else:
+                if isinstance(raw_args, dict):
+                    fn["arguments"] = json.dumps(raw_args, ensure_ascii=False)
+                elif not isinstance(raw_args, str):
+                    fn["arguments"] = "{}"
+    return messages
 
 
 def normalize_call_result_pairing(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
@@ -1104,7 +1276,7 @@ def normalize_call_result_pairing(messages: List[Dict[str, Any]]) -> Tuple[List[
                         parsed = json.loads(raw_args)
                         args_str = json.dumps(parsed if isinstance(parsed, dict) else {"value": parsed}, ensure_ascii=False)
                     except Exception:
-                        args_str = json.dumps({"raw": raw_args}, ensure_ascii=False)
+                        args_str = json.dumps({"__unparseable_arguments__": raw_args}, ensure_ascii=False)
                 else:
                     args_str = "{}"
 
@@ -1156,6 +1328,14 @@ def prepare_portable_record(
     fast_preview: bool = False,
     trust_pre_scrubbed: bool = False,
     strip_harness_scaffolding: bool = False,
+    reasoning_history_mode: str = "all",
+    tool_args_format: str = "json_string",
+    system_prompt_mode: str = "portable",
+    emit_loss_mask: bool = False,
+    mask_errored_turns: bool = True,
+    drop_absent_inputs: bool = False,
+    drop_last_user_placeholders: bool = False,
+    drop_flattened_tool_history: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Convert one stored PostgreSQL session row into a validated `opencode-sft/v2` record.
     Returns (record_or_None, error_reasons)."""
@@ -1184,10 +1364,25 @@ def prepare_portable_record(
         messages = unify_tool_vocabulary(messages, stats=stats)
     if fw is not None:
         messages = fw.scrub_messages(messages)
-    messages = apply_reasoning_mode(messages, reasoning_mode)
+    messages = apply_reasoning_mode(messages, reasoning_mode, reasoning_history_mode=reasoning_history_mode)
 
-    # Replace/inject concise portable system prompt
-    sys_text = (system_prompt or PORTABLE_SYSTEM_MESSAGE).strip()
+    # Preserve native harness system prompt when requested, else inject concise portable system prompt
+    native_sys_parts = [
+        str(m.get("content") or "").strip()
+        for m in messages
+        if m.get("role") == "system" and str(m.get("content") or "").strip()
+    ]
+    if not native_sys_parts:
+        row_meta = session_row.get("metadata") if isinstance(session_row.get("metadata"), dict) else {}
+        stored_sys = str(row_meta.get("native_system_prompt") or "").strip()
+        if stored_sys:
+            native_sys_parts.append(stored_sys)
+
+    if system_prompt_mode == "preserve" and native_sys_parts:
+        sys_text = "\n\n".join(native_sys_parts)
+    else:
+        sys_text = (system_prompt or PORTABLE_SYSTEM_MESSAGE).strip()
+
     messages = [m for m in messages if m.get("role") != "system"]
     # Trim trailing unanswered user turns AND trailing unfollowed tool outputs so every record ends on assistant
     while len(messages) > 1 and messages[-1].get("role") in ("user", "tool"):
@@ -1206,6 +1401,27 @@ def prepare_portable_record(
     messages.insert(0, {"role": "system", "content": sys_text})
 
     total_tool_tokens = sanitize_and_cap_messages(messages, limits, stats)
+
+    # NeMo Gym-inspired hygiene checks (runs after sanitize_and_cap_messages so [DATA_URI_OMITTED] is visible)
+    hygiene_issues = detect_hygiene_issues(
+        messages,
+        check_absent_inputs=True,
+        check_last_user_placeholder=True,
+        check_flattened_tool_history=True,
+    )
+    blocking_hygiene: List[str] = []
+    if drop_absent_inputs and "absent_input" in hygiene_issues:
+        blocking_hygiene.append("hygiene:absent_input")
+        stats["hygiene_absent_input_dropped"] += 1
+    if drop_last_user_placeholders and "last_user_placeholder" in hygiene_issues:
+        blocking_hygiene.append("hygiene:last_user_placeholder")
+        stats["hygiene_last_user_placeholder_dropped"] += 1
+    if drop_flattened_tool_history and "flattened_tool_history" in hygiene_issues:
+        blocking_hygiene.append("hygiene:flattened_tool_history")
+        stats["hygiene_flattened_tool_history_dropped"] += 1
+    if blocking_hygiene:
+        return None, blocking_hygiene
+
     tools = synthesize_tool_schemas(
         messages,
         session_row.get("tool_definitions") or [],
@@ -1222,7 +1438,22 @@ def prepare_portable_record(
         safe_project = fw.scrub_text(str(session_row.get("project") or ""))[:80]
     payload_tokens = estimate_messages_bpe_tokens(messages, tools)
 
-    record = {
+    loss_mask: Optional[List[int]] = None
+    if emit_loss_mask:
+        loss_mask = build_message_loss_mask(messages, outcomes, mask_errored_turns=mask_errored_turns)
+        if loss_mask is None:
+            stats["all_turns_masked_dropped"] += 1
+            return None, ["all_assistant_turns_masked"]
+        masked_asst = sum(
+            1 for m, mv in zip(messages, loss_mask) if m.get("role") == "assistant" and mv == 0
+        )
+        if masked_asst:
+            stats["errored_assistant_turns_masked"] += masked_asst
+
+    if tool_args_format == "object":
+        messages = convert_tool_args_format(messages, "object")
+
+    record: Dict[str, Any] = {
         "schema_version": PORTABLE_SCHEMA_VERSION,
         "messages": messages,
         "tools": tools,
@@ -1233,6 +1464,9 @@ def prepare_portable_record(
             "project": safe_project,
             "model": session_row.get("primary_model") or "unknown",
             "tool_mode": tool_mode,
+            "tool_args_format": tool_args_format,
+            "reasoning_history_mode": reasoning_history_mode,
+            "system_prompt_mode": system_prompt_mode,
             "is_subagent": bool(session_row.get("is_subagent")),
             "message_count": len(messages),
             "tool_call_count": len(outcomes),
@@ -1240,6 +1474,7 @@ def prepare_portable_record(
             "tool_error_count": sum(1 for v in outcomes.values() if v == "error"),
             "tool_outcomes": outcomes,
             "has_verification": bool(session_row.get("has_verification")),
+            "hygiene_flags": hygiene_issues,
             "total_tool_tokens": total_tool_tokens,
             "token_estimate": {
                 "method": "bpe_calibrated_v2",
@@ -1252,6 +1487,8 @@ def prepare_portable_record(
             },
         },
     }
+    if loss_mask is not None:
+        record["message_loss_mask"] = loss_mask
 
     errors = validate_record(record)
     if not skip_scrub:
@@ -1491,12 +1728,17 @@ def _enforce_unsplit_context_budget(
         "payload_tokens": cur_tokens,
         "tool_tokens": w_tool_tokens,
     }
-    new_rec = {
+    new_rec: Dict[str, Any] = {
         "schema_version": PORTABLE_SCHEMA_VERSION,
         "messages": msgs,
         "tools": w_tools,
         "metadata": new_meta,
     }
+    if "message_loss_mask" in record:
+        recomputed_mask = build_message_loss_mask(msgs, w_outcomes, mask_errored_turns=True)
+        if recomputed_mask is None:
+            return None
+        new_rec["message_loss_mask"] = recomputed_mask
     if validate_record(new_rec):
         return None
     return new_rec
@@ -1962,12 +2204,17 @@ def split_record_into_context_windows(
             "payload_tokens": w_payload_tokens,
             "tool_tokens": w_tool_tokens,
         }
-        w_rec = {
+        w_rec: Dict[str, Any] = {
             "schema_version": PORTABLE_SCHEMA_VERSION,
             "messages": full_msgs,
             "tools": w_tools,
             "metadata": w_meta,
         }
+        if "message_loss_mask" in record:
+            w_mask = build_message_loss_mask(full_msgs, w_outcomes, mask_errored_turns=True)
+            if w_mask is None:
+                continue
+            w_rec["message_loss_mask"] = w_mask
         if not validate_record(w_rec):
             if skip_leak_check or not verify_zero_leaks(json.dumps(w_rec, ensure_ascii=False)):
                 built_windows.append(w_rec)
@@ -2030,12 +2277,15 @@ def validate_record(record: Dict[str, Any]) -> List[str]:
                     final_call_ids.add(cid)
                 if name not in defined_tools:
                     errors.append(f"missing_tool_schema:{name}")
-                try:
-                    parsed = json.loads(args)
-                    if not isinstance(parsed, dict):
-                        errors.append(f"non_object_tool_args:{cid}")
-                except Exception:
-                    errors.append(f"invalid_json_tool_args:{cid}")
+                if isinstance(args, dict):
+                    pass
+                else:
+                    try:
+                        parsed = json.loads(args)
+                        if not isinstance(parsed, dict):
+                            errors.append(f"non_object_tool_args:{cid}")
+                    except Exception:
+                        errors.append(f"invalid_json_tool_args:{cid}")
         elif role == "tool":
             cid = m.get("tool_call_id")
             if not pending or pending[0] != cid:
@@ -2046,6 +2296,21 @@ def validate_record(record: Dict[str, Any]) -> List[str]:
     if pending:
         if not (messages[-1].get("role") == "assistant" and all(cid in final_call_ids for cid in pending)):
             errors.append("dangling_tool_calls_at_end")
+
+    if "message_loss_mask" in record:
+        mlm = record.get("message_loss_mask")
+        if not isinstance(mlm, list) or len(mlm) != len(messages):
+            errors.append("message_loss_mask_length_mismatch")
+        else:
+            for m_idx, (msg, mv) in enumerate(zip(messages, mlm)):
+                if mv not in (0, 1) or isinstance(mv, bool):
+                    errors.append(f"bad_loss_mask_value:{m_idx}")
+                    break
+                if mv == 1 and msg.get("role") != "assistant":
+                    errors.append(f"loss_mask_non_assistant:{m_idx}")
+                    break
+            if sum(1 for mv in mlm if mv == 1) == 0:
+                errors.append("loss_mask_all_zeros")
     return errors
 
 
@@ -2059,6 +2324,7 @@ SUPPORTED_DATASET_FORMATS = (
     "llama_factory",
     "prm",
     "nemo_steerlm",
+    *NEMO_DATASET_FORMATS,
 )
 
 VERIFICATION_CMD_RE = re.compile(
@@ -2171,11 +2437,14 @@ def build_grpo_record(
     meta["dataset_format"] = "grpo"
     meta["token_estimate"] = {"method": "bpe_calibrated_v2", "payload_tokens": payload_tokens, "tool_tokens": 0}
 
+    agent = str(meta.get("agent") or "agent")
     out = {
         "system": sys_str,
         "prompt": prompt_str,
         "answer": answer_str,
         "type": task_type,
+        "datasource": f"agent_trace_collector/{agent}",
+        "tools": sft_rec.get("tools") or [],
         "metadata": meta,
     }
     if not skip_leak_check:
@@ -2204,11 +2473,14 @@ def build_online_rl_record(
     meta["task_type"] = str(session_row.get("task_type") or "coding")
     meta["token_estimate"] = {"method": "bpe_calibrated_v2", "payload_tokens": payload_tokens, "tool_tokens": 0}
 
+    agent = str(meta.get("agent") or "agent")
     out = {
         "prompt": [
             {"role": "system", "content": sys_str},
             {"role": "user", "content": prompt_str},
         ],
+        "datasource": f"agent_trace_collector/{agent}",
+        "tools": sft_rec.get("tools") or [],
         "metadata": meta,
     }
     if not skip_leak_check:
@@ -2372,6 +2644,82 @@ def extract_preference_pairs(
                     continue
             stats["preference_error_recovery_pairs"] += 1
             pairs.append(pair_rec)
+
+        # 1b. Mine explicit user-correction preference pairs (`user_correction`):
+        #     pair the rejected assistant turn right before a user correction against the subsequent recovery turn.
+        row_meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        judge_obj = row.get("judge") if isinstance(row.get("judge"), dict) else {}
+        corr_turns = (
+            ((judge_obj.get("_signals_detail") or {}).get("corrected_turns") if isinstance(judge_obj.get("_signals_detail"), dict) else None)
+            or row_meta.get("corrected_turns")
+            or ()
+        )
+        # Fallback: compute directly on `msgs` when stored row predates Phase 3 signal extraction
+        if not corr_turns:
+            try:
+                from .curation import detect_user_corrections as _detect_uc
+
+                corr_turns = _detect_uc(msgs)
+            except Exception:
+                corr_turns = ()
+        for ct in corr_turns or ():
+            if not isinstance(ct, dict):
+                continue
+            rej_i = ct.get("rejected_assistant_idx")
+            rec_i = ct.get("recovery_assistant_idx")
+            if not (
+                isinstance(rej_i, int)
+                and isinstance(rec_i, int)
+                and 0 < rej_i < len(msgs)
+                and 0 < rec_i < len(msgs)
+                and msgs[rej_i].get("role") == "assistant"
+                and msgs[rec_i].get("role") == "assistant"
+            ):
+                continue
+            rejected_str = _render_assistant_step(msgs[rej_i])
+            chosen_str = _render_assistant_step(msgs[rec_i])
+            if not rejected_str or not chosen_str or rejected_str == chosen_str:
+                continue
+            first_user = _extract_primary_user_prompt(msgs[:rej_i], max_chars=context_char_cap // 2)
+            if not first_user:
+                continue
+            prompt_str = first_user[:context_char_cap]
+            sig = hashlib.sha1(f"uc|{prompt_str[:400]}|{chosen_str[:300]}|{rejected_str[:300]}".encode("utf-8")).hexdigest()
+            if sig in seen_pair_hashes:
+                continue
+            seen_pair_hashes.add(sig)
+            payload_tokens = (
+                16 + 56
+                + estimate_text_bpe_tokens(sys_str)
+                + estimate_text_bpe_tokens(prompt_str)
+                + estimate_text_bpe_tokens(chosen_str)
+                + estimate_text_bpe_tokens(rejected_str)
+            )
+            uc_pair = {
+                "system": sys_str,
+                "prompt": prompt_str,
+                "chosen": chosen_str,
+                "rejected": rejected_str,
+                "preference_score": 0.92,
+                "metadata": {
+                    "conversation_id": meta_base.get("conversation_id"),
+                    "dataset_format": "preference",
+                    "pair_source": "user_correction",
+                    "agent": meta_base.get("agent"),
+                    "project": meta_base.get("project"),
+                    "model": meta_base.get("model"),
+                    "has_verification": meta_base.get("has_verification"),
+                    "token_estimate": {"method": "bpe_calibrated_v2", "payload_tokens": payload_tokens, "tool_tokens": 0},
+                    "labels": meta_base.get("labels") or {},
+                },
+            }
+            if not skip_leak_check:
+                leaks = verify_zero_leaks(json.dumps(uc_pair, ensure_ascii=False))
+                if leaks:
+                    rejected_log.append({"id": row.get("id"), "errors": [f"privacy_leak:{lk}" for lk in leaks]})
+                    continue
+            stats["preference_user_correction_pairs"] += 1
+            pairs.append(uc_pair)
 
     # 2. Mine cross-session retried-prompt contrast pairs (high-score >=4★ vs low-score <=2★ on same user prompt)
     if negative_rows:
@@ -2617,6 +2965,7 @@ def build_verl_record(
             {"role": "system", "content": sys_str},
             {"role": "user", "content": prompt_str},
         ],
+        "tools": sft_rec.get("tools") or [],
         "ability": "code",
         "reward_model": {
             "style": "rule",
@@ -2969,6 +3318,17 @@ def deduplicate_prefix_records(
     return [rec for _, rec in kept_with_order]
 
 
+def _rec_meta(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Return record metadata dict, supporting strict ATIF-v1.7 records that store collector metadata under `extra`."""
+    m = rec.get("metadata")
+    if isinstance(m, dict):
+        return m
+    ex = rec.get("extra")
+    if isinstance(ex, dict):
+        return ex
+    return {}
+
+
 def split_train_valid(
     records: Sequence[Dict[str, Any]],
     valid_ratio: float = 0.05,
@@ -2989,9 +3349,9 @@ def split_train_valid(
         generic_labels = {"", "unknown", "workspace", "home", "src"}
         buckets: Dict[str, List[Dict[str, Any]]] = {}
         for idx, rec in enumerate(records):
-            meta = rec.get("metadata") or {}
+            meta = _rec_meta(rec)
             proj = str(meta.get("project") or "").strip().lower()
-            parent_cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or f"idx_{idx}")
+            parent_cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or rec.get("session_id") or f"idx_{idx}")
             key = f"__conv_{parent_cid}" if proj in generic_labels else f"proj:{proj}"
             buckets.setdefault(key, []).append(rec)
 
@@ -3025,8 +3385,8 @@ def split_train_valid(
     # Group sibling context windows by parent_conversation_id even in `random` mode so windows never leak across splits
     conv_buckets: Dict[str, List[Dict[str, Any]]] = {}
     for idx, rec in enumerate(records):
-        meta = rec.get("metadata") or {}
-        cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or f"idx_{idx}")
+        meta = _rec_meta(rec)
+        cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or rec.get("session_id") or f"idx_{idx}")
         conv_buckets.setdefault(cid, []).append(rec)
     if len(conv_buckets) >= 2:
         c_keys = list(conv_buckets.keys())
@@ -3139,6 +3499,170 @@ def _assign_three_way_buckets(
     return train_out, valid_out, test_out
 
 
+def _record_prompt_text_for_dedup(rec: Dict[str, Any]) -> str:
+    """Extract normalized primary/target user prompt string for near-duplicate Jaccard comparison."""
+    msgs = rec.get("messages")
+    if isinstance(msgs, list) and msgs:
+        return _extract_primary_user_prompt(msgs, max_chars=500)
+    prompt_val = rec.get("prompt")
+    if isinstance(prompt_val, str):
+        return prompt_val[:500]
+    if isinstance(prompt_val, list):
+        for m in reversed(prompt_val):
+            if isinstance(m, dict) and m.get("role") == "user":
+                return str(m.get("content") or "")[:500]
+    rcp = rec.get("responses_create_params")
+    if isinstance(rcp, dict) and isinstance(rcp.get("input"), list):
+        for item in reversed(rcp["input"]):
+            if isinstance(item, dict) and item.get("role") == "user":
+                return str(item.get("content") or "")[:500]
+    return ""
+
+
+def _char_5grams(text: str) -> set:
+    norm = _WS_COLLAPSE_RE.sub(" ", text.lower()).strip()[:400]
+    if len(norm) < 5:
+        return {norm} if norm else set()
+    return {norm[i : i + 5] for i in range(len(norm) - 4)}
+
+
+def deduplicate_near_duplicate_records(
+    records: Sequence[Dict[str, Any]],
+    threshold: float = 0.90,
+    stats: Optional[Counter] = None,
+) -> List[Dict[str, Any]]:
+    """Drop near-duplicate trajectories across sessions whose normalized primary user prompt has
+    5-gram Jaccard similarity >= `threshold` (NeMo Gym `duplicate_same_state` / `duplicate_repeat`).
+    Keeps the higher-quality / longer trajectory when two records collide."""
+    if len(records) <= 1:
+        return list(records)
+    # Sort best-first (quality_score desc, message_count desc, original order asc)
+    ranked = sorted(
+        enumerate(records),
+        key=lambda item: (
+            int(((item[1].get("metadata") or {}).get("labels") or {}).get("quality_score") or 0),
+            int((item[1].get("metadata") or {}).get("message_count") or 0),
+            -item[0],
+        ),
+        reverse=True,
+    )
+    kept_indices: List[int] = []
+    # Bucket kept shingle sets by length band so we avoid O(N^2) comparisons across dissimilar lengths
+    buckets: Dict[int, List[Tuple[str, set]]] = {}
+    for orig_idx, rec in ranked:
+        txt = _record_prompt_text_for_dedup(rec)
+        norm = _WS_COLLAPSE_RE.sub(" ", txt.lower()).strip()[:400]
+        if len(norm) < 30:
+            kept_indices.append(orig_idx)
+            continue
+        grams = _char_5grams(norm)
+        g_len = len(grams)
+        if g_len == 0:
+            kept_indices.append(orig_idx)
+            continue
+        band = g_len // 16
+        is_dup = False
+        for b in (band - 1, band, band + 1):
+            for prev_norm, prev_grams in buckets.get(b, ()):
+                if norm == prev_norm:
+                    is_dup = True
+                    break
+                p_len = len(prev_grams)
+                # Fast upper-bound filter: min(a,b)/max(a,b) < threshold cannot satisfy Jaccard >= threshold
+                if min(g_len, p_len) / max(g_len, p_len) < threshold:
+                    continue
+                inter = len(grams & prev_grams)
+                union = g_len + p_len - inter
+                if union > 0 and (inter / union) >= threshold:
+                    is_dup = True
+                    break
+            if is_dup:
+                break
+        if is_dup:
+            if stats is not None:
+                stats["near_duplicates_dropped"] += 1
+            continue
+        kept_indices.append(orig_idx)
+        buckets.setdefault(band, []).append((norm, grams))
+
+    kept_indices.sort()
+    return [records[i] for i in kept_indices]
+
+
+def cap_rows_per_session(
+    records: Sequence[Dict[str, Any]],
+    max_rows_per_session: int,
+    stats: Optional[Counter] = None,
+) -> List[Dict[str, Any]]:
+    """Keep at most `max_rows_per_session` rows per effective session, evenly spread across turns
+    (NeMo Gym `session_cap` rule so one long session never dominates training batches)."""
+    cap = int(max_rows_per_session or 0)
+    if cap <= 0 or len(records) <= cap:
+        return list(records)
+    by_session: Dict[str, List[int]] = {}
+    for idx, rec in enumerate(records):
+        meta = _rec_meta(rec)
+        vm = rec.get("verifier_metadata") if isinstance(rec.get("verifier_metadata"), dict) else {}
+        sid = str(
+            meta.get("parent_conversation_id")
+            or meta.get("conversation_id")
+            or vm.get("session_id")
+            or rec.get("session_id")
+            or f"idx_{idx}"
+        )
+        by_session.setdefault(sid, []).append(idx)
+
+    keep_indices: set = set()
+    for _sid, idxs in by_session.items():
+        if len(idxs) <= cap:
+            keep_indices.update(idxs)
+        elif cap == 1:
+            keep_indices.add(idxs[len(idxs) // 2])
+            if stats is not None:
+                stats["session_cap_rows_dropped"] += len(idxs) - 1
+        else:
+            step = (len(idxs) - 1) / (cap - 1)
+            picked = sorted({idxs[round(i * step)] for i in range(cap)})
+            keep_indices.update(picked)
+            if stats is not None:
+                stats["session_cap_rows_dropped"] += len(idxs) - len(picked)
+
+    return [rec for idx, rec in enumerate(records) if idx in keep_indices]
+
+
+def _deterministic_hash_split(
+    records: Sequence[Dict[str, Any]],
+    valid_ratio: float,
+    test_ratio: float,
+    seed: int,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    """Cross-format deterministic hash split: maps each repo/session bucket via SHA-256(seed:bucket_key)
+    into [0, 1) so SFT, Preference, GRPO, PivotRL, and TurnSim exports hold out the EXACT same repos/sessions."""
+    generic_labels = {"", "unknown", "workspace", "home", "src"}
+    train_out: List[Dict[str, Any]] = []
+    valid_out: List[Dict[str, Any]] = []
+    test_out: List[Dict[str, Any]] = []
+
+    for idx, rec in enumerate(records):
+        meta = _rec_meta(rec)
+        proj = str(meta.get("project") or "").strip().lower()
+        cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or rec.get("session_id") or f"idx_{idx}")
+        bucket_key = f"conv:{cid}" if proj in generic_labels else f"proj:{proj}"
+        h_int = int(hashlib.sha256(f"{seed}:{bucket_key}".encode("utf-8")).hexdigest()[:12], 16)
+        u = h_int / float(16**12)
+        if valid_ratio > 0 and u < valid_ratio:
+            valid_out.append(rec)
+        elif test_ratio > 0 and u < (valid_ratio + test_ratio):
+            test_out.append(rec)
+        else:
+            train_out.append(rec)
+
+    if not train_out and (valid_out or test_out):
+        # Guarantee non-empty training split on tiny datasets
+        return list(records), [], [], "none"
+    return train_out, valid_out, test_out, "deterministic_hash"
+
+
 def split_train_valid_test(
     records: Sequence[Dict[str, Any]],
     valid_ratio: float = 0.05,
@@ -3151,6 +3675,8 @@ def split_train_valid_test(
     sibling context windows `:w1..:wN` and same-repo trajectories never leak between train, valid, and test."""
     v_ratio = max(0.0, min(0.5, float(valid_ratio or 0.0)))
     t_ratio = max(0.0, min(0.5, float(test_ratio or 0.0)))
+    if split_strategy == "deterministic_hash" and (v_ratio > 0.0 or t_ratio > 0.0):
+        return _deterministic_hash_split(records, valid_ratio=v_ratio, test_ratio=t_ratio, seed=seed)
     if t_ratio <= 0.0:
         tr, va, eff = split_train_valid(records, valid_ratio=v_ratio, seed=seed, split_strategy=split_strategy)
         return tr, va, [], eff
@@ -3168,9 +3694,9 @@ def split_train_valid_test(
         generic_labels = {"", "unknown", "workspace", "home", "src"}
         buckets: Dict[str, List[Dict[str, Any]]] = {}
         for idx, rec in enumerate(records):
-            meta = rec.get("metadata") or {}
+            meta = _rec_meta(rec)
             proj = str(meta.get("project") or "").strip().lower()
-            parent_cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or f"idx_{idx}")
+            parent_cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or rec.get("session_id") or f"idx_{idx}")
             key = f"__conv_{parent_cid}" if proj in generic_labels else f"proj:{proj}"
             buckets.setdefault(key, []).append(rec)
 
@@ -3188,8 +3714,8 @@ def split_train_valid_test(
 
     conv_buckets: Dict[str, List[Dict[str, Any]]] = {}
     for idx, rec in enumerate(records):
-        meta = rec.get("metadata") or {}
-        cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or f"idx_{idx}")
+        meta = _rec_meta(rec)
+        cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or rec.get("session_id") or f"idx_{idx}")
         conv_buckets.setdefault(cid, []).append(rec)
 
     if len(conv_buckets) >= 2:
@@ -3220,8 +3746,8 @@ def _compute_holdout_leak_check(
         c_set: set = set()
         r_set: set = set()
         for rec in sp:
-            meta = rec.get("metadata") or {}
-            cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or "").strip()
+            meta = _rec_meta(rec)
+            cid = str(meta.get("parent_conversation_id") or meta.get("conversation_id") or rec.get("session_id") or "").strip()
             if cid:
                 c_set.add(cid)
             proj = str(meta.get("project") or "").strip().lower()
@@ -3289,6 +3815,18 @@ def export_sft_dataset(
     trust_pre_scrubbed: bool = False,
     strip_harness_scaffolding: bool = False,
     write_parquet: Optional[bool] = None,
+    reasoning_history_mode: str = "all",
+    tool_args_format: str = "json_string",
+    system_prompt_mode: str = "portable",
+    emit_loss_mask: bool = False,
+    mask_errored_turns: bool = True,
+    drop_absent_inputs: bool = False,
+    drop_last_user_placeholders: bool = False,
+    drop_flattened_tool_history: bool = False,
+    deduplicate_near_duplicates: bool = False,
+    max_rows_per_session: int = 0,
+    include_media: bool = False,
+    media_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Prepare, validate, deduplicate, split into train.jsonl + valid.jsonl (+ optional test.jsonl & .parquet), and write report.json.
     Never modifies the stored PostgreSQL archive; derives trainer-ready views non-destructively with low peak RSS."""
@@ -3300,8 +3838,14 @@ def export_sft_dataset(
         dataset_format = "sft"
     if tool_mode not in ("native", "unified"):
         tool_mode = "native"
-    if split_strategy not in ("repo_grouped", "random"):
+    if split_strategy not in ("repo_grouped", "random", "deterministic_hash"):
         split_strategy = "repo_grouped"
+    if reasoning_history_mode not in ("all", "last_turn_only"):
+        reasoning_history_mode = "all"
+    if tool_args_format not in ("json_string", "object"):
+        tool_args_format = "json_string"
+    if system_prompt_mode not in ("portable", "preserve"):
+        system_prompt_mode = "portable"
     effective_write_parquet = (dataset_format == "verl") if write_parquet is None else bool(write_parquet)
 
     input_sessions_count = 0
@@ -3316,6 +3860,14 @@ def export_sft_dataset(
             stats=stats,
             trust_pre_scrubbed=trust_pre_scrubbed,
             strip_harness_scaffolding=strip_harness_scaffolding,
+            reasoning_history_mode=reasoning_history_mode,
+            tool_args_format=tool_args_format if dataset_format == "sft" else "json_string",
+            system_prompt_mode=system_prompt_mode,
+            emit_loss_mask=emit_loss_mask if dataset_format == "sft" else False,
+            mask_errored_turns=mask_errored_turns,
+            drop_absent_inputs=drop_absent_inputs,
+            drop_last_user_placeholders=drop_last_user_placeholders,
+            drop_flattened_tool_history=drop_flattened_tool_history,
         )
         if rec is not None:
             # Release heavy raw `messages` & `tool_definitions` immediately so we never duplicate corpus RAM
@@ -3331,13 +3883,27 @@ def export_sft_dataset(
         sft_with_rows = [(r, row) for r, row in sft_with_rows if id(r) in kept_ids]
     dedup_dropped = pre_dedup_count - len(sft_with_rows)
 
-    # Only retain pre-windowed trajectories for step-level preference/KTO mining
-    needs_unsplit = dataset_format in ("preference", "kto")
+    if deduplicate_near_duplicates and sft_with_rows:
+        nd_sft = deduplicate_near_duplicate_records([r for r, _ in sft_with_rows], stats=stats)
+        nd_kept = {id(r) for r in nd_sft}
+        sft_with_rows = [(r, row) for r, row in sft_with_rows if id(r) in nd_kept]
+
+    # Only retain pre-windowed trajectories for step-level preference/KTO/Gym/ATIF/Eval/Polar mining
+    needs_unsplit = dataset_format in (
+        "preference",
+        "kto",
+        "nemo_rl_preference",
+        "nemo_gym_pivot",
+        "nemo_gym_turn_sim",
+        "atif",
+        "tool_eval",
+        "polar_trace",
+    )
     unsplit_sft_with_rows = list(sft_with_rows) if needs_unsplit else []
 
     # Apply `<= student_context` turn-checkpoint window splitting (or unsplit tightening) for multi-turn formats
-    # (Skip for single-prompt RL formats `grpo`, `online_rl`, `verl` and step-mining `preference`, `kto`)
-    if dataset_format in ("sft", "llama_factory", "prm", "nemo_steerlm"):
+    # (Skip for single-prompt RL formats `grpo`, `online_rl`, `verl` and step-mining formats)
+    if dataset_format in ("sft", "llama_factory", "prm", "nemo_steerlm", "megatron_packed"):
         if split_long_sessions:
             windowed_sft: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
             for rec, row in sft_with_rows:
@@ -3474,6 +4040,87 @@ def export_sft_dataset(
                 rejected.append({"id": row.get("id"), "errors": nm_errs})
                 continue
             prepared.append(nm_rec)
+    elif dataset_format == "nemo_rl_preference":
+        nrp_rows, nrp_rej = extract_nemo_rl_preference_records(
+            unsplit_sft_with_rows,
+            negative_rows=negative_rows,
+            is_tool_call_failed_fn=_is_tool_call_failed,
+            estimate_messages_tokens_fn=estimate_messages_bpe_tokens,
+            prepare_record_fn=prepare_portable_record,
+            prepare_kwargs={
+                "reasoning_mode": reasoning_mode,
+                "student_context": student_context,
+                "system_prompt": system_prompt,
+                "tool_mode": tool_mode,
+                "trust_pre_scrubbed": trust_pre_scrubbed,
+                "strip_harness_scaffolding": strip_harness_scaffolding,
+                "reasoning_history_mode": reasoning_history_mode,
+                "system_prompt_mode": system_prompt_mode,
+            },
+            stats=stats,
+            skip_leak_check=True,
+        )
+        prepared = nrp_rows
+        rejected.extend(nrp_rej)
+    elif dataset_format == "nemo_gym_pivot":
+        for rec, row in unsplit_sft_with_rows:
+            piv_rows = extract_nemo_gym_pivot_records(
+                rec,
+                row,
+                is_tool_call_failed_fn=_is_tool_call_failed,
+                estimate_text_tokens_fn=estimate_text_bpe_tokens,
+                stats=stats,
+            )
+            prepared.extend(piv_rows)
+    elif dataset_format == "nemo_gym_turn_sim":
+        for rec, row in unsplit_sft_with_rows:
+            ts_rows = extract_nemo_gym_turn_sim_records(
+                rec,
+                row,
+                estimate_text_tokens_fn=estimate_text_bpe_tokens,
+                stats=stats,
+            )
+            prepared.extend(ts_rows)
+    elif dataset_format == "atif":
+        for rec, row in unsplit_sft_with_rows:
+            a_rec, a_errs = build_atif_v1_7_record(
+                rec,
+                row,
+                estimate_text_tokens_fn=estimate_text_bpe_tokens,
+            )
+            if a_rec is None:
+                rejected.append({"id": row.get("id"), "errors": a_errs})
+                continue
+            prepared.append(a_rec)
+    elif dataset_format == "megatron_packed":
+        prepared = pack_records_for_megatron_sft(
+            [r for r, _ in sft_with_rows],
+            max_seq_length=student_context,
+            estimate_messages_tokens_fn=estimate_messages_bpe_tokens,
+            stats=stats,
+        )
+    elif dataset_format == "tool_eval":
+        for rec, _row in unsplit_sft_with_rows:
+            te_rows = extract_tool_eval_samples(
+                rec,
+                is_tool_call_failed_fn=_is_tool_call_failed,
+                estimate_messages_tokens_fn=estimate_messages_bpe_tokens,
+                stats=stats,
+            )
+            prepared.extend(te_rows)
+    elif dataset_format == "polar_trace":
+        for rec, row in unsplit_sft_with_rows:
+            prepared.extend(build_polar_trace_records(rec, row))
+    elif dataset_format == "nemo_energon":
+        for rec, row in sft_with_rows:
+            em = build_nemo_energon_record(
+                rec,
+                row,
+                output_dir=output_dir if include_media else None,
+                media_root=media_root,
+                include_media=include_media,
+            )
+            prepared.append(em)
 
     # Release pre-format containers before zero-leak check to keep peak RSS bounded
     sft_with_rows.clear()
@@ -3488,8 +4135,8 @@ def export_sft_dataset(
             verified_prepared.append(rec)
             continue
 
-        rec_meta = rec.get("metadata") or {}
-        cid = str(rec_meta.get("parent_conversation_id") or rec_meta.get("conversation_id") or "")
+        rec_meta = _rec_meta(rec)
+        cid = str(rec_meta.get("parent_conversation_id") or rec_meta.get("conversation_id") or rec.get("session_id") or "")
         src_row = row_by_conv.get(cid)
         if trust_pre_scrubbed:
             fw = SessionPrivacyFirewall(
@@ -3510,6 +4157,9 @@ def export_sft_dataset(
     prepared = verified_prepared
     row_by_conv.clear()
 
+    if max_rows_per_session and int(max_rows_per_session) > 0 and prepared:
+        prepared = cap_rows_per_session(prepared, int(max_rows_per_session), stats=stats)
+
     train_records, valid_records, test_records, effective_split = split_train_valid_test(
         prepared,
         valid_ratio=float(valid_ratio or 0.0),
@@ -3523,6 +4173,10 @@ def export_sft_dataset(
         test_records,
         effective_split,
     )
+    validation_hygiene_flags: Counter = Counter()
+    for vr in valid_records:
+        for hf in (_rec_meta(vr).get("hygiene_flags") or ()):
+            validation_hygiene_flags[str(hf)] += 1
 
     if dataset_format == "verl":
         for split_label, split_list in (("train", train_records), ("valid", valid_records), ("test", test_records)):
@@ -3568,6 +4222,17 @@ def export_sft_dataset(
         with test_path.open("w", encoding="utf-8") as fh:
             for r in test_records:
                 fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    train_packed_path = output_dir / "train.jsonl.packed"
+    valid_packed_path = output_dir / "valid.jsonl.packed"
+    if dataset_format == "megatron_packed":
+        with train_packed_path.open("w", encoding="utf-8") as fh:
+            for r in train_records:
+                fh.write(json.dumps({"messages": r.get("messages") or []}, ensure_ascii=False) + "\n")
+        if valid_records:
+            with valid_packed_path.open("w", encoding="utf-8") as fh:
+                for r in valid_records:
+                    fh.write(json.dumps({"messages": r.get("messages") or []}, ensure_ascii=False) + "\n")
 
     parquet_written = False
     if effective_write_parquet:
@@ -3624,11 +4289,11 @@ def export_sft_dataset(
             lf_manifest[f"{ds_base}_test"] = {"file_name": "test.jsonl", **lf_entry_template}
         dataset_info_path.write_text(json.dumps(lf_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    token_estimates = [((r.get("metadata") or {}).get("token_estimate") or {}).get("payload_tokens", 0) for r in prepared]
+    token_estimates = [((_rec_meta(r).get("token_estimate") or {}).get("payload_tokens", 0)) for r in prepared]
     token_estimates_sorted = sorted(token_estimates)
-    by_agent = Counter((r.get("metadata") or {}).get("agent", "unknown") for r in prepared)
-    by_model = Counter((r.get("metadata") or {}).get("model", "unknown") for r in prepared)
-    by_outcome = Counter((((r.get("metadata") or {}).get("labels") or {}).get("outcome", "unknown")) for r in prepared)
+    by_agent = Counter(_rec_meta(r).get("agent", "unknown") for r in prepared)
+    by_model = Counter(_rec_meta(r).get("model", "unknown") for r in prepared)
+    by_outcome = Counter(((_rec_meta(r).get("labels") or {}).get("outcome", "unknown")) for r in prepared)
 
     files_manifest = {
         "train": str(train_path),
@@ -3638,6 +4303,11 @@ def export_sft_dataset(
         files_manifest["valid"] = str(valid_path)
     if test_records:
         files_manifest["test"] = str(test_path)
+    if dataset_format == "megatron_packed":
+        if train_packed_path.is_file():
+            files_manifest["train_packed"] = str(train_packed_path)
+        if valid_records and valid_packed_path.is_file():
+            files_manifest["valid_packed"] = str(valid_packed_path)
     if parquet_written:
         if train_records and train_parquet_path.is_file():
             files_manifest["train_parquet"] = str(train_parquet_path)
@@ -3648,12 +4318,32 @@ def export_sft_dataset(
     if dataset_format == "llama_factory":
         files_manifest["dataset_info"] = str(dataset_info_path)
 
+    nemo_sidecars = write_nemo_config_sidecars(
+        dataset_format,
+        output_dir,
+        student_context=student_context,
+        has_valid=bool(valid_records),
+        reasoning_mode=reasoning_mode,
+    )
+    files_manifest.update(nemo_sidecars)
+
     report = {
         "schema_version": PORTABLE_SCHEMA_VERSION,
         "dataset_format": dataset_format,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "reasoning_mode": reasoning_mode,
+        "reasoning_history_mode": reasoning_history_mode,
         "tool_mode": tool_mode,
+        "tool_args_format": tool_args_format,
+        "system_prompt_mode": system_prompt_mode,
+        "emit_loss_mask": bool(emit_loss_mask),
+        "mask_errored_turns": bool(mask_errored_turns),
+        "drop_absent_inputs": bool(drop_absent_inputs),
+        "drop_last_user_placeholders": bool(drop_last_user_placeholders),
+        "drop_flattened_tool_history": bool(drop_flattened_tool_history),
+        "deduplicate_near_duplicates": bool(deduplicate_near_duplicates),
+        "max_rows_per_session": int(max_rows_per_session or 0),
+        "validation_hygiene_flags": dict(validation_hygiene_flags),
         "split_strategy": split_strategy,
         "effective_split_strategy": effective_split,
         "holdout_leak_check": holdout_leak_check,

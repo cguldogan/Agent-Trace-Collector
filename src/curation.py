@@ -452,11 +452,130 @@ def _record_search_output_paths(out_text: str, touched_paths: Set[str]) -> None:
             touched_paths.add(norm)
 
 
+_USER_CORRECTION_RE = re.compile(
+    r"(?i)(?:^|\b)(?:"
+    r"no[,.!]?\s+(?:don't|do\s+not|stop|that'?s|it'?s|wait|revert|undo|not\s+that|actually|instead)"
+    r"|that(?:'s|\s+is)\s+(?:wrong|incorrect|broken|not\s+what\s+i|not\s+right)"
+    r"|you\s+(?:broke|missed|forgot|changed\s+the\s+wrong|edited\s+the\s+wrong|deleted\s+the\s+wrong)"
+    r"|(?:please\s+)?(?:undo|revert)\s+(?:that|this|those|your\s+(?:change|edit|last))"
+    r"|still\s+(?:failing|broken|getting\s+the\s+same\s+error|not\s+working)"
+    r"|i\s+(?:asked|meant|said)\s+(?:you\s+)?to\b"
+    r"|don't\s+(?:touch|edit|modify|change|delete|remove)\b"
+    r")"
+)
+
+_JSON_TYPE_PY_MAP = {
+    "string": (str,),
+    "integer": (int,),
+    "number": (int, float),
+    "boolean": (bool,),
+    "array": (list,),
+    "object": (dict,),
+}
+
+
+def validate_tool_call_args_against_schema(
+    tool_name: str,
+    args_obj: Dict[str, Any],
+    tool_schemas_by_name: Dict[str, Dict[str, Any]],
+) -> List[str]:
+    """Lightweight stdlib JSON-Schema validator (NeMo Compass `Tool Issues` signal).
+    Returns a list of schema violation codes (empty list = valid)."""
+    violations: List[str] = []
+    if "__unparseable_arguments__" in args_obj:
+        return ["unparseable_arguments"]
+    schema = tool_schemas_by_name.get(tool_name) or tool_schemas_by_name.get(tool_name.lower())
+    if not isinstance(schema, dict):
+        return []
+    fn = schema.get("function") if isinstance(schema.get("function"), dict) else schema
+    params = fn.get("parameters") if isinstance(fn, dict) else None
+    if not isinstance(params, dict):
+        return []
+    req_keys = params.get("required") or []
+    for rk in req_keys:
+        if isinstance(rk, str) and rk not in args_obj:
+            violations.append(f"missing_required:{rk}")
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    for k, v in args_obj.items():
+        if k not in props or v is None:
+            continue
+        expected_t = props[k].get("type") if isinstance(props[k], dict) else None
+        if not isinstance(expected_t, str) or expected_t not in _JSON_TYPE_PY_MAP:
+            continue
+        if expected_t == "integer" and isinstance(v, bool):
+            violations.append(f"type_mismatch:{k}:integer")
+        elif expected_t == "number" and isinstance(v, bool):
+            violations.append(f"type_mismatch:{k}:number")
+        elif not isinstance(v, _JSON_TYPE_PY_MAP[expected_t]):
+            violations.append(f"type_mismatch:{k}:{expected_t}")
+    return violations
+
+
+def detect_cache_busting(turn_metrics: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Detect mid-session prompt-cache invalidation (`NeMo Compass` Cost Efficiency signal).
+    Flags sudden >75% drops in `cache_read_tokens` when context stayed steady or grew."""
+    bust_turns: List[int] = []
+    prev_cr = 0
+    prev_in = 0
+    for idx, tm in enumerate(turn_metrics or ()):
+        if not isinstance(tm, dict):
+            continue
+        cr = int(tm.get("cache_read_tokens") or 0)
+        in_t = int(tm.get("input_tokens") or 0) + cr
+        if prev_cr >= 2000 and in_t >= int(prev_in * 0.80) and cr < int(prev_cr * 0.25):
+            bust_turns.append(idx)
+        if cr > 0 or in_t > 0:
+            prev_cr = cr
+            prev_in = in_t
+    return {"cache_bust_turns": bust_turns, "cache_bust_count": len(bust_turns)}
+
+
+def detect_user_corrections(messages: Sequence[Dict[str, Any]]) -> List[Dict[str, int]]:
+    """Locate explicit user-correction spans `(rejected_assistant_idx, correction_user_idx, recovery_assistant_idx)`
+    for preference-pair mining and NeMo Gym `corrected_turn_item_range`."""
+    out: List[Dict[str, int]] = []
+    n = len(messages)
+    for idx, m in enumerate(messages):
+        if m.get("role") != "user":
+            continue
+        txt = str(m.get("content") or "").strip()
+        if len(txt) < 6 or not _USER_CORRECTION_RE.search(txt[:600]):
+            continue
+        # Find the immediately preceding assistant turn
+        rej_idx = -1
+        for p in range(idx - 1, -1, -1):
+            r = messages[p].get("role")
+            if r == "assistant":
+                rej_idx = p
+                break
+            if r == "user":
+                break
+        if rej_idx < 0:
+            continue
+        # Find the subsequent recovery assistant turn (before the next user turn)
+        rec_idx = -1
+        for q in range(idx + 1, n):
+            r = messages[q].get("role")
+            if r == "user":
+                break
+            if r == "assistant":
+                rec_idx = q
+        if rec_idx > idx:
+            out.append({
+                "rejected_assistant_idx": rej_idx,
+                "correction_user_idx": idx,
+                "recovery_assistant_idx": rec_idx,
+            })
+    return out
+
+
 def detect_trajectory_signals(
     messages: Sequence[Dict[str, Any]],
     tool_outcomes: Optional[Dict[str, str]] = None,
     *,
     verification_info: Optional[Dict[str, Any]] = None,
+    tool_definitions: Optional[Sequence[Dict[str, Any]]] = None,
+    turn_metrics: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Detect deterministic O(N) trajectory anti-pattern signals."""
     tool_out_by_id: Dict[str, str] = {}
@@ -472,6 +591,17 @@ def detect_trajectory_signals(
     doom_loop_turns_set: Set[int] = set()
     thrash_turns_set: Set[int] = set()
     blind_edit_turns_set: Set[int] = set()
+    invalid_arg_turns_set: Set[int] = set()
+
+    tool_schemas_by_name: Dict[str, Dict[str, Any]] = {}
+    for td in tool_definitions or ():
+        if not isinstance(td, dict):
+            continue
+        fn_d = td.get("function") if isinstance(td.get("function"), dict) else td
+        nm = str((fn_d or {}).get("name") or "").strip()
+        if nm:
+            tool_schemas_by_name[nm] = td
+            tool_schemas_by_name[nm.lower()] = td
 
     consec_sig: Optional[Tuple[str, str]] = None
     consec_run: List[Tuple[int, bool, Optional[str]]] = []
@@ -499,6 +629,10 @@ def detect_trajectory_signals(
             tname_low = str(fn.get("name") or "").strip().lower()
             raw_args = fn.get("arguments", "{}")
             args_obj, args_sha1 = _parse_signal_tool_args(raw_args)
+            if tool_schemas_by_name or "__unparseable_arguments__" in args_obj:
+                tname_orig = str(fn.get("name") or "").strip()
+                if validate_tool_call_args_against_schema(tname_orig, args_obj, tool_schemas_by_name):
+                    invalid_arg_turns_set.add(msg_idx)
 
             has_out = cid in tool_out_by_id if cid else False
             out_text = tool_out_by_id.get(cid, "") if has_out else ""
@@ -611,6 +745,9 @@ def detect_trajectory_signals(
     doom_loop_turns = sorted(doom_loop_turns_set)
     thrash_turns = sorted(thrash_turns_set)
     blind_edit_turns = sorted(blind_edit_turns_set)
+    invalid_arg_turns = sorted(invalid_arg_turns_set)
+    cache_bust_info = detect_cache_busting(turn_metrics or ())
+    corrected_turns = detect_user_corrections(messages)
 
     if doom_loop_turns:
         flags.append("doom_loop")
@@ -620,6 +757,12 @@ def detect_trajectory_signals(
         flags.append("edit_without_read")
     if duplicate_read_count > 0:
         flags.append("redundant_reads")
+    if invalid_arg_turns:
+        flags.append("invalid_tool_args")
+    if cache_bust_info["cache_bust_count"] > 0:
+        flags.append("cache_busting")
+    if corrected_turns:
+        flags.append("user_correction")
     if has_file_mutation:
         verif_obj = verification_info if verification_info is not None else detect_verification(list(messages), effective_outcomes)
         if not verif_obj.get("has_verification"):
@@ -630,18 +773,31 @@ def detect_trajectory_signals(
         "doom_loop_turns": doom_loop_turns,
         "thrash_turns": thrash_turns,
         "blind_edit_turns": blind_edit_turns,
+        "invalid_arg_turns": invalid_arg_turns,
         "duplicate_read_count": duplicate_read_count,
+        "cache_bust_turns": cache_bust_info["cache_bust_turns"],
+        "cache_bust_count": cache_bust_info["cache_bust_count"],
+        "corrected_turns": corrected_turns,
     }
 
 
 def derive_outcome_and_verdict(
     messages: List[Dict[str, Any]],
     tool_outcomes: Dict[str, str],
+    *,
+    tool_definitions: Optional[Sequence[Dict[str, Any]]] = None,
+    turn_metrics: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Compute (outcome, verification_info, heuristic_judge_verdict)."""
     verif = detect_verification(messages, tool_outcomes)
     has_verification = verif["has_verification"]
-    sig_info = detect_trajectory_signals(messages, tool_outcomes, verification_info=verif)
+    sig_info = detect_trajectory_signals(
+        messages,
+        tool_outcomes,
+        verification_info=verif,
+        tool_definitions=tool_definitions,
+        turn_metrics=turn_metrics,
+    )
     sig_flags = sig_info["flags"]
 
     final_msg = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)

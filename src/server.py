@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import ctypes
+import gc
 import gzip
 import hashlib
 import hmac
@@ -32,6 +34,15 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .curation import DEFAULT_BASE_URL, JudgeClient
 from .db import PostgresTraceStore, normalize_tech_tag
 from .parsers import _fast_msgs_chars, finalize_session
+from .proxy import (
+    CaptureProxyStore,
+    ProxyConfig,
+    _extract_anthropic_call,
+    _extract_openai_chat_call,
+    assemble_openai_sse_response,
+    forward_proxy_http_request,
+    parse_atif_trajectory,
+)
 from .sft_pipeline import SUPPORTED_DATASET_FORMATS, export_sft_dataset, prepare_portable_record
 
 log = logging.getLogger("trace_web")
@@ -43,6 +54,26 @@ CERTS_DIR = Path(os.environ.get("CERTS_DIR", "/app/certs"))
 INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
 MAX_POST_BODY_BYTES = int(os.environ.get("MAX_POST_BODY_BYTES", str(64 * 1024 * 1024)))
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_LARGE_RESPONSE_TRIM_BYTES = 2 * 1024 * 1024
+
+_LIBC_MALLOC_TRIM: Any = None
+try:
+    _libc = ctypes.CDLL("libc.so.6")
+    _libc.malloc_trim.argtypes = [ctypes.c_size_t]
+    _libc.malloc_trim.restype = ctypes.c_int
+    _LIBC_MALLOC_TRIM = _libc.malloc_trim
+except Exception:
+    _LIBC_MALLOC_TRIM = None
+
+
+def _release_idle_memory() -> None:
+    """Return freed multi-MB heap arenas to the OS after large session/export responses."""
+    gc.collect()
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
 _VALID_HOST_HEADER_RE = re.compile(r"^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\])(?::\d{1,5})?$")
 _TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
@@ -1028,6 +1059,21 @@ def create_handler(store: PostgresTraceStore):
     ssl_pref_lock = threading.Lock()
     export_disk_cache_lock = threading.Lock()
     export_disk_cache: Dict[str, tuple[float, bool, bool]] = {}
+    proxy_config = ProxyConfig.from_env()
+
+    def _upsert_proxy_session(norm_sess: Any) -> None:
+        try:
+            now_ns = int(datetime.now(timezone.utc).timestamp() * 1e9)
+            store.upsert_session(
+                norm_sess,
+                source_key=norm_sess.source_key,
+                mtime_ns=now_ns,
+                size_bytes=max(1, len(json.dumps(norm_sess.messages, ensure_ascii=False))),
+            )
+        except Exception as pexc:
+            log.warning("Proxy capture persist error: %s", pexc)
+
+    proxy_store = CaptureProxyStore(upsert_callback=_upsert_proxy_session)
 
     def _get_export_disk_flags(out_d: str) -> tuple[bool, bool]:
         if not out_d:
@@ -1108,11 +1154,14 @@ def create_handler(store: PostgresTraceStore):
             has_content_encoding = any(k.lower() == "content-encoding" for k in headers)
             ctype_low = (ctype or "").lower()
             compressible = ctype_low.startswith(("application/json", "text/html", "text/plain"))
-            if not has_content_encoding and compressible and len(body) >= 1024:
+            raw_len = len(body)
+            if not has_content_encoding and compressible and raw_len >= 1024:
                 if not any(k.lower() == "vary" for k in headers):
                     headers["Vary"] = "Accept-Encoding"
                 if _accepts_gzip(self.headers.get("Accept-Encoding")):
-                    body = gzip.compress(body, compresslevel=5)
+                    # Dynamic API responses use fast level 1 (~4x lower CPU on multi-MB JSON);
+                    # static dashboard HTML stays pre-compressed at level 5.
+                    body = gzip.compress(body, compresslevel=1)
                     headers["Content-Encoding"] = "gzip"
             self.send_response(code)
             self.send_header("Content-Type", ctype)
@@ -1127,6 +1176,9 @@ def create_handler(store: PostgresTraceStore):
                     self.wfile.write(body)
                 except (BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
+            if raw_len >= _LARGE_RESPONSE_TRIM_BYTES:
+                del body
+                _release_idle_memory()
 
         def _stream_file(
             self,
@@ -1305,6 +1357,36 @@ def create_handler(store: PostgresTraceStore):
                                 "Cache-Control": "no-cache",
                             },
                         )
+                    return
+
+                if path == "/api/proxy/status":
+                    self._send_json(200, {
+                        "enabled": proxy_config.enabled,
+                        "upstream_url": proxy_config.upstream_url,
+                        "endpoints": {
+                            "openai_chat": "/proxy/v1/chat/completions",
+                            "openai_responses": "/proxy/v1/responses",
+                            "anthropic_messages": "/proxy/v1/messages",
+                            "models": "/proxy/v1/models",
+                            "atif_ingest": "/api/ingest/atif",
+                        },
+                    })
+                    return
+
+                if path == "/proxy/v1/models":
+                    if not proxy_config.enabled:
+                        self._send_json(404, {"error": "capture proxy disabled (set CAPTURE_PROXY_ENABLED=true)"})
+                        return
+                    hdrs_low = {k.lower(): v for k, v in self.headers.items()}
+                    st, rh, rbody, _ttft, _tot = forward_proxy_http_request(
+                        config=proxy_config,
+                        method="GET",
+                        upstream_subpath="models",
+                        headers=hdrs_low,
+                        raw_body=b"",
+                    )
+                    ct = next((v for k, v in rh if k.lower() == "content-type"), "application/json")
+                    self._send(st, rbody, ct)
                     return
 
                 if path == "/healthz":
@@ -1643,10 +1725,15 @@ def create_handler(store: PostgresTraceStore):
                         "train": "train.jsonl",
                         "valid": "valid.jsonl",
                         "test": "test.jsonl",
+                        "train_packed": "train.jsonl.packed",
+                        "valid_packed": "valid.jsonl.packed",
                         "train_parquet": "train.parquet",
                         "valid_parquet": "valid.parquet",
                         "test_parquet": "test.parquet",
                         "dataset_info": "dataset_info.json",
+                        "nemo_rl_config": None,
+                        "nemo_automodel_config": "nemo_automodel_sft.yaml",
+                        "compass_config": "compass_config.yaml",
                         "report": "report.json",
                     }
                     if which not in fname_map:
@@ -1656,13 +1743,22 @@ def create_handler(store: PostgresTraceStore):
                     if not run:
                         self._send_json(404, {"error": "export run not found"})
                         return
-                    fname = fname_map[which]
                     out_dir_str = str(run.get("output_dir") or "").strip()
                     if not out_dir_str:
-                        self._send_json(404, {"error": f"{fname} not found on disk"})
+                        self._send_json(404, {"error": f"{which} not found on disk"})
                         return
                     base_dir = Path(out_dir_str).resolve()
-                    fpath = (base_dir / fname).resolve()
+                    fname = fname_map[which]
+                    if fname is None:
+                        rep_files = (run.get("report") or {}).get("files") if isinstance(run.get("report"), dict) else {}
+                        raw_fp = str((rep_files or {}).get(which) or "").strip()
+                        if not raw_fp:
+                            self._send_json(404, {"error": f"{which} not found on disk"})
+                            return
+                        fpath = Path(raw_fp).resolve()
+                        fname = fpath.name
+                    else:
+                        fpath = (base_dir / fname).resolve()
                     if not fpath.is_relative_to(base_dir) or not fpath.is_file():
                         self._send_json(404, {"error": f"{fname} not found on disk"})
                         return
@@ -2128,11 +2224,28 @@ def create_handler(store: PostgresTraceStore):
                     if tool_mode not in ("native", "unified"):
                         tool_mode = "native"
                     split_strategy = str(body.get("split_strategy") or "repo_grouped")
-                    if split_strategy not in ("repo_grouped", "random"):
+                    if split_strategy not in ("repo_grouped", "random", "deterministic_hash"):
                         split_strategy = "repo_grouped"
                     deduplicate_prefixes = bool(body.get("deduplicate_prefixes", True))
+                    deduplicate_near_duplicates = _parse_bool(body.get("deduplicate_near_duplicates"), False)
                     split_long_sessions = bool(body.get("split_long_sessions", True))
                     strip_harness_scaffolding = bool(body.get("strip_harness_scaffolding", True))
+                    reasoning_history_mode = str(body.get("reasoning_history_mode") or "all")
+                    if reasoning_history_mode not in ("all", "last_turn_only"):
+                        reasoning_history_mode = "all"
+                    tool_args_format = str(body.get("tool_args_format") or "json_string")
+                    if tool_args_format not in ("json_string", "object"):
+                        tool_args_format = "json_string"
+                    system_prompt_mode = str(body.get("system_prompt_mode") or "portable")
+                    if system_prompt_mode not in ("portable", "preserve"):
+                        system_prompt_mode = "portable"
+                    emit_loss_mask = _parse_bool(body.get("emit_loss_mask"), False)
+                    mask_errored_turns = _parse_bool(body.get("mask_errored_turns"), True)
+                    drop_absent_inputs = _parse_bool(body.get("drop_absent_inputs"), False)
+                    drop_last_user_placeholders = _parse_bool(body.get("drop_last_user_placeholders"), False)
+                    drop_flattened_tool_history = _parse_bool(body.get("drop_flattened_tool_history"), False)
+                    max_rows_per_session = max(0, int(body.get("max_rows_per_session") or 0))
+                    include_media = _parse_bool(body.get("include_media"), False)
                     raw_write_pq = body.get("write_parquet")
                     write_parquet = None if raw_write_pq is None else _parse_bool(raw_write_pq, False)
                     student_context = int(body.get("student_context") or 32768)
@@ -2149,7 +2262,7 @@ def create_handler(store: PostgresTraceStore):
                     iter_fn = getattr(store, "iter_sessions_for_export", None)
                     rows = iter_fn(filters) if callable(iter_fn) else store.fetch_sessions_for_export(filters)
                     negative_rows: Any = []
-                    if dataset_format in ("preference", "kto"):
+                    if dataset_format in ("preference", "kto", "nemo_rl_preference"):
                         neg_filters = {
                             **filters,
                             "min_score": 1,
@@ -2185,6 +2298,17 @@ def create_handler(store: PostgresTraceStore):
                         trust_pre_scrubbed=True,
                         strip_harness_scaffolding=strip_harness_scaffolding,
                         write_parquet=write_parquet,
+                        reasoning_history_mode=reasoning_history_mode,
+                        tool_args_format=tool_args_format,
+                        system_prompt_mode=system_prompt_mode,
+                        emit_loss_mask=emit_loss_mask,
+                        mask_errored_turns=mask_errored_turns,
+                        drop_absent_inputs=drop_absent_inputs,
+                        drop_last_user_placeholders=drop_last_user_placeholders,
+                        drop_flattened_tool_history=drop_flattened_tool_history,
+                        deduplicate_near_duplicates=deduplicate_near_duplicates,
+                        max_rows_per_session=max_rows_per_session,
+                        include_media=include_media,
                     )
                     run_row = store.record_export_run(
                         name=safe_name,
@@ -2192,7 +2316,17 @@ def create_handler(store: PostgresTraceStore):
                         options={
                             "dataset_format": dataset_format,
                             "reasoning_mode": reasoning,
+                            "reasoning_history_mode": reasoning_history_mode,
                             "tool_mode": tool_mode,
+                            "tool_args_format": tool_args_format,
+                            "system_prompt_mode": system_prompt_mode,
+                            "emit_loss_mask": emit_loss_mask,
+                            "mask_errored_turns": mask_errored_turns,
+                            "drop_absent_inputs": drop_absent_inputs,
+                            "drop_last_user_placeholders": drop_last_user_placeholders,
+                            "drop_flattened_tool_history": drop_flattened_tool_history,
+                            "deduplicate_near_duplicates": deduplicate_near_duplicates,
+                            "max_rows_per_session": max_rows_per_session,
                             "split_strategy": split_strategy,
                             "deduplicate_prefixes": deduplicate_prefixes,
                             "split_long_sessions": split_long_sessions,
@@ -2236,6 +2370,90 @@ def create_handler(store: PostgresTraceStore):
                             log.warning("LLM judge failed for %s: %s", r["id"], jexc)
                             failed += 1
                     self._send_json(200, {"ok": True, "scored": scored, "failed": failed})
+                    return
+
+                if path in ("/proxy/v1/chat/completions", "/proxy/v1/responses", "/proxy/v1/messages"):
+                    if not proxy_config.enabled:
+                        self._send_json(404, {"error": "capture proxy disabled (set CAPTURE_PROXY_ENABLED=true)"})
+                        return
+                    hdrs_low = {k.lower(): v for k, v in self.headers.items()}
+                    subpath = path[len("/proxy/v1/") :]
+                    is_stream = bool(body.get("stream"))
+                    headers_sent = False
+
+                    def _on_chunk(st: int, rh: List[tuple[str, str]], chunk: bytes) -> None:
+                        nonlocal headers_sent
+                        if not is_stream:
+                            return
+                        if not headers_sent:
+                            self.send_response(st)
+                            for hk, hv in rh:
+                                self.send_header(hk, hv)
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.close_connection = True
+                            headers_sent = True
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+
+                    st, rh, full_resp, ttft_ms, total_ms = forward_proxy_http_request(
+                        config=proxy_config,
+                        method="POST",
+                        upstream_subpath=subpath,
+                        headers=hdrs_low,
+                        raw_body=raw_body,
+                        write_chunk_cb=_on_chunk if is_stream else None,
+                    )
+                    if not headers_sent:
+                        ct = next((v for k, v in rh if k.lower() == "content-type"), "application/json")
+                        self._send(st, full_resp, ct)
+
+                    if 200 <= st < 300 and full_resp:
+                        try:
+                            if path == "/proxy/v1/messages":
+                                resp_obj = json.loads(full_resp.decode("utf-8"))
+                                cap_call = _extract_anthropic_call(body, resp_obj, ttft_ms=ttft_ms, total_ms=total_ms)
+                            else:
+                                if is_stream:
+                                    resp_obj = assemble_openai_sse_response(full_resp)
+                                else:
+                                    resp_obj = json.loads(full_resp.decode("utf-8"))
+                                cap_call = _extract_openai_chat_call(body, resp_obj, ttft_ms=ttft_ms, total_ms=total_ms)
+                            sid = proxy_store.derive_session_id(hdrs_low, body)
+                            harness = str(hdrs_low.get("x-trace-harness") or "proxy").strip()[:40]
+                            cwd_hdr = str(hdrs_low.get("x-trace-cwd") or "").strip()
+                            proxy_store.record_call(sid, cap_call, harness=harness, cwd=cwd_hdr)
+                        except Exception as cap_exc:
+                            log.warning("Proxy capture parse error on %s: %s", path, cap_exc)
+                    return
+
+                if path == "/api/ingest/atif":
+                    if not INGEST_TOKEN:
+                        self._send_json(403, {"error": "ingest disabled: set INGEST_TOKEN"})
+                        return
+                    auth = self.headers.get("Authorization", "")
+                    expected_auth = f"Bearer {INGEST_TOKEN}"
+                    if not hmac.compare_digest(auth.encode("utf-8"), expected_auth.encode("utf-8")):
+                        self._send_json(401, {"error": "unauthorized"})
+                        return
+                    incoming = body.get("trajectories") if isinstance(body.get("trajectories"), list) else (
+                        [body] if isinstance(body.get("steps"), list) else []
+                    )
+                    ingested = 0
+                    now_ns = int(datetime.now(timezone.utc).timestamp() * 1e9)
+                    for item in incoming:
+                        norm = parse_atif_trajectory(item, source_key=f"atif://{item.get('trajectory_id') or item.get('session_id') or 'ingest'}")
+                        if norm is None:
+                            continue
+                        store.upsert_session(
+                            norm,
+                            source_key=norm.source_key,
+                            mtime_ns=now_ns,
+                            size_bytes=max(1, len(json.dumps(item, ensure_ascii=False))),
+                        )
+                        ingested += 1
+                    self._send_json(200, {"ok": True, "ingested": ingested})
                     return
 
                 if path == "/api/ingest":

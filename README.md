@@ -411,15 +411,29 @@ Pass `ds["train"]` and `ds["validation"]` directly into **Unsloth** (`FastLangua
   ```
 - **LLaMA-Factory Native Multi-Turn Agent Format (`dataset_format="llama_factory"`):** Exports strict even/odd alternating `human` / `function_call` / `observation` / `gpt` turns, stringified `tools`, and an auto-generated `dataset_info.json` sidecar so `llamafactory-cli train --dataset_dir ./data/<name> --dataset <name>_train --eval_dataset <name>_valid` runs with zero glue code.
 
-### 3. Specialized NVIDIA CUDA / DGX Post-Training Formats (`kto`, `verl`, `llama_factory`, `prm`, `nemo_steerlm`)
+### 3. NVIDIA-NeMo Ecosystem (`RL`, `Automodel`, `Gym`, `Megatron-Bridge`, `Compass`, `Polar`) & Specialized CUDA Formats
 
-| `dataset_format` | JSONL Schema Emitted | Target NVIDIA CUDA Framework |
+| `dataset_format` | JSONL Schema & Sidecars Emitted | Target Framework |
 | :--- | :--- | :--- |
+| **`sft`** *(with `emit_loss_mask`, `tool_args_format="object"`, `reasoning_history_mode`)* | `{"messages", "tools", "message_loss_mask"?}` + **`nemo_rl_sft.yaml`** + **`nemo_automodel_sft.yaml`** | `NVIDIA-NeMo/RL` (`openai_format` + `use_preserving_dataset: true`), `NVIDIA-NeMo/Automodel` (`make_agent_chat_dataset`), `labs-molt`, TRL, Unsloth, Axolotl |
+| **`nemo_rl_preference`** | `{"context": [...], "completions": [{"rank": 0, ...}, {"rank": 1, ...}], "tools", "task_name"}` + **`nemo_rl_dpo.yaml`** | `NVIDIA-NeMo/RL` (`PreferenceDataset` — DPO / RM, mined from error-recovery, user-corrections & retried prompts) |
+| **`nemo_gym_pivot`** | `{"responses_create_params": {"input", "tools"}, "expected_action": {"type": "message\|function_call\|function_call_batch"}}` + **`nemo_rl_grpo_gym.yaml`** | `NVIDIA-NeMo/Gym` + `RL` Stage-1 **PivotRL** (`single_step_tool_use_with_argument_comparison`, sandbox-free!) |
+| **`nemo_gym_turn_sim`** | `{"responses_create_params", "verifier_metadata": {"harness", "reference_turn", "corrected_turn_item_range"?}, "agent_ref"}` + **`nemo_rl_grpo_gym.yaml`** | `NVIDIA-NeMo/Gym` Whole-Turn Simulation (`agentic_turn_simulation`) |
+| **`atif`** | Strict **`ATIF-v1.7`** (`steps[]`, `agent.tool_definitions`, `observation.results[]`, `metrics`, `final_metrics`) + **`compass_config.yaml`** | `NVIDIA-NeMo/nemo-compass`, `NVIDIA-NeMo/Gym` (`reverify`), `eval-author`, Harbor |
+| **`megatron_packed`** | Offline greedy first-fit-decreasing **`train.jsonl.packed`** + **`nemo_rl_megatron_packed.yaml`** | `NVIDIA-NeMo/RL` (`megatron_sft_packed`) & `NVIDIA-NeMo/Megatron-Bridge` |
+| **`tool_eval`** | `{"prompt_messages", "tools", "gt_tool_calls", "example_id", "turn_index"}` | `NVIDIA-NeMo/Automodel` (`make_agent_chat_eval_samples`) |
+| **`polar_trace`** | `{"prompt_ids", "response_ids", "loss_mask", "response_logprobs", "tools", "engine_data", "reward"}` | `NVIDIA-NeMo/ProRL-Agent-Server` (Polar) & `labs-molt` (populated with exact token IDs/logprobs when Capture Proxy is enabled) |
+| **`nemo_energon`** | `{"messages", "media": [{"type": "image", "member": "media/..."}], "tools"}` *(when `MEDIA_CAPTURE_ENABLED=true` & `include_media=true`)* | `NVIDIA-NeMo/RL` Energon Multimodal SFT |
 | **`kto`** | `{"prompt": [...], "completion": [...], "label": true\|false}` *(uses 100% of unpaired `4–5★` positives + `1–2★`/errored-step negatives)* | HuggingFace TRL `KTOTrainer`, Unsloth KTO, LLaMA-Factory KTO |
-| **`verl`** | `{"data_source", "prompt", "ability": "code", "reward_model": {"style": "rule", "ground_truth"}, "extra_info": {"verification_commands": [...]}}` | [`veRL`](https://github.com/volcengine/verl) (vLLM/SGLang + FSDP/Megatron), `OpenRLHF`, `SkyRL` |
+| **`verl`** | `{"data_source", "prompt", "tools", "ability": "code", "reward_model": {"style": "rule", "ground_truth"}, "extra_info": {"verification_commands": [...]}}` | [`veRL`](https://github.com/volcengine/verl) (vLLM/SGLang + FSDP/Megatron), `OpenRLHF`, `SkyRL`, `labs-molt` |
 | **`llama_factory`** | `{"system", "tools": "[...]", "conversations": [{"from": "human\|function_call\|observation\|gpt", "value": "..."}]}` + **`dataset_info.json`** | `LLaMA-Factory` multi-turn ShareGPT agent tool-use SFT |
 | **`prm`** | `{"prompt": str, "completions": [step_1, step_2, ...], "labels": [true, false, ...]}` *(step-level binary tool-outcome & verification supervision)* | HuggingFace TRL `PRMTrainer` (Process Reward Models for test-time Best-of-N / search) |
-| **`nemo_steerlm`** | `{"system", "mask": "User", "type": "VALUE_TO_TEXT", "conversations": [..., {"from": "Assistant", "value": "...", "label": "quality:5,helpfulness:5,correctness:5,complexity:3,tool_cleanliness:5"}]}` | NVIDIA `NeMo-Aligner` / `SteerLM` (`nvcr.io/nvidia/nemo`) |
+| **`nemo_steerlm`** | `{"system", "mask": "User", "type": "VALUE_TO_TEXT", "conversations": [..., {"from": "Assistant", "value": "...", "label": "quality:5,..."}]}` | Legacy NVIDIA `NeMo-Aligner` / `SteerLM` (`nvcr.io/nvidia/nemo`) |
+
+**Optional Opt-In Capabilities (disabled by default — zero impact on existing archives):**
+- **Token-First Capture Proxy (`CAPTURE_PROXY_ENABLED=true`):** Exposes `/proxy/v1/chat/completions`, `/proxy/v1/responses`, `/proxy/v1/messages`, and `/proxy/v1/models` pointing at local vLLM/SGLang/MLX/LiteLLM/Switchyard to record exact `prompt_token_ids`, `completion_token_ids`, `logprobs`, `nvext.engine_data`, prefix-merged traces (splitting on context compaction), and TTFT. External `ATIF-v1.7` trajectories can also be pushed to `POST /api/ingest/atif`.
+- **Multimodal Media Sidecar (`MEDIA_CAPTURE_ENABLED=true`):** Strips PNG/JPEG EXIF/text metadata in pure Python and stores content-addressed screenshots under `./exports/_media/` for `nemo_energon` / VLM exports.
+- **Local NER PII Fallback (`LOCAL_NER_PII_ENABLED=true`):** Bridges Heuristic-Only Mode (`LLM_ENABLED=false`) with `pip install .[ner]` (`gliner`) or an external `LOCAL_NER_PII_URL` sidecar (`NeMo Anonymizer` / Presidio) using code-identifier allowlisting and session-consistent surrogates.
 
 ### 4. Apple Silicon — `Goekdeniz-Guelmez/mlx-lm-lora` (All 14 Training Modes) & `mlx_lm.lora`
 

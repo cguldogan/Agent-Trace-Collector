@@ -130,6 +130,8 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
     in_tok = out_tok = cr_tok = cw_tok = 0
     cache_5m_tok = cache_1h_tok = 0
     redacted_thinking_count = 0
+    harness_version = ""
+    turn_metrics: List[Dict[str, Any]] = []
     cwd = ""
     ai_title = ""
     min_ts: Optional[str] = None
@@ -171,6 +173,8 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
                     session_id = str(obj["sessionId"])
                 if obj.get("cwd") and not cwd:
                     cwd = str(obj["cwd"])
+                if not harness_version and isinstance(obj.get("version"), str) and obj["version"].strip():
+                    harness_version = obj["version"].strip()[:40]
 
                 # Record DAG bridge pointer for EVERY node with a uuid (`attachment`, `system`/`compact_boundary`,
                 # `progress`, `user`, `assistant`). At compaction boundaries `parentUuid` is None and
@@ -204,6 +208,14 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
                         out_tok += int(usage.get("output_tokens") or 0)
                         cr_tok += int(usage.get("cache_read_input_tokens") or 0)
                         cw_tok += int(usage.get("cache_creation_input_tokens") or 0)
+                        if len(turn_metrics) < 200:
+                            turn_metrics.append({
+                                "timestamp": ts if isinstance(ts, str) else None,
+                                "input_tokens": int(usage.get("input_tokens") or 0),
+                                "output_tokens": int(usage.get("output_tokens") or 0),
+                                "cache_read_tokens": int(usage.get("cache_read_input_tokens") or 0),
+                                "cache_write_tokens": int(usage.get("cache_creation_input_tokens") or 0),
+                            })
                         cc_detail = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
                         cache_5m_tok += int(cc_detail.get("ephemeral_5m_input_tokens") or 0)
                         cache_1h_tok += int(cc_detail.get("ephemeral_1h_input_tokens") or 0)
@@ -406,6 +418,10 @@ def parse_claude_file(path: str) -> List[NormalizedSession]:
     if redacted_thinking_count > 0:
         extra_meta["has_redacted_thinking"] = True
         extra_meta["redacted_thinking_blocks"] = redacted_thinking_count
+    if harness_version:
+        extra_meta["harness_version"] = harness_version
+    if turn_metrics:
+        extra_meta["turn_metrics"] = turn_metrics
 
     norm = finalize_session(
         agent="claude-code",

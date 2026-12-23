@@ -60,6 +60,9 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:4000/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-GLM-5.3-Flash-EXL3}
+      MEDIA_CAPTURE_ENABLED: ${MEDIA_CAPTURE_ENABLED:-false}
+      LOCAL_NER_PII_ENABLED: ${LOCAL_NER_PII_ENABLED:-false}
+      LOCAL_NER_PII_URL: ${LOCAL_NER_PII_URL:-}
       CLAUDE_DIR: /traces/claude
       CODEX_DIR: /traces/codex
       OPENCODE_DIR: /traces/opencode
@@ -108,6 +111,12 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:4000/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-GLM-5.3-Flash-EXL3}
+      CAPTURE_PROXY_ENABLED: ${CAPTURE_PROXY_ENABLED:-false}
+      CAPTURE_PROXY_UPSTREAM_URL: ${CAPTURE_PROXY_UPSTREAM_URL:-http://host.docker.internal:8000/v1}
+      CAPTURE_PROXY_API_KEY: ${CAPTURE_PROXY_API_KEY:-}
+      MEDIA_CAPTURE_ENABLED: ${MEDIA_CAPTURE_ENABLED:-false}
+      LOCAL_NER_PII_ENABLED: ${LOCAL_NER_PII_ENABLED:-false}
+      LOCAL_NER_PII_URL: ${LOCAL_NER_PII_URL:-}
       PORT: 8430
       EXPORTS_DIR: /app/exports
       CERTS_DIR: /app/certs

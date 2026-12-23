@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import curation as _curation_mod
 from ..curation import derive_outcome_and_verdict
+from ..media import extract_media_from_messages, media_capture_enabled
 from ..privacy import WORKSPACE, SessionPrivacyFirewall
 from ..sft_pipeline import (
     _fast_msgs_chars,
@@ -16,6 +17,7 @@ from ..sft_pipeline import (
     smart_truncate,
     synthesize_tool_schemas,
 )
+from .tool_catalog import get_known_harness_tools
 
 # Generous per-tool-output archive cap (64 KB) before writing to Postgres TOAST,
 # so a single 100 MB `cat bundle.min.js` does not bloat DB storage while keeping
@@ -178,6 +180,11 @@ def finalize_session(
     if should_ignore_project(raw_cwd, project):
         return None
 
+    # 0. Optional multimodal media sidecar extraction (disabled by default via MEDIA_CAPTURE_ENABLED=false)
+    media_manifest: List[Dict[str, Any]] = []
+    if media_capture_enabled():
+        raw_messages, media_manifest = extract_media_from_messages(raw_messages)
+
     # 1. Cap extreme multi-MB individual tool outputs before pairing/redaction
     for m in raw_messages:
         if m.get("role") == "tool" and isinstance(m.get("content"), str):
@@ -206,19 +213,51 @@ def finalize_session(
     title = fw.scrub_text(title, is_assistant_target=False)[:160]
     safe_project = fw.scrub_text(project, is_assistant_target=False)[:120]
 
-    # 4. Quality scoring, verification detection & trajectory signals (single pass — zero duplicate calls)
-    outcome, verif_info, verdict = derive_outcome_and_verdict(scrubbed_messages, tool_outcomes)
+    # 4. Tool schemas (live captured_tools take priority; known harness catalog supplies required/descriptions)
+    merged_tool_catalog = [*list(captured_tools or ()), *get_known_harness_tools(agent)]
+    tool_defs = synthesize_tool_schemas(scrubbed_messages, merged_tool_catalog)
+    tools_used = [t["function"]["name"] for t in tool_defs]
+
+    # Preserve scrubbed native system prompt in metadata if present on raw messages or extra_metadata
+    extra_meta_copy = dict(extra_metadata or {})
+    if media_manifest:
+        extra_meta_copy["media_manifest"] = media_manifest
+    raw_sys_parts = [
+        str(m.get("content") or "").strip()
+        for m in scrubbed_messages
+        if m.get("role") == "system" and str(m.get("content") or "").strip()
+    ]
+    if raw_sys_parts and not extra_meta_copy.get("native_system_prompt"):
+        extra_meta_copy["native_system_prompt"] = "\n\n".join(raw_sys_parts)[:24000]
+    elif isinstance(extra_meta_copy.get("native_system_prompt"), str) and extra_meta_copy["native_system_prompt"].strip():
+        extra_meta_copy["native_system_prompt"] = fw.scrub_text(
+            extra_meta_copy["native_system_prompt"].strip(), is_assistant_target=False
+        )[:24000]
+
+    # 5. Quality scoring, verification detection & trajectory signals (single pass — zero duplicate calls)
+    turn_metrics_arg = extra_meta_copy.get("turn_metrics") if isinstance(extra_meta_copy.get("turn_metrics"), list) else None
+    outcome, verif_info, verdict = derive_outcome_and_verdict(
+        scrubbed_messages,
+        tool_outcomes,
+        tool_definitions=tool_defs,
+        turn_metrics=turn_metrics_arg,
+    )
     sig_info: Optional[Dict[str, Any]] = verdict.pop("_signals_detail", None)
     if sig_info is None:
         detect_fn = getattr(_curation_mod, "detect_trajectory_signals", None)
         if callable(detect_fn):
-            sig_info = detect_fn(scrubbed_messages, tool_outcomes, verification_info=verif_info)
+            sig_info = detect_fn(
+                scrubbed_messages,
+                tool_outcomes,
+                verification_info=verif_info,
+                tool_definitions=tool_defs,
+                turn_metrics=turn_metrics_arg,
+            )
     signals_list = list((sig_info or {}).get("flags") or verdict.get("signals") or [])
+    if sig_info and sig_info.get("corrected_turns"):
+        extra_meta_copy["corrected_turns"] = sig_info["corrected_turns"]
 
-    # 5. Tool schemas, tech tags (computed on worker threads, not inside PG txn!) & summary statistics
-    tool_defs = synthesize_tool_schemas(scrubbed_messages, captured_tools)
-    tools_used = [t["function"]["name"] for t in tool_defs]
-    has_thinking = bool((extra_metadata or {}).get("has_redacted_thinking")) or any(
+    has_thinking = bool(extra_meta_copy.get("has_redacted_thinking")) or any(
         bool(str(m.get("reasoning_content") or "").strip())
         for m in scrubbed_messages
         if m.get("role") == "assistant"
@@ -248,7 +287,7 @@ def finalize_session(
         computed_tech_tags = None
 
     meta = {
-        **(extra_metadata or {}),
+        **extra_meta_copy,
         "verification": verif_info,
         "privacy": audit_dict,
     }

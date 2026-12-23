@@ -63,19 +63,29 @@ SENSITIVE_PATH_FRAGMENT_RE = re.compile(
 )
 BASH_SENSITIVE_READ_RE = re.compile(
     r"""(?ix)
-    \b(?:cat|head|tail|less|more|bat|sed|awk|grep|rg|source|\.|cp|mv|strings|python3?)\b
-    [^\n;|]*?
+    (?:
+        \b(?:cat|head|tail|less|more|bat|sed|awk|grep|rg|source|cp|mv|strings|python3?)\b
+        |(?<![A-Za-z0-9._/-])\.(?=\s)
+    )
+    [^\n;|&]*?
     (?:
         (?<![A-Za-z0-9._-])\.env(?:\.(?!example\b|sample\b|template\b)[A-Za-z0-9._-]+)?(?![A-Za-z0-9._-])
-        |id_(?:rsa|ed25519|ecdsa|dsa)\b
+        |\bid_(?:rsa|ed25519|ecdsa|dsa)\b
         |/\.ssh/[A-Za-z0-9._-]+
         |/\.aws/credentials\b
         |copilot-auth/[A-Za-z0-9._-]+
         |\bauth\.json\b
-        |[A-Za-z0-9._/-]+\.(?:pem|key|p12|pfx|ofx|qif|qbo|qfx|mt940)\b
+        |\.(?:pem|key|p12|pfx|ofx|qif|qbo|qfx|mt940)\b
     )
     """
 )
+_BASH_SENSITIVE_LITERALS: Tuple[str, ...] = (
+    ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "/.ssh/", "/.aws/", "copilot-auth/", "auth.json",
+    ".pem", ".key", ".p12", ".pfx", ".ofx", ".qif", ".qbo", ".qfx", ".mt940",
+)
+_FIN_EXT_LITERALS: Tuple[str, ...] = (".ofx", ".qif", ".qbo", ".qfx", ".mt940")
+_FIN_EXT_RE = re.compile(r"(?i)\.(?:ofx|qif|qbo|qfx|mt940)\b")
 
 # Multi-line PEM private keys
 PEM_PRIVATE_KEY_RE = re.compile(
@@ -115,6 +125,15 @@ _VENDOR_LITERALS: Tuple[str, ...] = (
     "sk-", "sk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
     "glpat-", "hf_", "AKIA", "ASIA", "AIza", "ya29.", "xox", "tskey-",
     "npm_", "pypi-", "dckr_pat_", "eyJ", "pkgs.dev.azure.com", "TGB_", "EDP_",
+)
+_PHONE_PREFIXES: Tuple[str, ...] = (
+    "+44", "+1", "+33", "+49", "+90", "+31", "+34", "+39", "+41", "+61", "+353", "07",
+)
+_SECRET_ASSIGN_KW_RE = re.compile(
+    r"(?i)(?:--(?:api-key|apikey|token|access-token|auth-token|password|passwd|secret|client-secret)\s"
+    r"|(?:api[_-]?key|access[_-]?token|auth[_-]?token|ingest[_-]?token|refresh[_-]?token|client[_-]?secret"
+    r"|private[_-]?key|secret[_-]?key|account[_-]?key|shared[_-]?access[_-]?key|jwt[_-]?secret"
+    r"|signing[_-]?key|connection[_-]?secret|password|passwd|db[_-]?pass|pgpassword|master[_-]?key|bearer[_-]?token))"
 )
 _MAC_OR_IPV6_HINT_RE = re.compile(r"(?:^|[^A-Za-z0-9_])[0-9A-Fa-f]{1,4}:(?::|[0-9A-Fa-f]{1,4}:)")
 _FOUR_DIGITS_RE = re.compile(r"\d{4}")
@@ -171,15 +190,7 @@ MAC_ADDRESS_RE = re.compile(
     r"(?<![A-Za-z0-9:-])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9:-])"
 )
 IPV6_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9:_.-])(?:"
-    r"(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
-    r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}"
-    r"|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}"
-    r"|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}"
-    r"|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}"
-    r"|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}"
-    r"|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}"
-    r")(?![A-Za-z0-9:_.-])"
+    r"(?<![A-Za-z0-9:_.-])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![A-Za-z0-9:_.-])"
 )
 AZURE_SAS_SIG_RE = re.compile(
     r"([?&]sig=)(?!0000_example_sas_sig)([A-Za-z0-9%+/=-]{20,})"
@@ -387,6 +398,7 @@ class SessionPrivacyFirewall:
         host_home: Optional[str] = None,
         host_user: Optional[str] = None,
         salt: Optional[str] = None,
+        ner_scanner: Any = None,
     ):
         self.session_id = session_id
         self.salt = (salt or os.environ.get("REDACT_SALT") or "sft-surrogate-salt").encode("utf-8")
@@ -418,6 +430,16 @@ class SessionPrivacyFirewall:
         self._ipv6_map: Dict[str, str] = {}
         self._mac_map: Dict[str, str] = {}
         self._phone_map: Dict[str, str] = {}
+        self._ner_vault: Dict[str, str] = {}
+        if ner_scanner is not None:
+            self._ner_scanner = ner_scanner
+        else:
+            try:
+                from .privacy_ner import get_default_ner_scanner
+
+                self._ner_scanner = get_default_ner_scanner()
+            except Exception:
+                self._ner_scanner = None
         self.audit = PrivacyAudit()
 
     def _short_hmac(self, category: str, raw: str, length: int = 12) -> str:
@@ -560,8 +582,9 @@ class SessionPrivacyFirewall:
 
             text = AUTH_HEADER_RE.sub(_auth_repl, text)
 
-        # 6. Secret-named env/config/CLI assignments + entropy check (pre-guarded to skip identifier backtracking)
-        if "key" in text_low or "token" in text_low or "secret" in text_low or "pass" in text_low:
+        # 6. Secret-named env/config/CLI assignments + entropy check (keyword pre-guard + line-scoped matching
+        #    eliminates O(N) identifier backtracking across large multi-KB source/tool outputs)
+        if ("key" in text_low or "token" in text_low or "secret" in text_low or "pass" in text_low) and _SECRET_ASSIGN_KW_RE.search(text):
             def _assign_repl(m: re.Match) -> str:
                 val = m.group("val")
                 if is_safe_assignment_value(val):
@@ -578,7 +601,13 @@ class SessionPrivacyFirewall:
                 surrogate = f"test_secret_{self._short_hmac('assign', val, 10)}"
                 return m.group(1) + surrogate
 
-            text = SECRET_ASSIGNMENT_RE.sub(_assign_repl, text)
+            if len(text) > 1024 and "\n" in text:
+                text = "".join(
+                    SECRET_ASSIGNMENT_RE.sub(_assign_repl, ln) if _SECRET_ASSIGN_KW_RE.search(ln) else ln
+                    for ln in text.splitlines(keepends=True)
+                )
+            else:
+                text = SECRET_ASSIGNMENT_RE.sub(_assign_repl, text)
 
         if "sig=" in text:
             def _sas_repl(m: re.Match) -> str:
@@ -601,7 +630,7 @@ class SessionPrivacyFirewall:
 
             text = IPV4_RE.sub(_ip_repl, text)
 
-        if ":" in text and text.count(":") >= 2 and _MAC_OR_IPV6_HINT_RE.search(text):
+        if ":" in text and ("::" in text or text.count(":") >= 5) and _MAC_OR_IPV6_HINT_RE.search(text):
             if text.count(":") >= 5:
                 def _mac_repl(m: re.Match) -> str:
                     rep = self._mac_surrogate(m.group(0))
@@ -609,11 +638,12 @@ class SessionPrivacyFirewall:
 
                 text = MAC_ADDRESS_RE.sub(_mac_repl, text)
 
-            def _ipv6_repl(m: re.Match) -> str:
-                rep = self._ipv6_surrogate(m.group(0))
-                return rep if rep is not None else m.group(0)
+            if "::" in text or text.count(":") >= 7:
+                def _ipv6_repl(m: re.Match) -> str:
+                    rep = self._ipv6_surrogate(m.group(0))
+                    return rep if rep is not None else m.group(0)
 
-            text = IPV6_CANDIDATE_RE.sub(_ipv6_repl, text)
+                text = IPV6_CANDIDATE_RE.sub(_ipv6_repl, text)
 
         # 9. Financial OFX bank statement fields, UK VAT / IBAN numbers, & Google Drive/Gmail links
         if "<" in text and (OFX_MARKER_RE.search(text) or "<ACCTID>" in text or "<BANKID>" in text):
@@ -698,7 +728,7 @@ class SessionPrivacyFirewall:
 
             text = UK_NHS_CONTEXT_RE.sub(_nhs_repl, text)
 
-        if "+" in text or "07" in text:
+        if any(p in text for p in _PHONE_PREFIXES):
             def _phone_repl(m: re.Match) -> str:
                 raw_p = m.group(0)
                 digits_key = _NON_DIGITS_RE.sub("", raw_p)
@@ -719,6 +749,10 @@ class SessionPrivacyFirewall:
             if n:
                 self.audit.counts["username"] += n
 
+        # 11. Optional Local NER PII fallback (only active when LOCAL_NER_PII_ENABLED=true or injected)
+        if self._ner_scanner is not None:
+            text = self._ner_scanner.scrub_text_with_vault(text, self._ner_vault, self.audit.counts)
+
         return text
 
     def scrub_value(self, value: Any, is_assistant_target: bool = False) -> Any:
@@ -730,30 +764,33 @@ class SessionPrivacyFirewall:
             return {k: self.scrub_value(v, is_assistant_target=is_assistant_target) for k, v in value.items()}
         return value
 
-    def _inspect_tool_call_sensitivity(self, tool_name: str, args_str: str) -> Tuple[Optional[str], bool]:
+    def _inspect_tool_call_sensitivity(self, tool_name: str, args_str: Any) -> Tuple[Optional[str], bool]:
         """Return (sensitive_label, is_write) if a tool call accesses a sensitive credential file."""
         lname = (tool_name or "").lower()
         is_write = any(w in lname for w in ("write", "edit", "patch", "create"))
-        try:
-            args = json.loads(args_str) if isinstance(args_str, str) else (args_str or {})
-        except Exception:
-            args = {}
+        if isinstance(args_str, dict):
+            args = args_str
+        else:
+            try:
+                args = json.loads(args_str) if isinstance(args_str, str) else (args_str or {})
+            except Exception:
+                args = {}
         if isinstance(args, dict):
             for k in ("file_path", "filePath", "path", "Path", "target_file", "filename"):
                 v = args.get(k)
                 if isinstance(v, str):
                     hit = is_sensitive_filepath(v)
                     if hit:
-                        if hit.lower().endswith((".ofx", ".qif", ".qbo", ".qfx", ".mt940")):
+                        if hit.lower().endswith(_FIN_EXT_LITERALS):
                             self.audit.financial_records_detected = True
                         return hit, is_write
             for k in ("command", "cmd", "CommandLine", "input"):
                 v = args.get(k)
-                if isinstance(v, str):
-                    if re.search(r"(?i)\.(?:ofx|qif|qbo|qfx|mt940)\b", v):
+                if isinstance(v, str) and v:
+                    v_low = v.lower()
+                    if any(ext in v_low for ext in _FIN_EXT_LITERALS) and _FIN_EXT_RE.search(v):
                         self.audit.financial_records_detected = True
-                    m = BASH_SENSITIVE_READ_RE.search(v)
-                    if m:
+                    if any(lit in v_low for lit in _BASH_SENSITIVE_LITERALS) and BASH_SENSITIVE_READ_RE.search(v):
                         return ".env/credential-cmd", False
         return None, False
 
@@ -779,9 +816,21 @@ class SessionPrivacyFirewall:
                     call_id = str(tc.get("id") or "")
                     tname = str(fn.get("name") or "")
                     raw_args = fn.get("arguments", "{}")
-                    if not isinstance(raw_args, str):
-                        raw_args = json.dumps(raw_args, ensure_ascii=False)
-                    sens_label, is_write = self._inspect_tool_call_sensitivity(tname, raw_args)
+                    parsed_ok = False
+                    parsed_args: Any = None
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                            parsed_ok = True
+                        except Exception:
+                            parsed_ok = False
+                    else:
+                        parsed_args = raw_args
+                        parsed_ok = True
+
+                    sens_label, is_write = self._inspect_tool_call_sensitivity(
+                        tname, parsed_args if parsed_ok else raw_args
+                    )
                     if sens_label:
                         if is_write:
                             self.audit.sensitive_files_written.add(sens_label)
@@ -790,12 +839,11 @@ class SessionPrivacyFirewall:
                         if call_id:
                             sensitive_call_ids[call_id] = sens_label
                     # Scrub JSON arguments while preserving valid JSON string encoding
-                    try:
-                        parsed_args = json.loads(raw_args)
+                    if parsed_ok:
                         scrubbed_args = self.scrub_value(parsed_args, is_assistant_target=True)
                         fn["arguments"] = json.dumps(scrubbed_args, ensure_ascii=False)
-                    except Exception:
-                        fn["arguments"] = self.scrub_text(raw_args, is_assistant_target=True)
+                    else:
+                        fn["arguments"] = self.scrub_text(str(raw_args), is_assistant_target=True)
                     tc_copy["function"] = fn
                     new_calls.append(tc_copy)
                 new_msg["tool_calls"] = new_calls

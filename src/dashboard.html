@@ -2955,12 +2955,22 @@
               <option value="grpo">Verifiable Policy RL — GRPO / GSPO / Dr.GRPO / DAPO / KLPO</option>
               <option value="online_rl">Online Judge RL — Online DPO / XPO / PPO / RLHF</option>
             </optgroup>
-            <optgroup label="NVIDIA CUDA / DGX Specialized Formats">
+            <optgroup label="NVIDIA NeMo Ecosystem (RL / Automodel / Gym / Compass / Megatron)">
+              <option value="nemo_rl_preference">NeMo RL PreferenceDataset — Multi-Turn DPO / RM (context + ranked completions)</option>
+              <option value="nemo_gym_pivot">NeMo Gym PivotRL — Sandbox-Free Single-Step Tool-Use GRPO (expected_action)</option>
+              <option value="nemo_gym_turn_sim">NeMo Gym Turn Simulation — Whole-Turn Agent RL (Responses API + reference_turn)</option>
+              <option value="atif">ATIF v1.7 — Standard Trajectory Interchange (NeMo Compass / Gym / Harbor)</option>
+              <option value="megatron_packed">NeMo RL / Megatron-Bridge — Offline-Packed SFT (.jsonl.packed)</option>
+              <option value="tool_eval">NeMo Automodel Tool Eval — Step-Level Tool-Call Accuracy Benchmark</option>
+              <option value="polar_trace">ProRL-Agent-Server (Polar) — Token-First Rollout Traces</option>
+              <option value="nemo_energon">NeMo RL Energon — Multimodal Conversation Manifest</option>
+              <option value="nemo_steerlm">NVIDIA NeMo-Aligner / SteerLM — Multi-Attribute Conditioned SFT (Legacy)</option>
+            </optgroup>
+            <optgroup label="Other NVIDIA CUDA / DGX Specialized Formats">
               <option value="kto">KTO — Unpaired Binary Feedback (TRL KTOTrainer / Unsloth / LLaMA-Factory)</option>
               <option value="verl">veRL / OpenRLHF / SkyRL — Multi-GPU RLVR + Verification Commands</option>
               <option value="llama_factory">LLaMA-Factory — Native ShareGPT Agent Tools + dataset_info.json</option>
               <option value="prm">Process Reward Model (PRM) — Step-Level Labels (TRL PRMTrainer)</option>
-              <option value="nemo_steerlm">NVIDIA NeMo-Aligner / SteerLM — Multi-Attribute Conditioned SFT</option>
             </optgroup>
           </select>
         </div>
@@ -3051,6 +3061,7 @@
             </select>
             <select id="exSplitStrategy" style="flex:1 1 0;min-width:0">
               <option value="repo_grouped" selected>Repo-Grouped (Unseen Repos)</option>
+              <option value="deterministic_hash">Deterministic Hash (Cross-Format Holdout)</option>
               <option value="random">Random Shuffle</option>
             </select>
           </div>
@@ -3073,6 +3084,43 @@
         <label class="chk"><input type="checkbox" id="exVerifOnly" onchange="previewExportCount()" /> Verified Trajectories Only</label>
         <label class="chk"><input type="checkbox" id="exWriteParquet" /> Also Export Apache Parquet (<code>.parquet</code>) <span class="tip" tabindex="0" data-tip="Emits GZIP-compressed native Apache Parquet files (train.parquet / valid.parquet / test.parquet) alongside JSONL using a zero-dependency built-in writer — ready for veRL, Hugging Face datasets, TRL, DuckDB, and Polars. Auto-enabled for veRL.">?</span></label>
       </div>
+      <details class="guide-box" style="margin-bottom:14px">
+        <summary>Advanced: NVIDIA NeMo Loss Masking, Reasoning History &amp; Data Hygiene Options</summary>
+        <div class="form-grid" style="margin-top:10px">
+          <div class="field">
+            <label>Reasoning History Policy</label>
+            <select id="exReasoningHistory">
+              <option value="all" selected>Keep Across All Turns (Interleaved Thinking — Nemotron / Qwen3 SWE)</option>
+              <option value="last_turn_only">Final Assistant Turn Only (Drop History Thinking — Automodel / Non-Interleaved)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Tool Call Arguments Format</label>
+            <select id="exToolArgsFormat">
+              <option value="json_string" selected>JSON String (OpenAI Chat Completions wire spec)</option>
+              <option value="object">JSON Object Dict (Direct NeMo RL / HF Jinja apply_chat_template)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>System Prompt Policy</label>
+            <select id="exSystemPromptMode">
+              <option value="portable" selected>Portable Engineering Prompt (Uniform across agents)</option>
+              <option value="preserve">Preserve Native Harness Prompt (NeMo Gym TurnSim / Multi-Harness SWE)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Max Rows Per Session (0 = Unlimited)</label>
+            <input type="number" id="exMaxRowsPerSession" value="0" min="0" max="200" />
+          </div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-top:10px">
+          <label class="chk"><input type="checkbox" id="exEmitLossMask" /> Emit <code>message_loss_mask</code> (NeMo RL — masks errored/doom-loop assistant turns as 0)</label>
+          <label class="chk"><input type="checkbox" id="exDropAbsentInputs" /> Drop <code>absent_input</code> rows (missing image/paste placeholders)</label>
+          <label class="chk"><input type="checkbox" id="exDropLastUserPlaceholders" /> Drop <code>last_user_placeholder</code> rows (unanswerable redacted target prompt)</label>
+          <label class="chk"><input type="checkbox" id="exDropFlattenedToolHistory" /> Drop <code>flattened_tool_history</code> rows (narrated fake tool results)</label>
+          <label class="chk"><input type="checkbox" id="exDedupNearDups" /> Deduplicate Near-Duplicate Prompts (5-gram Jaccard ≥ 0.90)</label>
+        </div>
+      </details>
       <details class="guide-box" style="margin-bottom:14px">
         <summary>Optional: Custom Portable System Prompt Override</summary>
         <div style="margin-top:8px">
@@ -8495,21 +8543,23 @@ async function runExportPreviewFetch() {
 
   const total = Number(d.total || 0);
   const estTok = Number(d.total_estimated_sft_tokens || 0);
-  const isMultiTurn = ['sft', 'llama_factory', 'nemo_steerlm', 'prm'].includes(fmt);
+  const isMultiTurn = ['sft', 'llama_factory', 'nemo_steerlm', 'prm', 'megatron_packed', 'atif', 'nemo_energon'].includes(fmt);
   let suffix = '';
   if (isMultiTurn) {
-    if (splitWindows) {
+    if (splitWindows && !['atif', 'nemo_energon'].includes(fmt)) {
       const estWindows = total > 0 ? Math.max(total, Math.ceil(estTok / (ctx * 0.72))) : 0;
       suffix = ` • est. ~<strong>${fmtNum(estWindows)}</strong> ≤${ctxK} windows`;
     } else {
-      suffix = ` • single-record ≤${ctxK} cap`;
+      suffix = ` • ${esc(fmt)} trajectories`;
     }
-  } else if (fmt === 'preference') {
-    suffix = ` • chosen pool (paired w/ rejected &amp; failed retries)`;
+  } else if (fmt === 'preference' || fmt === 'nemo_rl_preference') {
+    suffix = ` • chosen pool (paired w/ rejected, user-corrections &amp; failed retries)`;
   } else if (fmt === 'kto') {
     suffix = ` • positive pool (+ unpaired negatives)`;
-  } else if (fmt === 'grpo' || fmt === 'verl' || fmt === 'online_rl') {
-    suffix = ` • ${esc(fmt.toUpperCase())} prompt tasks`;
+  } else if (fmt === 'nemo_gym_pivot' || fmt === 'nemo_gym_turn_sim' || fmt === 'tool_eval') {
+    suffix = ` • expanded step/turn tasks (${esc(fmt)})`;
+  } else if (fmt === 'grpo' || fmt === 'verl' || fmt === 'online_rl' || fmt === 'polar_trace') {
+    suffix = ` • ${esc(fmt.toUpperCase())} prompt/rollout tasks`;
   }
 
   const badgeEl = document.getElementById('exportPreviewBadge');
@@ -8592,6 +8642,40 @@ llamafactory-cli train \\
 # Dataset columns: {"prompt": str, "completions": [step1, step2, ...], "labels": [true, false, ...]}
 python3 -c 'from datasets import load_dataset; from trl import PRMConfig, PRMTrainer; ds = load_dataset("json", data_files={"train": "./data/${esc(dirName)}/train.jsonl", "eval": "./data/${esc(dirName)}/valid.jsonl"})'`;
   }
+  if (fmt === 'nemo_rl_preference') {
+    return `# NVIDIA-NeMo/RL — Structured Multi-Turn DPO / RM (auto-generated nemo_rl_dpo.yaml included!):
+uv run examples/run_dpo.py --config ${dir}/nemo_rl_dpo.yaml`;
+  }
+  if (fmt === 'nemo_gym_pivot') {
+    return `# NVIDIA-NeMo/Gym + NeMo RL — Stage-1 PivotRL (Sandbox-Free Single-Step Tool-Use GRPO):
+uv run --frozen ./examples/nemo_gym/run_grpo_nemo_gym.py --config ${dir}/nemo_rl_grpo_gym.yaml`;
+  }
+  if (fmt === 'nemo_gym_turn_sim') {
+    return `# NVIDIA-NeMo/Gym — Agentic Whole-Turn Simulation (eval & GRPO training):
+gym eval run --no-serve --agent agentic_turn_simulation_agent --input ${dir}/train.jsonl --output results/turn_sim.jsonl --num-repeats 4
+uv run --frozen ./examples/nemo_gym/run_grpo_nemo_gym.py --config ${dir}/nemo_rl_grpo_gym.yaml`;
+  }
+  if (fmt === 'atif') {
+    return `# NVIDIA-NeMo/nemo-compass — Automated Trace Signal Analysis (ATIF-v1.7 + compass_config.yaml):
+compass --config ${dir}/compass_config.yaml --max-tokens ${ctx}
+# Also compatible with NeMo Gym (gym eval reverify) & Harbor.`;
+  }
+  if (fmt === 'megatron_packed') {
+    return `# NVIDIA-NeMo/RL & Megatron-Bridge — Offline-Packed Long-Context SFT (.jsonl.packed):
+uv run examples/run_sft.py --config ${dir}/nemo_rl_megatron_packed.yaml`;
+  }
+  if (fmt === 'tool_eval') {
+    return `# NVIDIA-NeMo/Automodel — Step-Level Tool-Call Accuracy Benchmark:
+# Schema matches make_agent_chat_eval_samples(): {prompt_messages, tools, gt_tool_calls, example_id, turn_index}`;
+  }
+  if (fmt === 'polar_trace') {
+    return `# NVIDIA-NeMo/ProRL-Agent-Server (Polar) — Token-First Rollout Traces:
+# Emits {prompt_ids, response_ids, loss_mask, response_logprobs, tools, reward} (populated when Capture Proxy is enabled)`;
+  }
+  if (fmt === 'nemo_energon') {
+    return `# NVIDIA-NeMo/RL — Energon Multimodal SFT Manifest:
+# Emits {messages, media, tools} ready for WebDataset / Energon cooking`;
+  }
   if (fmt === 'nemo_steerlm') {
     return `# NVIDIA CUDA / DGX — NeMo-Aligner SteerLM / Multi-Attribute SFT (nvcr.io/nvidia/nemo):
 # Includes per-turn SteerLM attributes: quality, helpfulness, correctness, complexity, tool_cleanliness
@@ -8631,7 +8715,16 @@ async function runExport() {
       dataset_format: document.getElementById('exFormat').value,
       filters: getBuilderFilters(),
       reasoning_mode: document.getElementById('exReasoning').value,
+      reasoning_history_mode: (document.getElementById('exReasoningHistory') || {}).value || 'all',
       tool_mode: document.getElementById('exToolMode').value,
+      tool_args_format: (document.getElementById('exToolArgsFormat') || {}).value || 'json_string',
+      system_prompt_mode: (document.getElementById('exSystemPromptMode') || {}).value || 'portable',
+      emit_loss_mask: Boolean((document.getElementById('exEmitLossMask') || {}).checked),
+      drop_absent_inputs: Boolean((document.getElementById('exDropAbsentInputs') || {}).checked),
+      drop_last_user_placeholders: Boolean((document.getElementById('exDropLastUserPlaceholders') || {}).checked),
+      drop_flattened_tool_history: Boolean((document.getElementById('exDropFlattenedToolHistory') || {}).checked),
+      deduplicate_near_duplicates: Boolean((document.getElementById('exDedupNearDups') || {}).checked),
+      max_rows_per_session: Number((document.getElementById('exMaxRowsPerSession') || {}).value || 0),
       split_strategy: document.getElementById('exSplitStrategy').value,
       deduplicate_prefixes: document.getElementById('exDedupPrefixes').checked,
       split_long_sessions: document.getElementById('exSplitWindows').checked,
@@ -10119,6 +10212,29 @@ function closeSslModal() {
 })();
 let _autoPollInFlight = false;
 let _autoPollTimer = null;
+let _lastAutoPollSig = '';
+function _computeStatsPollSig(d) {
+  if (!d) return '';
+  const t = d.totals || {};
+  const w = d.worker || {};
+  const wq = d.worker_queue || {};
+  const act = Array.isArray(wq.active_items)
+    ? wq.active_items.map(it => `${it.id||''}:${it.phase||''}:${it.chunk_done||0}/${it.chunk_total||0}`).join(',')
+    : '';
+  return [
+    t.total_sessions || 0,
+    t.total_sft_tokens || 0,
+    t.llm_judged_sessions || 0,
+    t.quarantined_sessions || 0,
+    t.rescued_sessions || 0,
+    t.scrubbed_sessions || 0,
+    w.mode || 'idle',
+    w.current_agent || '',
+    w.sessions_upserted || 0,
+    wq.pending_total || 0,
+    act,
+  ].join('|');
+}
 function scheduleNextAutoPoll(customDelayMs) {
   if (_autoPollTimer) clearTimeout(_autoPollTimer);
   const delay = customDelayMs != null ? customDelayMs : (isWorkerOrQueueActive() ? 2200 : 8000);
@@ -10131,12 +10247,16 @@ async function runAutoPollTick() {
   }
   _autoPollInFlight = true;
   try {
+    const prevSig = _lastAutoPollSig;
     await loadStats();
+    const nextSig = _computeStatsPollSig(statsCache);
+    _lastAutoPollSig = nextSig;
+    const changed = !prevSig || nextSig !== prevSig;
     const explorerVisible = !document.getElementById('tab-explorer').classList.contains('hidden');
     const autoChk = document.getElementById('explorerAutoRefresh');
     const activeEl = document.activeElement;
     const isTypingQuery = activeEl && activeEl.id === 'fQuery';
-    if (explorerVisible && (!autoChk || autoChk.checked) && !isTypingQuery) {
+    if (explorerVisible && (!autoChk || autoChk.checked) && !isTypingQuery && changed) {
       await loadSessions(currentOffset, { fromAutoPoll: true });
     }
   } catch (_e) {

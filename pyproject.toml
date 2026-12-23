@@ -42,6 +42,9 @@ dependencies = [
   "Faker>=28.0",
 ]
 
+[project.optional-dependencies]
+ner = ["gliner>=0.2"]
+
 [project.urls]
 Homepage = "https://cguldogan.github.io/Agent-Trace-Collector/"
 Repository = "https://github.com/cguldogan/Agent-Trace-Collector"
