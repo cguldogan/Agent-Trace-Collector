@@ -10,7 +10,8 @@ COPY src/ /app/src/
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
-    PORT=8430
+    PORT=8430 \
+    MALLOC_ARENA_MAX=2
 
 RUN mkdir -p /app/exports
 

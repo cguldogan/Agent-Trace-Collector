@@ -5264,6 +5264,281 @@ class CollectorTestSuite(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_runtime_optimizations_six_fixes(self) -> None:
+        """Verify all 6 runtime performance optimizations:
+        1) Linear-time privacy.py regexes (no backtracking on dot-heavy commands or large code blobs),
+        2) No-op upsert WHERE guard + bounded backup cursor itersize + deferred daemon backup,
+        3) Watermark-backed stats cache TTL > 8s + single-TOAST get_session_slice with SET LOCAL work_mem,
+        4) Active-session settle cooldown on automatic LLM judge batches,
+        5) Lazy message loading in auto-scrub / tech-tag verify + MALLOC_ARENA_MAX=2,
+        6) Fast BPE token estimator equivalence & finditer smart_truncate + dashboard poll deduplication."""
+        import shutil
+        import subprocess
+        import time as _time
+
+        from src.db import PostgresTraceStore
+        from src.privacy import BASH_SENSITIVE_READ_RE, SessionPrivacyFirewall
+        from src.sft_pipeline import _BPE_DIGIT_CHARS, _BPE_PUNCT_CHARS, estimate_text_bpe_tokens, smart_truncate
+        from src.worker import run_llm_judge_batch
+
+        # 1. Privacy regex safety & linear-time speed (no catastrophic backtracking)
+        self.assertIsNotNone(BASH_SENSITIVE_READ_RE.search("cat .env"))
+        self.assertIsNotNone(BASH_SENSITIVE_READ_RE.search(". .env.local"))
+        self.assertIsNotNone(BASH_SENSITIVE_READ_RE.search("head -n 20 ~/.ssh/id_rsa"))
+        self.assertIsNotNone(BASH_SENSITIVE_READ_RE.search("cat /etc/ssl/server.pem"))
+        self.assertIsNone(BASH_SENSITIVE_READ_RE.search("python3 -c 'print(self.foo.bar.baz)'"))
+
+        dot_heavy_cmd = "python3 -c '" + ("self.alpha.beta.gamma.delta(); " * 3000) + "'"
+        t0 = _time.monotonic()
+        fw = SessionPrivacyFirewall(session_id="perf-test")
+        sens_lbl, _ = fw._inspect_tool_call_sensitivity("Bash", {"command": dot_heavy_cmd})
+        dt_bash = _time.monotonic() - t0
+        self.assertIsNone(sens_lbl)
+        self.assertLess(dt_bash, 0.25, f"BASH_SENSITIVE_READ_RE took too long: {dt_bash:.3f}s")
+
+        # Large identifier-heavy text with 'key' should scrub real secret and stay fast
+        big_code = ("for item_key in collection_items:\n    process_key(item_key)\n" * 3000) + "\nAPI_KEY=AbCdEfGhIjKlMnOpQrStUvWxYz123456\n"
+        t1 = _time.monotonic()
+        scrubbed_big = fw.scrub_text(big_code)
+        dt_sec = _time.monotonic() - t1
+        self.assertNotIn("AbCdEfGhIjKlMnOpQrStUvWxYz123456", scrubbed_big)
+        self.assertIn("test_secret_", scrubbed_big)
+        self.assertLess(dt_sec, 0.35, f"SECRET_ASSIGNMENT_RE took too long: {dt_sec:.3f}s")
+
+        # IPv6 scrubbed, timestamps untouched
+        ip_txt = "Time 12:34:56 peer 2606:4700:4700::1111 ok"
+        ip_out = fw.scrub_text(ip_txt)
+        self.assertIn("12:34:56", ip_out)
+        self.assertNotIn("2606:4700:4700::1111", ip_out)
+        self.assertIn("2001:db8::", ip_out)
+
+        # 2. No-op upsert WHERE guard (rowcount=0 -> upserted=0, ingest_sources still records parsed session_count=1)
+        upsert_sqls: list[tuple[str, Any]] = []
+
+        class _NoopUpsertCur:
+            def __init__(self) -> None:
+                self.rowcount = 0
+
+            def __enter__(self) -> "_NoopUpsertCur":
+                return self
+
+            def __exit__(self, *a: Any) -> None:
+                pass
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                upsert_sqls.append((sql, params))
+                self.rowcount = 0 if "INSERT INTO sessions" in sql else 1
+
+        class _NoopUpsertConn:
+            def cursor(self) -> _NoopUpsertCur:
+                return _NoopUpsertCur()
+
+        ps_up = PostgresTraceStore.__new__(PostgresTraceStore)
+        ps_up._Jsonb = lambda x: x
+        s_noop = NormalizedSession(
+            id="claude-code:noop-1",
+            agent="claude-code",
+            raw_session_id="noop-1",
+            source_key="/tmp/noop.jsonl",
+            project="demo",
+            cwd="/workspace",
+            title="Test",
+            primary_model="claude-opus-4-6",
+            message_count=2,
+            user_turn_count=1,
+            assistant_turn_count=1,
+            messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+        )
+        up_cnt = ps_up._upsert_source_and_sessions_on_conn(
+            _NoopUpsertConn(),
+            source_key="/tmp/noop.jsonl",
+            agent="claude-code",
+            mtime_ns=999,
+            size_bytes=500,
+            sessions=[s_noop],
+        )
+        self.assertEqual(up_cnt, 0)
+        sess_ins_sql = next(sql for sql, _ in upsert_sqls if "INSERT INTO sessions" in sql)
+        self.assertIn("ON CONFLICT (id) DO UPDATE SET", sess_ins_sql)
+        self.assertIn("WHERE (", sess_ins_sql)
+        src_ins_params = next(p for sql, p in upsert_sqls if "INSERT INTO ingest_sources" in sql)
+        self.assertEqual(src_ins_params[4], 1)  # parsed_session_count preserved
+
+        # 3. Stats cache persists across >5s when wm_sig matches, and get_session_slice uses SET LOCAL work_mem
+        stats_queries: list[str] = []
+
+        class _StatsCur:
+            def __init__(self, one: Any = None, many: Any = None):
+                self._one = one
+                self._many = many if many is not None else []
+
+            def fetchone(self) -> Any:
+                return self._one
+
+            def fetchall(self) -> Any:
+                return self._many
+
+        class _StatsConn:
+            def __enter__(self) -> "_StatsConn":
+                return self
+
+            def __exit__(self, *a: Any) -> None:
+                pass
+
+            def execute(self, sql: str, params: Any = None) -> _StatsCur:
+                stats_queries.append(sql)
+                if "wm_cnt" in sql:
+                    return _StatsCur(one={"wm_cnt": 10, "wm_ing": "t1", "wm_upd": "t1", "wm_jud": "t1", "wm_llm": 9, "wm_app": 1, "wm_quar": 0, "wm_del": 0, "wm_sc": 40, "wm_tok": 1000, "wm_tags": 20})
+                if "total_sessions" in sql:
+                    return _StatsCur(one={"total_sessions": 10})
+                if "scan_interval_sec" in sql:
+                    return _StatsCur(one={"value": 3600})
+                if "llm_config" in sql:
+                    return _StatsCur(one={"value": {"enabled": True, "model": "GLM-5.3"}})
+                if "COUNT(*) AS c" in sql:
+                    return _StatsCur(one={"c": 0})
+                if "worker_heartbeats" in sql:
+                    return _StatsCur(one={"mode": "idle", "active_items": []})
+                return _StatsCur(many=[])
+
+        import threading
+        ps_st = PostgresTraceStore.__new__(PostgresTraceStore)
+        ps_st._stats_cache_lock = threading.Lock()
+        ps_st._stats_cache = {"sig": None, "fetched_at": 0.0, "rollups": None}
+        ps_st.connect = lambda autocommit=False, direct=False: _StatsConn()  # type: ignore[method-assign]
+        ps_st.get_dashboard_stats()
+        first_n = len(stats_queries)
+        # Simulate 12 seconds elapsed (previously expired at 5s)
+        ps_st._stats_cache["fetched_at"] = _time.monotonic() - 12.0
+        stats_queries.clear()
+        ps_st.get_dashboard_stats()
+        self.assertLess(len(stats_queries), first_n)
+        self.assertFalse(any("total_sessions" in q for q in stats_queries))
+        # Explicit invalidation forces recompute
+        ps_st._invalidate_stats_cache()
+        stats_queries.clear()
+        ps_st.get_dashboard_stats()
+        self.assertTrue(any("total_sessions" in q for q in stats_queries))
+
+        # get_session_slice uses SET LOCAL work_mem and single TOAST read
+        slice_sqls: list[str] = []
+
+        class _SliceConn:
+            def __enter__(self) -> "_SliceConn":
+                return self
+
+            def __exit__(self, *a: Any) -> None:
+                pass
+
+            def execute(self, sql: str, params: Any = None) -> _StatsCur:
+                slice_sqls.append(sql)
+                if "SET LOCAL work_mem" in sql:
+                    return _StatsCur()
+                if "sliced_messages" in sql:
+                    return _StatsCur(one={"total_msgs": 5000, "sliced_messages": [{"role": "user", "content": "hi"}]})
+                return _StatsCur(one={"id": "codex:mega", "message_count": 5000})
+
+            def commit(self) -> None:
+                pass
+
+        ps_sl = PostgresTraceStore.__new__(PostgresTraceStore)
+        ps_sl.connect = lambda autocommit=False, direct=False: _SliceConn()  # type: ignore[method-assign]
+        sl_out = ps_sl.get_session_slice("codex:mega", turn_offset=0, turn_limit=240, auto_slice_over=1200)
+        self.assertIsNotNone(sl_out)
+        assert sl_out is not None
+        self.assertTrue(sl_out["messages_sliced"])
+        self.assertEqual(sl_out["messages_total"], 5000)
+        self.assertTrue(any("SET LOCAL work_mem = '96MB'" in q for q in slice_sqls))
+        self.assertNotIn("jsonb_array_length", slice_sqls[0])
+
+        # 4. Active-session settle cooldown SQL & worker wiring
+        settle_sqls: list[tuple[str, Any]] = []
+
+        class _SettleConn:
+            def __enter__(self) -> "_SettleConn":
+                return self
+
+            def __exit__(self, *a: Any) -> None:
+                pass
+
+            def execute(self, sql: str, params: Any = None) -> _StatsCur:
+                settle_sqls.append((sql, params))
+                return _StatsCur(many=[])
+
+        ps_set = PostgresTraceStore.__new__(PostgresTraceStore)
+        ps_set.connect = lambda autocommit=False, direct=False: _SettleConn()  # type: ignore[method-assign]
+        ps_set.fetch_unjudged_sessions(limit=10, settle_sec=600)
+        self.assertIn("INTERVAL '1 second'", settle_sqls[0][0])
+        self.assertIn(600, settle_sqls[0][1])
+
+        seen_settle: list[int] = []
+
+        class _SettleMockStore:
+            def get_llm_config(self, mask_secret: bool = False) -> dict:
+                return {"enabled": True, "base_url": "http://127.0.0.1:4000/v1", "model": "GLM-5.3"}
+
+            def get_scan_interval(self, fallback: int = 3600) -> int:
+                return fallback
+
+            def fetch_unjudged_sessions(self, *, limit: int = 25, target_model: str = "", rejudge_outdated: bool = False, include_subagents: bool = False, include_messages: bool = True, settle_sec: int = 0) -> list:
+                seen_settle.append(settle_sec)
+                return []
+
+            def update_heartbeat(self, **kwargs: Any) -> None:
+                pass
+
+        run_llm_judge_batch(_SettleMockStore(), force_run=False, run_backup=False)
+        run_llm_judge_batch(_SettleMockStore(), force_run=True, run_backup=False)
+        self.assertEqual(seen_settle, [600, 0])
+
+        # 5. Dockerfile sets MALLOC_ARENA_MAX=2
+        dockerfile_txt = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("MALLOC_ARENA_MAX=2", dockerfile_txt)
+
+        # 6. Fast BPE estimator exact parity + smart_truncate important lines + dashboard poll sig dedup
+        for sample in [
+            "def foo(x: int) -> dict:\n    return {'a': 12345, 'b': 'hello world'}\n",
+            "UTF-8 café 🚀 42 + 99 = 141 [ok]",
+            "",
+        ]:
+            ref = 0 if not sample else int(
+                len(sample) / 4.0
+                + sum(sample.count(ch) for ch in _BPE_PUNCT_CHARS) * 0.44
+                + sum(sample.count(ch) for ch in _BPE_DIGIT_CHARS) * 0.78
+                + (len(sample.encode("utf-8", errors="ignore")) - len(sample)) * 0.55
+            ) + 1
+            self.assertEqual(estimate_text_bpe_tokens(sample), ref)
+
+        big_out = ("ok line\n" * 400) + "Traceback (most recent call last):\n  File \"app.py\", line 12\nError: boom\n" + ("tail line\n" * 400)
+        trunc = smart_truncate(big_out, 1200)
+        self.assertIn("Traceback (most recent call last):", trunc)
+        self.assertIn("Error: boom", trunc)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            js_poll = r"""
+            const fs = require('fs'), vm = require('vm');
+            const html = fs.readFileSync('src/dashboard.html', 'utf8');
+            const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+            const els = {};
+            const mkEl = (id) => ({ id, innerHTML:'', textContent:'', value:'', checked:true, classList:{add(){},remove(){},toggle(){},contains:()=>false}, style:{}, addEventListener(){}, options:[], add(){}, querySelectorAll:()=>[] });
+            const sb = {
+              console, setTimeout: () => 1, clearTimeout: () => {}, encodeURIComponent, decodeURIComponent, URLSearchParams,
+              Option: function(){}, navigator: {}, localStorage: { getItem: () => '', setItem: () => {} },
+              window: { innerWidth: 1280, location: { protocol: 'http:', host: '127.0.0.1:8430', pathname: '/', search: '', origin: 'http://127.0.0.1:8430' }, isSecureContext: false },
+              fetch: async () => ({ ok: true, json: async () => ({}) }),
+              document: { visibilityState: 'visible', cookie: '', body: mkEl('body'), activeElement: null, addEventListener(){}, querySelectorAll:()=>[], querySelector:()=>mkEl(''), createElement:()=>mkEl(''), getElementById: id => (els[id] = els[id] || mkEl(id)) },
+            };
+            vm.createContext(sb);
+            vm.runInContext(script, sb);
+            const s1 = sb._computeStatsPollSig({ totals: { total_sessions: 10, total_sft_tokens: 500 }, worker: { mode: 'idle' }, worker_queue: { pending_total: 0, active_items: [] } });
+            const s2 = sb._computeStatsPollSig({ totals: { total_sessions: 10, total_sft_tokens: 500 }, worker: { mode: 'idle' }, worker_queue: { pending_total: 0, active_items: [] } });
+            const s3 = sb._computeStatsPollSig({ totals: { total_sessions: 11, total_sft_tokens: 550 }, worker: { mode: 'idle' }, worker_queue: { pending_total: 0, active_items: [] } });
+            if (s1 !== s2 || s1 === s3) throw new Error('Unexpected poll sig comparison');
+            """
+            proc_p = subprocess.run([node_bin, "-e", js_poll], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc_p.returncode, 0, msg=proc_p.stderr or proc_p.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

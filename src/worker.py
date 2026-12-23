@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import gc
+import inspect
 import logging
 import os
 import select
@@ -135,7 +136,7 @@ def maybe_run_archive_backup(
     eff_min_age = (
         int(min_age_sec)
         if min_age_sec is not None
-        else max(0, int(os.environ.get("BACKUP_MIN_INTERVAL_SEC", "3600")))
+        else max(0, int(os.environ.get("BACKUP_MIN_INTERVAL_SEC", "14400")))
     )
     file_exists = os.path.isfile(bpath)
     if not force:
@@ -170,6 +171,7 @@ def run_scan_cycle(
     roots: Optional[Dict[str, str]] = None,
     force: bool = False,
     concurrency: int = 3,
+    run_backup: bool = True,
 ) -> Dict[str, int]:
     """Run one complete incremental scan & tombstone sweep across all configured agents."""
     t0 = time.monotonic()
@@ -374,10 +376,11 @@ def run_scan_cycle(
         total_files_rescued,
         total_files_skipped,
     )
-    maybe_run_archive_backup(
-        store,
-        dirty=(total_sessions_upserted > 0 or total_files_rescued > 0),
-    )
+    if run_backup:
+        maybe_run_archive_backup(
+            store,
+            dirty=(total_sessions_upserted > 0 or total_files_rescued > 0),
+        )
     _release_idle_memory()
     return {
         "files_ingested": total_files_ingested,
@@ -389,7 +392,22 @@ def run_scan_cycle(
     }
 
 
-def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool = False) -> Dict[str, int]:
+def _supports_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kw in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def run_llm_judge_batch(
+    store: Any,
+    force_run: bool = False,
+    drain_backlog: bool = False,
+    run_backup: bool = True,
+) -> Dict[str, int]:
     """Run configured local LLM Quality Judge + Semantic PII Auditor in parallel streams.
     When `drain_backlog=True`, continues draining batches until all queued sessions are evaluated."""
     if not hasattr(store, "get_llm_config"):
@@ -419,7 +437,9 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
     attempted_ids: Set[str] = set()
     max_rounds = 40 if drain_backlog else 1
 
-    can_lazy_load_msgs = hasattr(store, "get_session_messages")
+    can_lazy_load_msgs = hasattr(store, "get_session_messages") and _supports_kwarg(store.fetch_unjudged_sessions, "include_messages")
+    settle_sec = 0 if force_run else max(0, int(os.environ.get("JUDGE_SETTLE_SEC", "600")))
+    supports_settle = _supports_kwarg(store.fetch_unjudged_sessions, "settle_sec")
     for _round in range(max_rounds):
         fetch_kwargs: Dict[str, Any] = {
             "limit": batch_limit,
@@ -429,6 +449,8 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
         }
         if can_lazy_load_msgs:
             fetch_kwargs["include_messages"] = False
+        if supports_settle and settle_sec > 0:
+            fetch_kwargs["settle_sec"] = settle_sec
         pending = [
             r for r in store.fetch_unjudged_sessions(**fetch_kwargs)
             if r["id"] not in attempted_ids
@@ -446,12 +468,19 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
                 )
                 return {"scored": 0, "failed": 0, "unreachable": 1}
 
+        count_kwargs: Dict[str, Any] = {
+            "target_model": target_model,
+            "rejudge_outdated": rejudge_outdated,
+            "include_subagents": include_subagents,
+        }
+        if (
+            hasattr(store, "count_pending_llm_sessions")
+            and settle_sec > 0
+            and _supports_kwarg(store.count_pending_llm_sessions, "settle_sec")
+        ):
+            count_kwargs["settle_sec"] = settle_sec
         total_remaining = (
-            store.count_pending_llm_sessions(
-                target_model=target_model,
-                rejudge_outdated=rejudge_outdated,
-                include_subagents=include_subagents,
-            )
+            store.count_pending_llm_sessions(**count_kwargs)
             if hasattr(store, "count_pending_llm_sessions")
             else len(pending)
         )
@@ -630,7 +659,7 @@ def run_llm_judge_batch(store: Any, force_run: bool = False, drain_backlog: bool
     store.update_heartbeat(scan_interval_sec=interval_sec, mode="idle", current_agent=None)
     if total_scored > 0 or total_failed > 0:
         log.info("LLM judge batch complete: scored=%d failed=%d", total_scored, total_failed)
-    if total_scored > 0:
+    if run_backup and total_scored > 0:
         maybe_run_archive_backup(store, dirty=True)
     _release_idle_memory()
     return {"scored": total_scored, "failed": total_failed}
@@ -648,7 +677,12 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
 
     cfg = store.get_llm_config(mask_secret=False) if hasattr(store, "get_llm_config") else {}
     interval_sec = store.get_scan_interval(int(os.environ.get("SCAN_INTERVAL_SEC", "3600")))
-    rows = store.fetch_quarantined_sessions(limit=500)
+    can_lazy_scrub = hasattr(store, "get_session_messages") and _supports_kwarg(store.fetch_quarantined_sessions, "include_messages")
+    rows = (
+        store.fetch_quarantined_sessions(limit=500, include_messages=False)
+        if can_lazy_scrub
+        else store.fetch_quarantined_sessions(limit=500)
+    )
     if not rows:
         return {"promoted": 0, "kept_quarantined": 0}
 
@@ -713,7 +747,7 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
                     "title": base_title,
                     "base_title": base_title,
                     "primary_model": r.get("primary_model") or "",
-                    "message_count": len(r.get("messages") or []),
+                    "message_count": int(r.get("message_count") or len(r.get("messages") or [])),
                     "phase": "auto_scrub",
                     "chunk_done": 0,
                     "chunk_total": 0,
@@ -752,8 +786,13 @@ def run_auto_scrub_quarantined(store: Any) -> Dict[str, int]:
                 )
 
             try:
+                row_msgs = (
+                    r["messages"]
+                    if "messages" in r and r["messages"] is not None
+                    else (store.get_session_messages(sid_local) if can_lazy_scrub else [])
+                )
                 return client.judge_messages(
-                    r["messages"],
+                    row_msgs,
                     int(r.get("tool_error_count") or 0),
                     chunk_workers=scrub_chunk_workers,
                     progress_cb=_on_scrub_chunk,
@@ -858,13 +897,19 @@ def run_tech_tag_verification(store: Any, force_all: bool = False) -> Dict[str, 
 
     tv_lock = threading.Lock()
     tv_active: Dict[str, Dict[str, Any]] = {}
+    can_lazy_tv = hasattr(store, "get_session_messages") and _supports_kwarg(
+        store.fetch_unverified_tech_tag_sessions, "include_messages"
+    )
 
     for _round in range(40):
+        tv_kwargs: Dict[str, Any] = {
+            "limit": 60,
+            "include_subagents": include_subagents,
+        }
+        if can_lazy_tv:
+            tv_kwargs["include_messages"] = False
         batch = [
-            r for r in store.fetch_unverified_tech_tag_sessions(
-                limit=60,
-                include_subagents=include_subagents,
-            )
+            r for r in store.fetch_unverified_tech_tag_sessions(**tv_kwargs)
             if r["id"] not in attempted
         ]
         if not batch:
@@ -881,7 +926,7 @@ def run_tech_tag_verification(store: Any, force_all: bool = False) -> Dict[str, 
                     "title": f"[Tech Verify] {base_title}",
                     "base_title": base_title,
                     "primary_model": r.get("primary_model") or "",
-                    "message_count": len(r.get("messages") or []),
+                    "message_count": int(r.get("message_count") or len(r.get("messages") or [])),
                     "phase": "tech_verify",
                     "chunk_done": 0,
                     "chunk_total": 0,
@@ -894,8 +939,13 @@ def run_tech_tag_verification(store: Any, force_all: bool = False) -> Dict[str, 
                 active_items=snap,
             )
             try:
+                row_msgs = (
+                    r["messages"]
+                    if "messages" in r and r["messages"] is not None
+                    else (store.get_session_messages(sid_local) if can_lazy_tv else [])
+                )
                 return client.verify_tech_stacks(
-                    r.get("messages") or [],
+                    row_msgs,
                     project=str(r.get("project") or ""),
                     cwd=str(r.get("cwd") or ""),
                     title=str(r.get("title") or ""),
@@ -939,6 +989,7 @@ def run_tech_tag_verification(store: Any, force_all: bool = False) -> Dict[str, 
 
     store.update_heartbeat(scan_interval_sec=interval_sec, mode="idle", current_agent=None)
     log.info("LLM tech-stack verification complete: verified=%d failed=%d", verified_total, failed_total)
+    _release_idle_memory()
     return {"verified": verified_total, "failed": failed_total}
 
 
@@ -970,11 +1021,20 @@ def run_daemon(store: PostgresTraceStore, concurrency: int = 3) -> int:
     try:
         while not stop_requested:
             try:
-                run_scan_cycle(store, force=force_next, concurrency=concurrency)
+                scan_res = run_scan_cycle(store, force=force_next, concurrency=concurrency, run_backup=False)
                 force_next = False
-                run_llm_judge_batch(store, force_run=False)
+                judge_res = run_llm_judge_batch(store, force_run=False, run_backup=False)
+                tv_res: Dict[str, int] = {"verified": 0}
                 if hasattr(store, "get_llm_config") and store.get_llm_config(mask_secret=False).get("enabled"):
-                    run_tech_tag_verification(store, force_all=False)
+                    tv_res = run_tech_tag_verification(store, force_all=False)
+                cycle_dirty = bool(
+                    scan_res.get("sessions_upserted", 0) > 0
+                    or scan_res.get("files_rescued", 0) > 0
+                    or judge_res.get("scored", 0) > 0
+                    or tv_res.get("verified", 0) > 0
+                    or is_archive_backup_dirty()
+                )
+                maybe_run_archive_backup(store, dirty=cycle_dirty)
             except Exception as exc:
                 log.exception("scan/judge cycle failed: %s", exc)
                 store.update_heartbeat(mode="idle", last_error=str(exc)[:400])

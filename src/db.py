@@ -1350,6 +1350,15 @@ class PostgresTraceStore:
         self._stats_cache_lock = threading.Lock()
         self._stats_cache: Dict[str, Any] = {"sig": None, "fetched_at": 0.0, "rollups": None}
 
+    def _invalidate_stats_cache(self) -> None:
+        cache_lock = getattr(self, "_stats_cache_lock", None)
+        cache_dict = getattr(self, "_stats_cache", None)
+        if cache_lock is not None and cache_dict is not None:
+            with cache_lock:
+                cache_dict["sig"] = None
+                cache_dict["fetched_at"] = 0.0
+                cache_dict["rollups"] = None
+
     def _get_pool(self) -> Any:
         if self._ConnectionPool is None:
             return None
@@ -1412,6 +1421,8 @@ class PostgresTraceStore:
     def init_schema(self, default_interval_sec: int = 3600) -> None:
         with self.connect() as conn:
             with conn.cursor() as cur:
+                # Serialize concurrent container startups (worker + web) so ALTER TABLE DDL never deadlocks
+                cur.execute("SELECT pg_advisory_xact_lock(8430002)")
                 cur.execute(SCHEMA_SQL)
                 cur.execute(
                     """
@@ -2073,6 +2084,37 @@ class PostgresTraceStore:
                                 estimated_sft_tokens = CASE WHEN (EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.estimated_sft_tokens ELSE sessions.estimated_sft_tokens END,
                                 estimated_cost_usd = CASE WHEN (sessions.estimated_cost_usd IS NULL OR EXCLUDED.estimated_cost_usd > COALESCE(sessions.estimated_cost_usd, 0) OR EXCLUDED.cache_read_tokens > sessions.cache_read_tokens OR EXCLUDED.input_tokens > sessions.input_tokens OR EXCLUDED.output_tokens > sessions.output_tokens OR (sessions.primary_model = 'unknown' AND EXCLUDED.primary_model <> 'unknown') OR EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.estimated_cost_usd ELSE sessions.estimated_cost_usd END,
                                 cache_savings_usd = CASE WHEN (sessions.cache_savings_usd IS NULL OR EXCLUDED.cache_savings_usd > COALESCE(sessions.cache_savings_usd, 0) OR EXCLUDED.cache_read_tokens > sessions.cache_read_tokens OR EXCLUDED.input_tokens > sessions.input_tokens OR EXCLUDED.output_tokens > sessions.output_tokens OR (sessions.primary_model = 'unknown' AND EXCLUDED.primary_model <> 'unknown') OR EXCLUDED.message_count > sessions.message_count OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)) THEN EXCLUDED.cache_savings_usd ELSE sessions.cache_savings_usd END
+                            WHERE (
+                                sessions.source_deleted = TRUE
+                                OR (sessions.source_key IS NULL AND EXCLUDED.source_key IS NOT NULL)
+                                OR EXCLUDED.message_count > sessions.message_count
+                                OR (EXCLUDED.message_count = sessions.message_count AND EXCLUDED.estimated_sft_tokens > sessions.estimated_sft_tokens + 32)
+                                OR (EXCLUDED.privacy_quarantine AND NOT sessions.privacy_quarantine AND (
+                                    COALESCE((EXCLUDED.metadata->'privacy'->>'financial_records_detected')::boolean, FALSE)
+                                    OR COALESCE((EXCLUDED.metadata->'privacy'->>'personal_mail_detected')::boolean, FALSE)
+                                ))
+                                OR (sessions.parent_session_id IS NULL AND EXCLUDED.parent_session_id IS NOT NULL)
+                                OR (NOT sessions.is_subagent AND EXCLUDED.is_subagent)
+                                OR (sessions.project = '' AND EXCLUDED.project <> '')
+                                OR (sessions.cwd = '' AND EXCLUDED.cwd <> '')
+                                OR (sessions.title = '' AND EXCLUDED.title <> '')
+                                OR (sessions.primary_model = 'unknown' AND EXCLUDED.primary_model <> 'unknown')
+                                OR (sessions.models_used = '[]'::jsonb AND EXCLUDED.models_used <> '[]'::jsonb)
+                                OR sessions.tech_tags IS NULL
+                                OR sessions.signals IS NULL
+                                OR (NOT sessions.has_thinking AND EXCLUDED.has_thinking)
+                                OR (NOT sessions.has_verification AND EXCLUDED.has_verification)
+                                OR EXCLUDED.input_tokens > sessions.input_tokens
+                                OR EXCLUDED.output_tokens > sessions.output_tokens
+                                OR EXCLUDED.cache_read_tokens > sessions.cache_read_tokens
+                                OR EXCLUDED.cache_write_tokens > sessions.cache_write_tokens
+                                OR sessions.estimated_cost_usd IS NULL
+                                OR EXCLUDED.estimated_cost_usd > COALESCE(sessions.estimated_cost_usd, 0)
+                                OR sessions.cache_savings_usd IS NULL
+                                OR EXCLUDED.cache_savings_usd > COALESCE(sessions.cache_savings_usd, 0)
+                                OR (sessions.judge ? 'pii_replacements')
+                                OR (EXCLUDED.updated_at IS NOT NULL AND (sessions.updated_at IS NULL OR EXCLUDED.updated_at > sessions.updated_at))
+                            )
                             """,
                             {
                                 "id": s.id,
@@ -2125,14 +2167,17 @@ class PostgresTraceStore:
                                 "metadata": Jsonb(s.metadata),
                             },
                         )
+                        row_changed = getattr(cur, "rowcount", 1)
                         cur.execute(f"RELEASE SAVEPOINT {sp_name}")
-                        upserted += 1
+                        if row_changed is None or row_changed > 0:
+                            upserted += 1
                     except Exception as sess_exc:
                         cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
                         cur.execute(f"RELEASE SAVEPOINT {sp_name}")
                         if not first_err:
                             first_err = f"{s.id}: {str(sess_exc)[:300]}"
 
+                parsed_session_count = len(sessions)
                 cur.execute(
                     """
                     INSERT INTO ingest_sources (
@@ -2156,11 +2201,13 @@ class PostgresTraceStore:
                         agent,
                         int(mtime_ns),
                         int(size_bytes),
-                        upserted,
-                        "error" if (first_err and upserted == 0) else "active",
+                        parsed_session_count,
+                        "error" if (first_err and parsed_session_count == 0) else "active",
                         first_err,
                     ),
                 )
+        if upserted > 0:
+            self._invalidate_stats_cache()
         return upserted
 
     def mark_missing_sources_deleted(self, agent: str, seen_keys: Set[str]) -> int:
@@ -2611,7 +2658,8 @@ class PostgresTraceStore:
         auto_slice_over: int = 0,
     ) -> Optional[Dict[str, Any]]:
         """Fetch session metadata and (when oversized or explicitly requested) slice `messages`
-        directly inside PostgreSQL so mega-sessions (7,000+ turns / 30+ MB JSON) open in <30 ms."""
+        directly inside PostgreSQL in a single TOAST read with elevated `SET LOCAL work_mem` so
+        mega-sessions (7,000+ turns / 30+ MB JSON) open with zero temp-disk spills."""
         off = max(0, int(turn_offset))
         lim = max(1, int(turn_limit))
         with self.connect() as conn:
@@ -2628,8 +2676,7 @@ class PostgresTraceStore:
                        COALESCE(estimated_cost_usd, 0)::float AS estimated_cost_usd,
                        COALESCE(cache_savings_usd, 0)::float AS cache_savings_usd,
                        tools_used, tool_definitions, COALESCE(tech_tags, '[]'::jsonb) AS tech_tags,
-                       COALESCE(signals, '[]'::jsonb) AS signals, metadata,
-                       jsonb_array_length(COALESCE(messages, '[]'::jsonb)) AS _actual_msg_len
+                       COALESCE(signals, '[]'::jsonb) AS signals, metadata
                 FROM sessions
                 WHERE id = %s
                 """,
@@ -2637,29 +2684,53 @@ class PostgresTraceStore:
             ).fetchone()
             if not meta_row:
                 return None
-            total_msgs = int(meta_row.pop("_actual_msg_len", 0) or 0)
-            if auto_slice_over > 0 and total_msgs <= auto_slice_over and off == 0:
+
+            est_msgs = int(meta_row.get("message_count") or 0)
+            if auto_slice_over > 0 and est_msgs <= auto_slice_over and off == 0:
                 full_row = conn.execute("SELECT messages FROM sessions WHERE id = %s", (session_id,)).fetchone()
-                meta_row["messages"] = list((full_row or {}).get("messages") or [])
+                all_msgs = list((full_row or {}).get("messages") or [])
+                total_msgs = len(all_msgs)
+                if total_msgs <= auto_slice_over:
+                    meta_row["messages"] = all_msgs
+                    meta_row["messages_total"] = total_msgs
+                    meta_row["messages_sliced"] = False
+                    return meta_row
+                sl = all_msgs[:lim]
+                meta_row["messages"] = sl
                 meta_row["messages_total"] = total_msgs
-                meta_row["messages_sliced"] = False
+                meta_row["messages_offset"] = 0
+                meta_row["messages_limit"] = lim
+                meta_row["messages_sliced"] = len(sl) < total_msgs
                 return meta_row
 
+            # Elevate work_mem locally for this single slice query so large jsonb_array_elements
+            # tuplestores stay in RAM instead of spilling 30+ MB to temp disk.
+            try:
+                conn.execute("SET LOCAL work_mem = '96MB'")
+            except Exception:
+                pass
             sl_row = conn.execute(
                 """
-                SELECT COALESCE(
-                    (
-                        SELECT jsonb_agg(elem ORDER BY ord)
-                        FROM jsonb_array_elements(COALESCE(messages, '[]'::jsonb)) WITH ORDINALITY AS t(elem, ord)
-                        WHERE ord > %s AND ord <= %s
-                    ),
-                    '[]'::jsonb
-                ) AS sliced_messages
+                SELECT
+                    jsonb_array_length(COALESCE(messages, '[]'::jsonb)) AS total_msgs,
+                    COALESCE(
+                        (
+                            SELECT jsonb_agg(elem ORDER BY ord)
+                            FROM jsonb_array_elements(COALESCE(messages, '[]'::jsonb)) WITH ORDINALITY AS t(elem, ord)
+                            WHERE ord > %s AND ord <= %s
+                        ),
+                        '[]'::jsonb
+                    ) AS sliced_messages
                 FROM sessions
                 WHERE id = %s
                 """,
                 (off, off + lim, session_id),
             ).fetchone()
+            try:
+                conn.commit()
+            except Exception:
+                pass
+            total_msgs = int((sl_row or {}).get("total_msgs") or est_msgs)
             meta_row["messages"] = list((sl_row or {}).get("sliced_messages") or [])
             meta_row["messages_total"] = total_msgs
             meta_row["messages_offset"] = off
@@ -2714,6 +2785,8 @@ class PostgresTraceStore:
                 (bool(approved), session_id),
             )
             conn.commit()
+            if cur.rowcount > 0:
+                self._invalidate_stats_cache()
             return cur.rowcount > 0
 
     def update_session_tech_tags(
@@ -2770,6 +2843,7 @@ class PostgresTraceStore:
                 (self._Jsonb(updated_tags), self._Jsonb(meta), session_id),
             )
             conn.commit()
+            self._invalidate_stats_cache()
             return {
                 "id": session_id,
                 "tech_tags": updated_tags,
@@ -2810,6 +2884,7 @@ class PostgresTraceStore:
         *,
         limit: int = 50,
         include_subagents: bool = True,
+        include_messages: bool = True,
     ) -> List[Dict[str, Any]]:
         clauses = [
             "COALESCE((metadata->>'tech_tags_verified_version')::int, 0) < %s",
@@ -2820,14 +2895,15 @@ class PostgresTraceStore:
         if not include_subagents:
             clauses.append("is_subagent = FALSE")
         params.append(int(limit))
+        msg_col = ", messages" if include_messages else ""
         with self.connect() as conn:
             return conn.execute(
                 f"""
-                SELECT id, agent, primary_model, project, cwd, title, task_type,
+                SELECT id, agent, primary_model, project, cwd, title, task_type, message_count,
                        COALESCE(judge->>'topic', '') AS topic,
                        COALESCE(judge->>'reason', '') AS judge_reason,
-                       COALESCE(tech_tags, '[]'::jsonb) AS tech_tags,
-                       messages, metadata
+                       COALESCE(tech_tags, '[]'::jsonb) AS tech_tags{msg_col},
+                       metadata
                 FROM sessions
                 WHERE {' AND '.join(clauses)}
                 ORDER BY (privacy_quarantine = FALSE) DESC,
@@ -2933,6 +3009,7 @@ class PostgresTraceStore:
         rejudge_outdated: bool = False,
         include_subagents: bool = False,
         include_messages: bool = True,
+        settle_sec: int = 0,
     ) -> List[Dict[str, Any]]:
         clauses = [
             "(COALESCE(judged_by_model, '') = 'pending_single_rejudge' OR (COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE AND COALESCE(judged_by_model, '') <> 'skipped_by_user'))"
@@ -2947,6 +3024,12 @@ class PostgresTraceStore:
             params.append(target_model)
         else:
             clauses.append("(llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan'))")
+        if int(settle_sec or 0) > 0:
+            clauses.append(
+                "(COALESCE(judged_by_model, '') IN ('pending_single_rejudge', 'pending_privacy_rescan') "
+                "OR COALESCE(updated_at, started_at, ingested_at) <= NOW() - (%s * INTERVAL '1 second'))"
+            )
+            params.append(int(settle_sec))
         params.append(int(limit))
         where_sql = " AND ".join(clauses)
         msg_col = ", messages" if include_messages else ""
@@ -2987,7 +3070,14 @@ class PostgresTraceStore:
             conn.commit()
             return queued
 
-    def count_pending_llm_sessions(self, *, target_model: str = "", rejudge_outdated: bool = False, include_subagents: bool = False) -> int:
+    def count_pending_llm_sessions(
+        self,
+        *,
+        target_model: str = "",
+        rejudge_outdated: bool = False,
+        include_subagents: bool = False,
+        settle_sec: int = 0,
+    ) -> int:
         clauses = [
             "(COALESCE(judged_by_model, '') = 'pending_single_rejudge' OR (COALESCE((metadata->>'judge_skipped')::boolean, FALSE) = FALSE AND COALESCE(judged_by_model, '') <> 'skipped_by_user'))"
         ]
@@ -3001,6 +3091,12 @@ class PostgresTraceStore:
             params.append(target_model)
         else:
             clauses.append("(llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan'))")
+        if int(settle_sec or 0) > 0:
+            clauses.append(
+                "(COALESCE(judged_by_model, '') IN ('pending_single_rejudge', 'pending_privacy_rescan') "
+                "OR COALESCE(updated_at, started_at, ingested_at) <= NOW() - (%s * INTERVAL '1 second'))"
+            )
+            params.append(int(settle_sec))
         with self.connect() as conn:
             r = conn.execute(f"SELECT COUNT(*) AS c FROM sessions WHERE {' AND '.join(clauses)}", params).fetchone()
             return int((r or {}).get("c") or 0)
@@ -3165,13 +3261,14 @@ class PostgresTraceStore:
             "queued_for_llm": queued_llm,
         }
 
-    def fetch_quarantined_sessions(self, limit: int = 500) -> List[Dict[str, Any]]:
+    def fetch_quarantined_sessions(self, limit: int = 500, *, include_messages: bool = True) -> List[Dict[str, Any]]:
+        msg_col = ", messages" if include_messages else ""
         with self.connect() as conn:
             return conn.execute(
-                """
-                SELECT id, agent, primary_model, project, title, assistant_turn_count,
-                       tool_error_count, llm_score, task_type, llm_pii_clean, llm_pii_findings,
-                       messages, metadata
+                f"""
+                SELECT id, agent, primary_model, project, title, message_count, assistant_turn_count,
+                       tool_error_count, llm_score, task_type, llm_pii_clean, llm_pii_findings{msg_col},
+                       metadata
                 FROM sessions
                 WHERE privacy_quarantine = TRUE AND privacy_approved = FALSE
                 ORDER BY effective_score DESC, COALESCE(started_at, ingested_at) DESC
@@ -3192,6 +3289,7 @@ class PostgresTraceStore:
                 (session_id,),
             )
             conn.commit()
+            self._invalidate_stats_cache()
 
     def queue_single_session_rejudge(self, session_id: str) -> bool:
         """Queue ONE specific session at Priority #1 for uncapped 2-pass Local LLM quality + chunked PII evaluation."""
@@ -3518,6 +3616,7 @@ class PostgresTraceStore:
                     ),
                 )
             conn.commit()
+            self._invalidate_stats_cache()
             return not new_quarantine
 
     def record_export_run(
@@ -3574,17 +3673,22 @@ class PostgresTraceStore:
     def get_dashboard_stats(self) -> Dict[str, Any]:
         cache_lock = getattr(self, "_stats_cache_lock", None)
         cache_dict = getattr(self, "_stats_cache", None)
+        cache_ttl_sec = max(10.0, float(os.environ.get("STATS_CACHE_TTL_SEC", "300")))
         with self.connect() as conn:
             wm = conn.execute(
                 """
                 SELECT
                     COUNT(*) AS wm_cnt,
                     MAX(ingested_at) AS wm_ing,
+                    MAX(updated_at) AS wm_upd,
                     MAX(judged_at) AS wm_jud,
+                    COUNT(*) FILTER (WHERE llm_score IS NOT NULL) AS wm_llm,
                     COUNT(*) FILTER (WHERE privacy_approved) AS wm_app,
                     COUNT(*) FILTER (WHERE privacy_quarantine) AS wm_quar,
                     COUNT(*) FILTER (WHERE source_deleted) AS wm_del,
-                    COALESCE(SUM(estimated_sft_tokens), 0) AS wm_tok
+                    COALESCE(SUM(effective_score), 0) AS wm_sc,
+                    COALESCE(SUM(estimated_sft_tokens), 0) AS wm_tok,
+                    COALESCE(SUM(jsonb_array_length(COALESCE(tech_tags, '[]'::jsonb))), 0) AS wm_tags
                 FROM sessions
                 """
             ).fetchone()
@@ -3592,11 +3696,15 @@ class PostgresTraceStore:
                 (
                     wm.get("wm_cnt"),
                     wm.get("wm_ing"),
+                    wm.get("wm_upd"),
                     wm.get("wm_jud"),
+                    wm.get("wm_llm"),
                     wm.get("wm_app"),
                     wm.get("wm_quar"),
                     wm.get("wm_del"),
+                    wm.get("wm_sc"),
                     wm.get("wm_tok"),
+                    wm.get("wm_tags"),
                 )
                 if isinstance(wm, dict) and "wm_cnt" in wm
                 else None
@@ -3609,7 +3717,7 @@ class PostgresTraceStore:
                     if (
                         cache_dict.get("rollups") is not None
                         and cache_dict.get("sig") == wm_sig
-                        and (now_mono - float(cache_dict.get("fetched_at") or 0.0)) < 5.0
+                        and (now_mono - float(cache_dict.get("fetched_at") or 0.0)) < cache_ttl_sec
                     ):
                         rollups = cache_dict["rollups"]
 
@@ -4098,7 +4206,8 @@ class PostgresTraceStore:
             if keep_daily is not None
             else max(0, int(os.environ.get("BACKUP_KEEP_DAILY", "3")))
         )
-        comp_level = max(1, min(9, int(os.environ.get("BACKUP_GZIP_LEVEL", "5"))))
+        comp_level = max(1, min(9, int(os.environ.get("BACKUP_GZIP_LEVEL", "3"))))
+        cursor_itersize = max(1, int(os.environ.get("BACKUP_CURSOR_ITERSIZE", "8")))
 
         with self.connect() as conn:
             total_row = conn.execute("SELECT COUNT(*) AS c FROM sessions").fetchone()
@@ -4111,7 +4220,7 @@ class PostgresTraceStore:
             try:
                 with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=comp_level) as gz:
                     with conn.cursor(name="backup_stream_cursor") as cur:
-                        cur.itersize = 100
+                        cur.itersize = cursor_itersize
                         cur.execute(
                             "SELECT (to_jsonb(s) - 'effective_score')::text AS line FROM sessions s ORDER BY s.id"
                         )
