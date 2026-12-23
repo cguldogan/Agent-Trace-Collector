@@ -1232,6 +1232,9 @@ CREATE INDEX IF NOT EXISTS idx_sessions_filter
 CREATE INDEX IF NOT EXISTS idx_sessions_timeline
     ON sessions (is_subagent, COALESCE(started_at, ingested_at) DESC)
     INCLUDE (effective_score, estimated_sft_tokens, estimated_cost_usd, cache_savings_usd);
+CREATE INDEX IF NOT EXISTS idx_sessions_activity
+    ON sessions (is_subagent, COALESCE(updated_at, started_at, ingested_at) DESC)
+    INCLUDE (effective_score, estimated_sft_tokens, estimated_cost_usd, cache_savings_usd);
 CREATE INDEX IF NOT EXISTS idx_sessions_unjudged_queue
     ON sessions (is_subagent, privacy_quarantine, COALESCE(estimated_sft_tokens, 0))
     WHERE llm_score IS NULL OR judged_by_model IN ('pending_single_rejudge', 'pending_privacy_rescan');
@@ -2553,7 +2556,7 @@ class PostgresTraceStore:
                     COALESCE((metadata->>'judge_skipped')::boolean, FALSE) AS judge_skipped
                 FROM sessions
                 WHERE {where_sql}
-                ORDER BY COALESCE(started_at, ingested_at) DESC
+                ORDER BY COALESCE(updated_at, started_at, ingested_at) DESC, id DESC
                 LIMIT %s OFFSET %s
                 """,
                 [*params, eff_limit, int(offset)],

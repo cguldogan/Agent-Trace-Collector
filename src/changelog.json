@@ -1,8 +1,20 @@
 {
-  "version": "1.11.0",
+  "version": "1.11.1",
   "released_at": "2026-12-23",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "1.11.1",
+      "date": "2026-12-23",
+      "title": "Sort Sessions by Most Recent Activity (Last Active) for Multi-Day Threads",
+      "highlights": [
+        {
+          "tag": "UI",
+          "title": "Sort Sessions by Last Active Timestamp (updated_at DESC)",
+          "desc": "Changes the Explorer sessions list default sort from started_at to COALESCE(updated_at, started_at, ingested_at) DESC with a dedicated idx_sessions_activity index, and displays the Last Active timestamp (with Started hover tooltip) so continued multi-day threads from Codex Desktop, Claude Code, and other agents immediately surface at the top."
+        }
+      ]
+    },
     {
       "version": "1.11.0",
       "date": "2026-12-23",

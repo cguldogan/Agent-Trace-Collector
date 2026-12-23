@@ -2929,7 +2929,7 @@
           <thead>
             <tr>
               <th>Agent</th><th>Model</th><th>Project</th><th>Title</th>
-              <th>Msgs / Tools</th><th>Score</th><th>Privacy</th><th>Est. Tokens</th><th>Date</th><th>Action</th>
+              <th>Msgs / Tools</th><th>Score</th><th>Privacy</th><th>Est. Tokens</th><th title="Sorted by most recent activity (updated_at, falling back to started_at)">Last Active</th><th>Action</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -5313,6 +5313,12 @@ async function loadSessions(offset, opts) {
             : '') +
         `</div>`
       : '';
+    const rowUpdatedStr = (s.updated_at || '').slice(0, 16).replace('T', ' ');
+    const rowStartedStr = (s.started_at || '').slice(0, 16).replace('T', ' ');
+    const rowActivityStr = rowUpdatedStr || rowStartedStr;
+    const rowDateTip = rowUpdatedStr && rowStartedStr && rowUpdatedStr !== rowStartedStr
+      ? `Last active: ${rowUpdatedStr} • Started: ${rowStartedStr}`
+      : (rowActivityStr ? `Active: ${rowActivityStr}` : '');
     return `
     <tr class="${rowCls}" onclick="openSession('${encodeURIComponent(s.id)}')">
       <td class="sc-agent">${agentBadge(s.agent)} ${s.is_subagent ? '<span class="badge" style="color:var(--muted)">sub</span>' : ''}</td>
@@ -5323,7 +5329,7 @@ async function loadSessions(offset, opts) {
       <td class="sc-score">${scoreBadge(s.effective_score)} ${s.llm_score != null ? '<span style="font-size:10px;color:var(--purple)" title="Scored by Local LLM">LLM</span>' : '<span style="font-size:10px;color:var(--muted)" title="Scored deterministically by heuristic verifier (tests/builds, tool outcomes, anti-pattern signals)">Heur</span>'}</td>
       <td class="sc-priv">${privacyBadge(s, act)}</td>
       <td class="mono sc-tok">${fmtTokens(s.estimated_sft_tokens)}${costSubHtml}</td>
-      <td class="sc-date" style="color:var(--muted);font-size:12px">${esc((s.started_at || '').slice(0, 16).replace('T', ' '))}</td>
+      <td class="sc-date" style="color:var(--muted);font-size:12px" title="${esc(rowDateTip)}">${esc(rowActivityStr)}</td>
       <td class="sc-act" onclick="event.stopPropagation()">${actBtnHtml}</td>
     </tr>`;
   }).join('') || '<tr><td colspan="10" style="color:var(--muted)">No matching trajectories.</td></tr>';
