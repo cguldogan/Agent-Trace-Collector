@@ -1,8 +1,40 @@
 {
-  "version": "1.10.6",
-  "released_at": "2026-12-22",
+  "version": "1.11.0",
+  "released_at": "2026-12-23",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "1.11.0",
+      "date": "2026-12-23",
+      "title": "NVIDIA-NeMo Training Ecosystem Parity: 8 NeMo Exporters, Loss Masking, Compass Signals, Opt-In Token Proxy & Multimodal/NER Support",
+      "highlights": [
+        {
+          "tag": "Export",
+          "title": "8 Modern NVIDIA-NeMo Post-Training Formats & Auto-Generated YAML Config Sidecars",
+          "desc": "Adds native exporters for nemo_rl_preference (DPO/RM), nemo_gym_pivot, nemo_gym_turn_sim, ATIF-v1.7 (Harbor/Terminal-Bench), megatron_packed (.jsonl.packed), tool_eval, polar_trace, and nemo_energon — each paired with ready-to-run YAML config sidecars (NeMo-RL SFT/DPO/GRPO, NeMo Automodel, Megatron-Bridge, and NeMo Compass) downloadable from Recent Dataset Exports."
+        },
+        {
+          "tag": "SFT & RL",
+          "title": "Turn-Level Loss Masking, Reasoning History Controls & NeMo Data Hygiene",
+          "desc": "Adds message_loss_mask (optional errored-turn masking), reasoning_history_mode (all vs last_turn_only), tool_args_format (json_string vs object), portable system_prompt_mode, standardized unparseable tool args, preserved tools/datasource on GRPO/veRL, deterministic SHA-256 splits, 5-gram Jaccard near-dedup, per-session row caps, and absent-input/placeholder/flattened-tool hygiene filters."
+        },
+        {
+          "tag": "Curation",
+          "title": "Built-In Tool Schema Catalogs, NeMo Compass Signals & User-Correction Preference Mining",
+          "desc": "Ships canonical JSON Schema tool catalogs for all 7 supported coding harnesses, captures harness_version, scrubbed native_system_prompt, and per-call turn_metrics, detects invalid_tool_args, cache_busting, and user_correction signals, and mines real human-in-the-loop preference pairs alongside corrected_turn_item_range metadata."
+        },
+        {
+          "tag": "Capture",
+          "title": "Opt-In Token-First Capture Proxy, ATIF Ingest, Multimodal Sidecar & Local NER PII",
+          "desc": "Adds opt-in (default off) /proxy/v1/{chat/completions,responses,messages,models} endpoints capturing prompt/response token IDs, logprobs, and Polar prefix_merging with pre-storage privacy scrubbing, POST /api/ingest/atif, pure-Python PNG/JPEG EXIF-stripped sidecar storage (MEDIA_CAPTURE_ENABLED), and optional local GLiNER/HTTP NER PII scanning (LOCAL_NER_PII_ENABLED)."
+        },
+        {
+          "tag": "Performance",
+          "title": "Guarded Upserts, Serialized Startup DDL, Settled Judge Queue & Lower Worker Memory",
+          "desc": "Adds pg_advisory_xact_lock on schema startup, skips no-op session upserts, enforces JUDGE_SETTLE_SEC before judging active sessions, sets MALLOC_ARENA_MAX=2, raises work_mem locally for mega-session slices, and adds lazy message loading across auto-scrub and tech-verify loops."
+        }
+      ]
+    },
     {
       "version": "1.10.6",
       "date": "2026-12-22",

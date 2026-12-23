@@ -3779,8 +3779,8 @@ class CollectorTestSuite(unittest.TestCase):
 
         # 1. Verify changelog bump >= v1.10.2
         loc = load_local_changelog()
-        self.assertEqual(loc["version"], "1.10.6")
-        self.assertEqual(loc["released_at"], "2026-12-22")
+        self.assertEqual(loc["version"], "1.11.0")
+        self.assertEqual(loc["released_at"], "2026-12-23")
 
         # 2. Verify single <script> tag invariant & zero-CDN CSS/HTML markers
         dash_path = Path(__file__).resolve().parent.parent / "src" / "dashboard.html"
