@@ -4,14 +4,12 @@
 
 Whenever shipping user-facing features, fixes, or performance improvements (before committing/pushing or deploying):
 
-1. **Bump SemVer** (`minor` for new features, `patch` for fixes/perf) and keep all 5 locations in sync:
+1. **Bump SemVer** (`minor` for new features, `patch` for fixes/perf) and keep all 3 locations in sync (verified automatically by `tests/test_dashboard.mjs`):
    - `src/changelog.json` — update top-level `version` and `released_at` (`YYYY-MM-DD`), and prepend a new entry to `releases` with concise `highlights` (this powers the dashboard **What's New** modal and `GET /api/version`).
-   - `src/__init__.py` — update `__version__`.
-   - `pyproject.toml` — update `[project].version`.
+   - `rust/Cargo.toml` — update `[workspace.package].version`.
    - `docs/index.html` — update `og:title`, `.version-badge`, and footer version strings.
-   - `tests/test_collector.py` — update the `load_local_changelog()` version/date assertions (`test_v1102_drawer_tech_lens_minimap_and_line_navigation`).
 2. **Validate before pushing**:
-   - Run `python3 -m json.tool src/changelog.json >/dev/null && python3 -m unittest discover -s tests -v`.
+   - Run `(cd rust && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace) && node --test tests/test_dashboard.mjs`.
 
 ## Data Safety & Local Rollout
 

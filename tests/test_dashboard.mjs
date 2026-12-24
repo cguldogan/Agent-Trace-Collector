@@ -1,0 +1,639 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+const DASHBOARD_PATH = path.join(ROOT, 'src', 'dashboard.html');
+const CHANGELOG_PATH = path.join(ROOT, 'src', 'changelog.json');
+const DOCS_HTML_PATH = path.join(ROOT, 'docs', 'index.html');
+const CARGO_TOML_PATH = path.join(ROOT, 'rust', 'Cargo.toml');
+
+const DASHBOARD_HTML = fs.readFileSync(DASHBOARD_PATH, 'utf8');
+const SCRIPT_MATCHES = [...DASHBOARD_HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+
+test('changelog.json is valid and in sync with Cargo.toml and docs/index.html', () => {
+  const changelog = JSON.parse(fs.readFileSync(CHANGELOG_PATH, 'utf8'));
+  assert.equal(typeof changelog.version, 'string');
+  assert.match(changelog.version, /^\d+\.\d+\.\d+$/);
+  assert.match(changelog.released_at, /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(Array.isArray(changelog.releases) && changelog.releases.length > 0);
+  assert.equal(changelog.releases[0].version, changelog.version);
+  assert.equal(changelog.releases[0].date, changelog.released_at);
+
+  const cargoToml = fs.readFileSync(CARGO_TOML_PATH, 'utf8');
+  const cargoVerMatch = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+  assert.ok(cargoVerMatch, 'workspace.package.version must be set in rust/Cargo.toml');
+  assert.equal(cargoVerMatch[1], changelog.version, 'rust/Cargo.toml version must match changelog.json');
+
+  const docsHtml = fs.readFileSync(DOCS_HTML_PATH, 'utf8');
+  assert.ok(
+    docsHtml.includes(`Agent Trace Collector v${changelog.version}`),
+    `docs/index.html og:title must include v${changelog.version}`,
+  );
+  assert.ok(
+    docsHtml.includes(`v${changelog.version}`),
+    `docs/index.html must mention v${changelog.version}`,
+  );
+});
+
+test('dashboard.html has single <script> tag, favicons, and valid JS syntax', () => {
+  assert.equal(SCRIPT_MATCHES.length, 1, 'dashboard.html must contain exactly one <script> block');
+  for (const marker of [
+    'href="/favicon.svg"',
+    'href="/favicon.ico"',
+    'href="/apple-touch-icon.png"',
+    'id="dFormatAllBtn"',
+    'toggleTurnFormat(',
+    'toggleFormatAllTurns()',
+    'renderFormattedTurnInnerHtml(',
+    'renderFormattedToolCall(',
+    'renderFormattedToolResult(',
+    '.tech-hit-mark',
+    '.tech-hit-mark.is-current',
+    'drawer-tech-lens-btn',
+    'onDrawerTechPinClick',
+  ]) {
+    assert.ok(DASHBOARD_HTML.includes(marker), `dashboard.html missing expected marker: ${marker}`);
+  }
+
+  // Compile with Node vm.Script & syntax check via node --check
+  new vm.Script(SCRIPT_MATCHES[0][1]);
+  const tmpJs = path.join(ROOT, 'tests', '.dashboard-syntax-check.tmp.js');
+  fs.writeFileSync(tmpJs, SCRIPT_MATCHES[0][1], 'utf8');
+  try {
+    execFileSync(process.execPath, ['--check', tmpJs], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(tmpJs, { force: true });
+  }
+});
+
+test('dashboard turn formatter & XSS safety', () => {
+  const js = SCRIPT_MATCHES[0][1];
+  const els = {};
+  const sb = {
+    console,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    encodeURIComponent,
+    decodeURIComponent,
+    URLSearchParams,
+    Option: function () {},
+    navigator: {},
+    localStorage: { getItem: () => '', setItem() {} },
+    window: {
+      innerWidth: 1280,
+      location: {
+        protocol: 'http:',
+        host: '127.0.0.1:8430',
+        pathname: '/',
+        search: '',
+        origin: 'http://127.0.0.1:8430',
+      },
+      isSecureContext: false,
+    },
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    document: {
+      visibilityState: 'visible',
+      body: { style: {}, appendChild() {}, removeChild() {} },
+      activeElement: null,
+      addEventListener() {},
+      querySelectorAll: () => [],
+      querySelector: () => ({ innerHTML: '' }),
+      createElement: () => {
+        let t = '';
+        return {
+          set textContent(v) {
+            t = String(v || '');
+          },
+          get innerHTML() {
+            return t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          },
+          style: {},
+          setAttribute() {},
+          select() {},
+        };
+      },
+      getElementById: (id) =>
+        els[id] ||
+        (els[id] = {
+          id,
+          innerHTML: '',
+          textContent: '',
+          value: 'archive',
+          classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+          options: [],
+          add() {},
+          style: {},
+        }),
+    },
+  };
+  vm.createContext(sb);
+  vm.runInContext(js, sb);
+
+  const md = sb.renderFormattedMarkdown('# Hi <script>alert(1)</script>\n[x](javascript:alert(1)) `foo_bar` a_b_c');
+  assert.ok(!md.includes('<script>'), 'XSS script tag must be escaped');
+  assert.ok(!md.includes('href="javascript:'), 'javascript: URL must be blocked');
+  assert.ok(!md.includes('<em>b</em>'), 'snake_case identifiers must not italicize');
+
+  const tc = sb.renderFormattedToolCall({
+    id: 'c1',
+    function: { name: 'Edit', arguments: JSON.stringify({ file_path: 'a.py', old_string: 'x=1', new_string: 'x=2' }) },
+  });
+  assert.ok(tc.includes('fmt-diff-add') && tc.includes('fmt-diff-del'));
+
+  const tr = sb.renderFormattedToolResult(
+    JSON.stringify([{ type: 'input_text', text: 'Showing lines 1-3 of 3\n1: a\n2: b\n3: c' }]),
+    { name: 'Read' },
+  );
+  assert.ok(tr.includes('fmt-gutter-table'));
+
+  const xmlCard = sb.renderFormattedTurnInnerHtml({
+    role: 'user',
+    content:
+      '<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n<summary>Done &lt;img src=x onerror=alert(1)&gt;</summary>\n</task-notification>',
+  });
+  assert.ok(xmlCard.includes('fmt-xml-card'));
+  assert.ok(xmlCard.includes('task-id:'));
+  assert.ok(xmlCard.includes('✓ completed'));
+  assert.ok(!xmlCard.includes('<img'));
+
+  const mixed = sb.renderFormattedTurnInnerHtml({
+    role: 'tool',
+    content: '<system-reminder>Note</system-reminder>\n1\tlet a = 1\n2\tlet b = 2\n3\tlet c = 3',
+  });
+  assert.ok(mixed.includes('fmt-xml-card') && mixed.includes('fmt-gutter-table'));
+});
+
+test('drawer tech lens, minimap beacons, heatmap mode, and TreeWalker DOM highlight', () => {
+  const script = SCRIPT_MATCHES[0][1];
+  const els = {};
+  const drawOps = [];
+  const ctxMock = {
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    globalAlpha: 1,
+    save() {},
+    scale() {},
+    restore() {},
+    clearRect() {},
+    strokeRect() {},
+    fillRect(x, y, w, h) {
+      drawOps.push({ x, y, w, h, fillStyle: this.fillStyle, globalAlpha: this.globalAlpha });
+    },
+  };
+  function mkEl(id) {
+    const cls = new Set();
+    return {
+      id: id || '',
+      style: { setProperty() {}, removeProperty() {} },
+      classList: {
+        add(c) {
+          cls.add(c);
+        },
+        remove(c) {
+          cls.delete(c);
+        },
+        toggle(c, b) {
+          if (b === undefined) {
+            if (cls.has(c)) cls.delete(c);
+            else cls.add(c);
+          } else if (b) cls.add(c);
+          else cls.delete(c);
+        },
+        contains(c) {
+          return cls.has(c);
+        },
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector() {
+        return mkEl();
+      },
+      querySelectorAll() {
+        return [];
+      },
+      closest() {
+        return null;
+      },
+      getContext() {
+        return ctxMock;
+      },
+      getBoundingClientRect() {
+        return { width: 600, height: 44, top: 100, left: 0 };
+      },
+      scrollIntoView() {},
+      scrollTo() {},
+      setAttribute() {},
+      appendChild() {},
+      insertAdjacentHTML() {},
+      scrollTop: 0,
+      scrollLeft: 0,
+      scrollWidth: 600,
+      clientHeight: 500,
+      offsetHeight: 80,
+      offsetWidth: 600,
+      clientWidth: 600,
+      width: 600,
+      height: 44,
+      innerHTML: '',
+      outerHTML: '',
+      textContent: '',
+      value: '',
+      options: [],
+      dataset: {},
+      disabled: false,
+    };
+  }
+
+  const sandbox = {
+    console,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+    URLSearchParams,
+    encodeURIComponent,
+    decodeURIComponent,
+    Math,
+    Date,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    RegExp,
+    Promise,
+    localStorage: { getItem: () => null, setItem() {} },
+    history: { replaceState() {} },
+    navigator: { userAgent: 'Mozilla/5.0', maxTouchPoints: 0, clipboard: { writeText: () => Promise.resolve() } },
+    window: {
+      innerWidth: 1280,
+      devicePixelRatio: 1,
+      location: { search: '', hash: '', protocol: 'http:', host: 'localhost:8430', pathname: '/', origin: 'http://localhost:8430' },
+      addEventListener() {},
+    },
+    document: {
+      cookie: '',
+      body: mkEl('body'),
+      documentElement: mkEl('html'),
+      activeElement: null,
+      getElementById: (id) => (els[id] = els[id] || mkEl(id)),
+      querySelector: () => mkEl(),
+      querySelectorAll: () => [],
+      addEventListener() {},
+      createElement: (tag) => mkEl(tag),
+    },
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(script, sandbox);
+
+  const cases = [
+    ['.NET', 'Run dotnet test on MyApp.csproj for .NET 8', true],
+    ['dotnet', 'plain python script only', false],
+    ['Go', 'Edited main.go and ran go test ./...', true],
+    ['cpp-c', 'Updated CMakeLists.txt and renderer.cpp', true],
+    ['React', 'Built Dashboard.tsx with React hooks', true],
+    ['Python', 'Ran pytest on src/collector.py', true],
+    ['blazor', 'Rendered Blazor WebAssembly component', true],
+    ['<img src=x>', 'safe fallback <img src=x> test', true],
+  ];
+  for (const [slug, sample, expected] of cases) {
+    const rx = sandbox.getTechStackMatchRegex(slug);
+    assert.ok(rx, `Null regex for slug: ${slug}`);
+    assert.equal(rx.test(sample), expected, `Regex mismatch for ${slug}`);
+  }
+
+  const bigPyDump = Array.from({ length: 200 }, (_, i) => `file_${i}.py`).join('\n');
+  const sampleMsgs = [
+    { role: 'user', content: 'Fix app.py and check main.go' },
+    { role: 'assistant', reasoning_content: 'Need to inspect src/db.py', content: 'Line 1 ok\nRunning pytest now\nAnd python3 script.py' },
+    { role: 'assistant', content: 'Listing files', tool_calls: [{ id: 'tc1', function: { name: 'Bash', arguments: JSON.stringify({ cmd: 'go test ./...' }) } }] },
+    { role: 'tool', content: bigPyDump },
+  ];
+  const pyHits = sandbox.computeDrawerTechHits(sampleMsgs, 'python');
+  assert.equal(pyHits.turnSet.size, 3);
+  assert.equal(pyHits.hits.filter((h) => h.turnIdx === 3).length, 3);
+
+  vm.runInContext(
+    `
+    activeSessionId = 'cc%3Adeep-tech';
+    activeDrawerSession = { id: 'cc:deep-tech', tech_tags: ['go', 'python'], metadata: { pinned_tech_tags: ['blazor'] } };
+    activeDrawerMsgs = Array.from({ length: 5000 }, (_, i) => {
+      if (i === 5) return { role: 'assistant', content: 'Intro line\\nCheck server.go\\nDone' };
+      if (i === 3200) return { role: 'tool', content: 'line1\\nline2\\nline3\\nRunning go test ./...\\nline5' };
+      return { role: i % 2 === 0 ? 'user' : 'assistant', content: 'plain turn ' + i };
+    });
+    renderedTurnStart = 0;
+    renderedTurnLimit = 120;
+    drawerTechIndexCache = null;
+    drawerTechIndexMsgsRef = null;
+    activeDrawerTechSlug = '';
+    activeDrawerTechCursor = -1;
+    drawerHeatmapMode = false;
+    buildDrawerTurnMeta(activeDrawerMsgs, {});
+
+    onDrawerTechPinClick('go');
+    if (activeDrawerTechSlug !== 'go' || activeDrawerTechCursor !== 0 || activeJumpTurnIdx !== 5) {
+      throw new Error('Click 1 expected turn 5 cursor 0');
+    }
+    onDrawerTechPinClick('go');
+    if (activeDrawerTechCursor !== 1 || activeJumpTurnIdx !== 3200) {
+      throw new Error('Click 2 expected turn 3200 cursor 1');
+    }
+    stepDrawerSearch(-1);
+    if (activeDrawerTechCursor !== 0 || activeJumpTurnIdx !== 5) {
+      throw new Error('stepDrawerSearch(-1) expected turn 5 cursor 0');
+    }
+  `,
+    sandbox,
+  );
+
+  const goColor = sandbox.getTechPinMeta('go').color;
+  for (const hm of [false, true]) {
+    drawOps.length = 0;
+    vm.runInContext(`drawerHeatmapMode = ${hm}; drawDrawerMinimap();`, sandbox);
+    assert.ok(drawOps.filter((op) => op.globalAlpha === 0.24).length >= 10);
+    assert.ok(drawOps.filter((op) => op.y === 0 && op.h === 4.5 && op.fillStyle === goColor && op.globalAlpha === 1).length >= 2);
+  }
+
+  const collapsedDetails = { tagName: 'DETAILS', open: false, parentElement: null };
+  const preNode = { tagName: 'PRE', parentElement: collapsedDetails, closest: () => null, replaceChild() {} };
+  const textNode = { nodeValue: 'First check server.go then run go test ./...', parentElement: preNode, parentNode: preNode };
+  const turnCard5 = (els['turn-card-5'] = mkEl('turn-card-5'));
+  collapsedDetails.parentElement = turnCard5;
+  const createdMarks = [];
+  sandbox.document.createTreeWalker = () => {
+    let idx = 0;
+    const nodes = [textNode];
+    return { nextNode: () => (idx < nodes.length ? nodes[idx++] : null) };
+  };
+  sandbox.document.createDocumentFragment = () => ({ children: [], appendChild(ch) { this.children.push(ch); } });
+  sandbox.document.createTextNode = (txt) => ({ nodeType: 3, textContent: txt });
+  sandbox.document.createElement = (tag) => {
+    const el = mkEl(tag);
+    el.tagName = String(tag || '').toUpperCase();
+    el.parentElement = preNode;
+    if (tag === 'mark') createdMarks.push(el);
+    return el;
+  };
+  const curMark = sandbox.highlightTurnTechMatch(5, 'go', 1);
+  assert.ok(curMark && createdMarks.length === 2);
+  assert.equal(createdMarks[1].classList.contains('is-current'), true);
+  assert.equal(collapsedDetails.open, true);
+});
+
+test('SSL setup popup auto-open and Don\'t Ask Again rejection', async () => {
+  const script = SCRIPT_MATCHES[0][1];
+  const els = {};
+  function mkClassList(initialHidden) {
+    const set = new Set(initialHidden ? ['hidden'] : []);
+    return {
+      add(c) { set.add(c); },
+      remove(c) { set.delete(c); },
+      toggle(c, b) {
+        if (b === undefined) { if (set.has(c)) set.delete(c); else set.add(c); }
+        else if (b) set.add(c);
+        else set.delete(c);
+      },
+      contains(c) { return set.has(c); },
+    };
+  }
+  function mkEl(id) {
+    const startHidden = id === 'sslModalBackdrop' || id === 'whatsNewBackdrop' || id === 'exportInspectorBackdrop' || id === 'miniToast';
+    return {
+      id: id || '',
+      style: { setProperty() {}, removeProperty() {} },
+      classList: mkClassList(startHidden),
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector() { return mkEl(''); },
+      querySelectorAll() { return []; },
+      getContext() { return { save() {}, scale() {}, restore() {}, clearRect() {}, fillRect() {}, strokeRect() {} }; },
+      getBoundingClientRect() { return { width: 1200, height: 44, top: 0, left: 0 }; },
+      scrollIntoView() {},
+      scrollTo() {},
+      setAttribute() {},
+      appendChild() {},
+      insertAdjacentHTML() {},
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      options: [],
+      dataset: {},
+    };
+  }
+  const lsMap = new Map([['atc_seen_version', '2.0.0']]);
+  const ssMap = new Map();
+  const postCalls = [];
+  const mockTlsStatus = {
+    present: true,
+    mode: 'local_ca',
+    auto_fallback: true,
+    ssl_configured: false,
+    https_redirect: false,
+    ssl_prompt_rejected: false,
+    host_covered_by_san: true,
+    apple_398d_compliant: true,
+    validity_days: 365,
+    sans: ['DNS:localhost', 'IP:127.0.0.1'],
+  };
+  const sandbox = {
+    console,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    fetch: (url, opts) => {
+      if (String(url).includes('/api/tls/prompt-preference')) {
+        postCalls.push(JSON.parse(opts.body));
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
+      }
+      if (String(url).includes('/api/tls/status')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ...mockTlsStatus }) });
+      }
+      if (String(url).includes('/api/version')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ version: '2.0.0', seen_version: '2.0.0', releases: [] }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+    },
+    URLSearchParams,
+    encodeURIComponent,
+    decodeURIComponent,
+    Math,
+    Date,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    RegExp,
+    Promise,
+    localStorage: {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => lsMap.set(k, String(v)),
+      removeItem: (k) => lsMap.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k) => (ssMap.has(k) ? ssMap.get(k) : null),
+      setItem: (k, v) => ssMap.set(k, String(v)),
+      removeItem: (k) => ssMap.delete(k),
+    },
+    history: { replaceState() {} },
+    screen: { width: 1440, height: 900 },
+    navigator: { userAgent: 'Mozilla/5.0 Macintosh', maxTouchPoints: 0, clipboard: { writeText: () => Promise.resolve() } },
+    window: {
+      innerWidth: 1440,
+      devicePixelRatio: 2,
+      location: { search: '', hash: '', protocol: 'http:', hostname: 'localhost', port: '8430', host: 'localhost:8430', pathname: '/', origin: 'http://localhost:8430' },
+      addEventListener() {},
+    },
+    document: {
+      cookie: '',
+      body: mkEl('body'),
+      documentElement: mkEl('html'),
+      activeElement: null,
+      getElementById: (id) => (els[id] = els[id] || mkEl(id)),
+      querySelector: () => mkEl(''),
+      querySelectorAll: () => [],
+      addEventListener() {},
+      createElement: () => mkEl(''),
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(script, sandbox);
+
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const sslBd = els['sslModalBackdrop'];
+  assert.ok(sslBd && !sslBd.classList.contains('hidden'), 'sslModalBackdrop should auto-open');
+  assert.ok(els['sslModalFootLeft'].innerHTML.includes("Don't Ask Again"));
+  assert.ok(els['sslModalBody'].innerHTML.includes('ssl-prompt-callout'));
+
+  sandbox.rejectSslSetupPrompt();
+  assert.equal(sslBd.classList.contains('hidden'), true);
+  assert.equal(lsMap.get('atc_ssl_prompt_rejected'), '1');
+  assert.equal(postCalls[0].rejected, true);
+  assert.equal(sandbox.isSslPromptRejected(mockTlsStatus), true);
+
+  sandbox.enableSslSetupPrompt();
+  assert.equal(sandbox.isSslPromptRejected({ ssl_prompt_rejected: false }), false);
+});
+
+test('Heuristic-Only Mode UI disables LLM actions and sets score_source', () => {
+  const script = SCRIPT_MATCHES[0][1];
+  const els = {};
+  const actionBtns = [{ disabled: false, title: '' }, { disabled: false, title: '' }];
+  function mkClassList() {
+    const s = new Set(['hidden']);
+    return {
+      add(c) { s.add(c); },
+      remove(c) { s.delete(c); },
+      toggle(c, b) {
+        if (b === undefined) { if (s.has(c)) s.delete(c); else s.add(c); }
+        else if (b) s.add(c);
+        else s.delete(c);
+      },
+      contains(c) { return s.has(c); },
+    };
+  }
+  function mkEl(id) {
+    const el = {
+      id: id || '',
+      style: { setProperty() {}, removeProperty() {} },
+      classList: mkClassList(),
+      addEventListener() {},
+      removeEventListener() {},
+      setAttribute() {},
+      querySelector() { return mkEl(''); },
+      querySelectorAll() { return []; },
+      getContext() { return { save() {}, scale() {}, restore() {}, clearRect() {}, fillRect() {}, strokeRect() {} }; },
+      getBoundingClientRect() { return { width: 1200, height: 44, top: 0, left: 0 }; },
+      scrollIntoView() {},
+      scrollTo() {},
+      appendChild() {},
+      insertAdjacentHTML() {},
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      checked: true,
+      disabled: false,
+      options: [],
+      dataset: {},
+    };
+    if (id === 'exScoreSource') el.value = 'heuristic';
+    if (id === 'exMinScore') el.value = '4';
+    if (id === 'exAgent' || id === 'exTaskType') el.value = 'all';
+    return el;
+  }
+  const sandbox = {
+    console,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({ llm_config: { enabled: false, model: '' } }) }),
+    URLSearchParams,
+    encodeURIComponent,
+    decodeURIComponent,
+    Math,
+    Date,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    RegExp,
+    Promise,
+    localStorage: { getItem: () => '2.0.0', setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => '1', setItem() {}, removeItem() {} },
+    history: { replaceState() {} },
+    screen: { width: 1440, height: 900 },
+    navigator: { userAgent: 'Mozilla/5.0 Macintosh', maxTouchPoints: 0, clipboard: { writeText: () => Promise.resolve() } },
+    window: {
+      innerWidth: 1440,
+      devicePixelRatio: 2,
+      location: { search: '', hash: '', protocol: 'https:', hostname: 'localhost', port: '8430', host: 'localhost:8430', pathname: '/', origin: 'https://localhost:8430' },
+      addEventListener() {},
+    },
+    document: {
+      cookie: '',
+      body: mkEl('body'),
+      documentElement: mkEl('html'),
+      activeElement: null,
+      getElementById: (id) => (els[id] = els[id] || mkEl(id)),
+      querySelector: () => mkEl(''),
+      querySelectorAll: (sel) => (sel === '.llm-action-only' ? actionBtns : []),
+      addEventListener() {},
+      createElement: () => mkEl(''),
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(script, sandbox);
+
+  els['llmEnabled'] = mkEl('llmEnabled');
+  els['llmEnabled'].checked = false;
+  sandbox.syncCurationModeUi();
+  assert.equal(els['modeCardHeuristic'].classList.contains('active-heur'), true);
+  assert.equal(els['heuristicModeInfoBanner'].classList.contains('hidden'), false);
+  assert.ok(actionBtns.every((b) => b.disabled === true));
+  assert.equal(sandbox.getBuilderFilters().score_source, 'heuristic');
+});

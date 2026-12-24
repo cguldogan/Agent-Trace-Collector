@@ -1,20 +1,35 @@
-# Uses locally cached ghcr.io/astral-sh/uv:python3.12-bookworm-slim so builds
-# do not stall on Docker Hub base-image pulls.
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+# Pure-Rust multi-stage build for Agent Trace Collector (`atc` binary).
+# Uses rustls + ring + bundled SQLite — zero OpenSSL or Python runtime deps.
+FROM rust:bookworm AS builder
+
+WORKDIR /build
+
+# Copy workspace manifests & crates (rust/target is excluded via .dockerignore)
+COPY rust/Cargo.toml rust/Cargo.lock /build/rust/
+COPY rust/crates /build/rust/crates
+
+WORKDIR /build/rust
+RUN cargo build --release --locked -p atc-cli
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-RUN uv pip install --system --no-cache "psycopg[binary,pool]>=3.2,<4" "Faker>=28.0"
+COPY --from=builder /build/rust/target/release/atc /usr/local/bin/atc
+COPY src/dashboard.html src/changelog.json src/favicon.svg src/favicon.ico src/apple-touch-icon.png /app/src/
 
-COPY src/ /app/src/
-
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app \
+ENV APP_DIR=/app/src \
     PORT=8430 \
-    MALLOC_ARENA_MAX=2
+    EXPORTS_DIR=/app/exports \
+    CERTS_DIR=/app/certs \
+    RUST_LOG=info
 
-RUN mkdir -p /app/exports
+RUN mkdir -p /app/exports /app/certs
 
 EXPOSE 8430
 
-CMD ["python3", "-m", "src.server"]
+CMD ["atc", "web"]

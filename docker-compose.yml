@@ -41,7 +41,7 @@ services:
     build: .
     image: ${COLLECTOR_IMAGE:-agent-trace-collector:latest}
     container_name: agent-trace-worker
-    command: ["python3", "-m", "src.worker"]
+    command: ["atc", "worker"]
     restart: unless-stopped
     depends_on:
       db:
@@ -83,7 +83,7 @@ services:
       - ${CORPUS_RESULTS_DIR:-./exports}:/traces/corpus_meta:ro
       - ./exports:/app/exports
     healthcheck:
-      test: ["CMD", "python3", "-m", "src.worker", "--check-heartbeat"]
+      test: ["CMD", "atc", "healthcheck"]
       interval: 60s
       timeout: 5s
       retries: 3
@@ -92,7 +92,7 @@ services:
     build: .
     image: ${COLLECTOR_IMAGE:-agent-trace-collector:latest}
     container_name: agent-trace-web
-    command: ["python3", "-m", "src.server"]
+    command: ["atc", "web"]
     restart: unless-stopped
     depends_on:
       db:
@@ -124,7 +124,7 @@ services:
       - ./exports:/app/exports
       - ./certs:/app/certs
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8430/healthz')"]
+      test: ["CMD", "atc", "healthcheck", "--web"]
       interval: 30s
       timeout: 5s
       retries: 3

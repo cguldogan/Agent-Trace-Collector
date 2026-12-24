@@ -1,0 +1,42 @@
+[package]
+name = "atc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone Rust binary (`atc`) for Agent Trace Collector: web, worker, push, healthcheck"
+
+[[bin]]
+name = "atc"
+path = "src/main.rs"
+
+[dependencies]
+atc-core = { path = "../atc-core" }
+atc-db = { path = "../atc-db" }
+axum = { version = "0.8", features = ["json", "query"] }
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1.0"
+futures-util = "0.3"
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server-auto", "service"] }
+rcgen = { version = "0.13", features = ["x509-parser"] }
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-stream = "0.1"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+x509-parser = "0.16"

@@ -153,22 +153,22 @@ When `LLM_ENABLED=false`, background LLM calls are disabled while every determin
 
 1. **`agent-trace-db` (`postgres:16-alpine`):**
    - Stores normalized multi-turn trajectories in TOAST-compressed `JSONB` (handling 150+ MB agent sessions cleanly without BSON size caps) with `GIN` indexes on tools/metadata and full-text search.
-2. **`agent-trace-worker` (`src/worker.py`):**
+2. **`agent-trace-worker` (`atc worker`, Rust):**
    - Dedicated background collector (`SCAN_INTERVAL_SEC=3600` = 1h by default; adjustable live in the Web UI, plus `<1s` Postgres `LISTEN/NOTIFY` wakeups via `POST /api/wake` or `hooks/notify-collector.sh`).
    - **Never-Delete Retention & Mount-Drop Guard:** When any CLI deletes or rotates old transcripts on disk, Postgres marks `source_deleted = TRUE` (**Rescued**) and preserves 100% of the archived conversation (with a VirtioFS empty-mount safety check so transient macOS sleep/wake mount blips never trigger false tombstones).
    - **Monotonic & Mid-Stream Growth Protection:** Truncated files never overwrite richer stored trajectories, while mid-stream response completions (same turn count, more tokens) automatically update and re-queue for LLM judging.
    - **Automatic Rolling Disaster-Recovery Snapshots:** Writes atomic gzipped JSONL snapshots (`./exports/_archive_backup/sessions-latest.jsonl.gz` + 7 daily rolling snapshots) on the host filesystem so rescued trajectories and LLM judgments survive even if the Docker DB volume is ever wiped.
-3. **SFT-Safe Privacy Firewall (`src/privacy.py`):**
+3. **SFT-Safe Privacy Firewall (`atc-core/src/privacy.rs`):**
    - Runs **on ingest before Postgres `INSERT`** using session-consistent, format-preserving surrogates (`dev1@example.com`, `10.10.0.10`, `/workspace/project`, `dev`, `local_dev_pw`, test-shaped vendor tokens) so URLs, JSON arguments, and code syntax remain valid for the learner model.
    - Blanks `.env*`, `*.pem`, `*.key`, `.ssh/*`, `auth.json`, and credential file reads while preserving git SHAs, UUIDs, and lockfile hashes.
    - Quarantines genuine credential-file writes (`privacy_quarantine = TRUE`), while promoting incidental surrogate-scrubbed coding sessions to `Scrubbed`.
-4. **Optional Web-Configurable Local LLM Judge & Semantic PII Auto-Scrubber (`src/curation.py`):**
+4. **Optional Web-Configurable Local LLM Judge & Semantic PII Auto-Scrubber (`atc-core/src/curation.rs` & `atc-cli/src/judge.rs`):**
    - Connects to any OpenAI-compatible local endpoint (`/v1/models` discovery, model switcher, editable system prompt + one-click factory reset), or can be disabled anytime via `LLM_ENABLED=false` / the Web UI toggle for pure deterministic heuristic mode.
    - Scores trajectories `1–5★`, labels `task_type` and `difficulty`, and extracts `{find, replace}` surrogate spans for semantic PII (real personal/company/domain names) to auto-scrub and promote quarantined trajectories in-place.
 
 ---
 
-## SFT Dataset Builder (`src/sft_pipeline.py`)
+## SFT Dataset Builder (`atc-core/src/exporters/`)
 
 Raw CLI logs across 7 different agents have incompatible event schemas, missing tool JSON Schemas, orphaned tool calls, and 100k+ char terminal dumps. The **SFT Dataset Builder** runs a 6-stage preparation pipeline whenever an export is triggered from the Web UI or `POST /api/export`:
 
@@ -474,16 +474,17 @@ mlx_lm_lora.train --model <your-model> --train --train-mode online_dpo --judge <
 ## Optional: Instant Capture, Remote Laptop Push & Disaster Recovery
 
 - **Claude Code `SessionEnd` Hook (`<1s` wakeup):** Add `~/src/agent-trace-collector/hooks/notify-collector.sh` (`chmod +x`) to `~/.claude/settings.json`.
-- **Push Traces from Another Machine:** Use `laptop/push_traces.py` against `POST /api/ingest` with `Authorization: Bearer <INGEST_TOKEN>`.
+- **Push Traces from Another Machine:** Use `atc push --server https://<host>:8430 --token <INGEST_TOKEN>` against `POST /api/ingest` (gzip-compressed batched ingest with incremental state tracking).
 - **Automatic Archive Backup & Restore (`./exports/_archive_backup/`):** The worker automatically writes atomic gzipped snapshots (`sessions-latest.jsonl.gz` + 7 daily snapshots) onto your host folder whenever sessions are ingested, rescued, or LLM-judged. To restore or merge a snapshot into a fresh PostgreSQL volume:
   ```bash
-  docker exec agent-trace-worker python3 -m src.worker --restore-backup /app/exports/_archive_backup/sessions-latest.jsonl.gz
+  docker exec agent-trace-worker atc worker --restore-backup /app/exports/_archive_backup/sessions-latest.jsonl.gz
   ```
 
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+(cd rust && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace)
+node --test tests/test_dashboard.mjs
 ```
 
 ## Security & License

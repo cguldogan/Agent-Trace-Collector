@@ -1,8 +1,30 @@
 {
-  "version": "1.12.0",
+  "version": "2.0.0",
   "released_at": "2026-12-24",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "2.0.0",
+      "date": "2026-12-24",
+      "title": "Pure Rust Standalone Runtime (`atc`): Single 12 MB Binary, 16x Lower Web RAM, Zero Python/OpenSSL Dependencies",
+      "highlights": [
+        {
+          "tag": "Architecture",
+          "title": "Full Rust Rewrite & Complete Python Retirement (`atc web | worker | push | healthcheck`)",
+          "desc": "Replaces the entire Python runtime with a single statically linked Rust binary (`atc`) built on Tokio, Axum, tokio-postgres, rusqlite (bundled), and rustls/rcgen — preserving 100% PostgreSQL schema, API, dashboard, and dataset export compatibility while retiring Python and OpenSSL completely."
+        },
+        {
+          "tag": "Performance",
+          "title": "16x Lower Web RAM (4.5 MiB vs 72 MiB), ~2x Smaller Docker Image & Sub-Second Worker Scans",
+          "desc": "Cuts live container web RAM from ~72 MiB to ~4.5 MiB, shrinks the multi-stage container image from 318 MB to 169 MB, runs full 7-harness scan cycles in <500 ms, and streams 100+ MB mega-sessions up to 8.4x faster with SIMD privacy scrubbing and zero-copy parsing."
+        },
+        {
+          "tag": "Export & TLS",
+          "title": "Native Rust 17-Format Dataset Pipeline, Pure-Rust Parquet Writer & Dual HTTP+HTTPS Listener",
+          "desc": "Ports all 17 SFT/DPO/GRPO/KTO/NeMo/ATIF/Energon exporters, native Apache Parquet (Thrift Compact + GZIP + nested LIST<STRUCT>), 6 YAML training config sidecars, opt-in token-first capture proxy, Apple 398-day SAN auto-repair, and dual-protocol HTTP+HTTPS serving on port 8430 into pure Rust."
+        }
+      ]
+    },
     {
       "version": "1.12.0",
       "date": "2026-12-24",

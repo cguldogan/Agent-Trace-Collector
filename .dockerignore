@@ -1,0 +1,15 @@
+.git/
+.github/
+.env
+certs/
+docs/
+exports/
+hooks/
+laptop/
+scripts/
+tests/
+rust/target/
+**/__pycache__/
+**/*.pyc
+**/*.so
+*.md
