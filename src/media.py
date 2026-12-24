@@ -53,6 +53,10 @@ def default_media_root() -> Path:
 
 def detect_image_mime(raw: bytes) -> Optional[str]:
     """Validate image magic bytes strictly so arbitrary binaries are never stored as images."""
+    from .rust_bridge import get_native_module, get_rust_mode
+
+    if get_rust_mode("ATC_RUST_MEDIA") == "on":
+        return get_native_module().detect_image_mime(raw)
     if len(raw) < 12:
         return None
     if raw[:8] == b"\x89PNG\r\n\x1a\n":
@@ -68,6 +72,12 @@ def detect_image_mime(raw: bytes) -> Optional[str]:
 
 def strip_image_metadata(raw: bytes, mime: str) -> bytes:
     """Pure-Python EXIF/text metadata stripper for PNG and JPEG (zero external deps)."""
+    from .rust_bridge import get_native_module, get_rust_mode, log as _rust_log
+
+    rust_mode = get_rust_mode("ATC_RUST_MEDIA")
+    if rust_mode == "on":
+        return bytes(get_native_module().strip_image_metadata(raw, mime))
+
     if mime == "image/png" and raw[:8] == b"\x89PNG\r\n\x1a\n":
         out = bytearray(raw[:8])
         pos = 8

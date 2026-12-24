@@ -1,8 +1,30 @@
 {
-  "version": "1.11.1",
-  "released_at": "2026-12-23",
+  "version": "1.12.0",
+  "released_at": "2026-12-24",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "1.12.0",
+      "date": "2026-12-24",
+      "title": "Optional Rust Native Core (Phase 1 & 2): All 7 Parsers, Curation Signals, Privacy Firewall & Tech-Stack Detector",
+      "highlights": [
+        {
+          "tag": "Performance",
+          "title": "All 7 Agent Parsers + Deterministic Curation in Rust (Up to 8.4x Faster Mega-Session Ingest)",
+          "desc": "Ports claude-code, codex (incl. WAL-safe rusqlite state backfill), opencode, kilo, antigravity, omp, copilot-cli, tool_catalog, and deterministic curation signals/heuristic scoring into rust/crates/atc-core with GIL-released PyO3 bindings (ATC_RUST_PARSERS, ATC_RUST_CURATION). Cuts a 108.8 MB Codex rollout from 3.96s to 0.47s (8.44x faster) with exact field-for-field parity."
+        },
+        {
+          "tag": "Privacy & Tech",
+          "title": "SIMD Linear Privacy Firewall, 38-Stack Tech Detector, Pricing & Media Stripper in Rust",
+          "desc": "Ports SessionPrivacyFirewall, verify_zero_leaks, detect_tech_tags, estimate_session_cost, and PNG/JPEG EXIF stripping using Aho-Corasick pre-guards, SIMD RegexSet, Cow<str> zero-copy fast paths, in-place Value scrubbing, and bitmask polyglot filtering — delivering 7x–10x faster privacy scrubbing, 3.3x–72x faster tech-tag detection, and 120x+ faster zero-leak verification."
+        },
+        {
+          "tag": "Reliability",
+          "title": "Zero-Diff Parity Verified Across 816 Stored Sessions, 141 Raw Traces, Exports & 82 Tests",
+          "desc": "Defaults safely to ATC_RUST_MODE=off with live shadow verification (off | shadow | on). Verified with 0 diffs across all 816 PostgreSQL sessions (195,630 messages / 410 MB), 141 raw local trace files across all harnesses, byte-for-byte identical SFT/DPO/NeMo/ATIF/Parquet exports, and 82/82 tests passing in off, shadow, and on modes."
+        }
+      ]
+    },
     {
       "version": "1.11.1",
       "date": "2026-12-23",

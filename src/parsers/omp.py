@@ -7,7 +7,7 @@ import os
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session, scandir_files_with_stat
+from . import NormalizedSession, finalize_session, run_rust_parser_mode, scandir_files_with_stat
 
 
 def discover_omp_entries(root_dir: str) -> List[Tuple[str, int, int]]:
@@ -35,6 +35,17 @@ def _extract_omp_text(content: Any) -> str:
 
 
 def parse_omp_file(path: str) -> List[NormalizedSession]:
+    return run_rust_parser_mode(
+        "omp",
+        path,
+        "parse_omp_file_json",
+        (path,),
+        {},
+        lambda: _parse_omp_file_py(path),
+    )
+
+
+def _parse_omp_file_py(path: str) -> List[NormalizedSession]:
     session_id = os.path.splitext(os.path.basename(path))[0]
     parent_session_id: Optional[str] = None
     is_subagent = False

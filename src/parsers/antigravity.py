@@ -8,7 +8,7 @@ import re
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session
+from . import NormalizedSession, finalize_session, run_rust_parser_mode
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>")
 SYS_MSG_ENV_RE = re.compile(
@@ -76,6 +76,17 @@ def _clean_agy_arg_value(val: Any) -> Any:
 
 
 def parse_antigravity_file(path: str) -> List[NormalizedSession]:
+    return run_rust_parser_mode(
+        "antigravity",
+        path,
+        "parse_antigravity_file_json",
+        (path,),
+        {},
+        lambda: _parse_antigravity_file_py(path),
+    )
+
+
+def _parse_antigravity_file_py(path: str) -> List[NormalizedSession]:
     # Path shape: .../<conv_id>/.system_generated/logs/transcript_full.jsonl
     parts = path.replace("\\", "/").split("/")
     conv_id = parts[-4] if len(parts) >= 4 else os.path.splitext(os.path.basename(path))[0]

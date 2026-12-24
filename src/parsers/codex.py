@@ -13,7 +13,7 @@ import threading
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session, scandir_files_with_stat
+from . import NormalizedSession, finalize_session, run_rust_parser_mode, scandir_files_with_stat
 
 ROLLOUT_UUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
 
@@ -271,6 +271,17 @@ def _extract_subagent_lineage(
 
 
 def parse_codex_file(path: str) -> List[NormalizedSession]:
+    return run_rust_parser_mode(
+        "codex",
+        path,
+        "parse_codex_file_json",
+        (path,),
+        {},
+        lambda: _parse_codex_file_py(path),
+    )
+
+
+def _parse_codex_file_py(path: str) -> List[NormalizedSession]:
     base_name = os.path.splitext(os.path.basename(path))[0]
     m_uuid = ROLLOUT_UUID_RE.search(base_name)
     session_id = m_uuid.group(1) if m_uuid else base_name

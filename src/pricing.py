@@ -281,6 +281,24 @@ def estimate_session_cost(
     overrides: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Estimate USD session cost, uncached baseline cost, cache savings, and cache hit ratio."""
+    import json as _json
+    from .rust_bridge import get_native_module, get_rust_mode, log as _rust_log
+
+    rust_mode = get_rust_mode("ATC_RUST_PRICING")
+    if rust_mode == "on":
+        raw = get_native_module().estimate_session_cost_json(
+            str(model_name or ""),
+            str(agent or ""),
+            int(input_tokens or 0),
+            int(output_tokens or 0),
+            int(cache_read_tokens or 0),
+            int(cache_write_tokens or 0),
+            int(assistant_turn_count or 1),
+            _json.dumps(usage_breakdown) if isinstance(usage_breakdown, dict) else None,
+            _json.dumps(overrides) if isinstance(overrides, dict) else None,
+        )
+        return _json.loads(raw)
+
     norm_model = (model_name or "").strip().lower()
     agent_low = (agent or "").strip().lower()
     ub = usage_breakdown if isinstance(usage_breakdown, dict) else {}
@@ -383,7 +401,7 @@ def estimate_session_cost(
     uncached_cost = raw_uncached * multiplier
     cache_savings = max(0.0, uncached_cost - estimated_cost)
 
-    return {
+    py_res = {
         "model": model_name or "",
         "is_local": False,
         "pricing_tier": pricing_tier,
@@ -410,3 +428,23 @@ def estimate_session_cost(
             "cache_write_1h_rate": cw1h_rate,
         },
     }
+    if rust_mode == "shadow":
+        try:
+            rs_res = _json.loads(
+                get_native_module().estimate_session_cost_json(
+                    str(model_name or ""),
+                    str(agent or ""),
+                    int(input_tokens or 0),
+                    int(output_tokens or 0),
+                    int(cache_read_tokens or 0),
+                    int(cache_write_tokens or 0),
+                    int(assistant_turn_count or 1),
+                    _json.dumps(usage_breakdown) if isinstance(usage_breakdown, dict) else None,
+                    _json.dumps(overrides) if isinstance(overrides, dict) else None,
+                )
+            )
+            if rs_res != py_res:
+                _rust_log.warning("ATC_RUST_PRICING shadow diff model=%s py=%s rs=%s", model_name, py_res, rs_res)
+        except Exception as exc:
+            _rust_log.warning("ATC_RUST_PRICING shadow error: %s", exc)
+    return py_res

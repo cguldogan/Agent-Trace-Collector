@@ -3779,8 +3779,8 @@ class CollectorTestSuite(unittest.TestCase):
 
         # 1. Verify changelog bump >= v1.10.2
         loc = load_local_changelog()
-        self.assertEqual(loc["version"], "1.11.1")
-        self.assertEqual(loc["released_at"], "2026-12-23")
+        self.assertEqual(loc["version"], "1.12.0")
+        self.assertEqual(loc["released_at"], "2026-12-24")
 
         # Verify Sessions list sorts by most recent activity and displays updated_at
         db_src = (Path(__file__).resolve().parent.parent / "src" / "db.py").read_text(encoding="utf-8")

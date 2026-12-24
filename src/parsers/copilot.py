@@ -7,7 +7,7 @@ import os
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session, scandir_files_with_stat
+from . import NormalizedSession, finalize_session, run_rust_parser_mode, scandir_files_with_stat
 
 # High-volume telemetry / full-context snapshot events in Copilot CLI JSONLs
 FAST_SKIP_MARKERS = (
@@ -66,6 +66,17 @@ def _extract_result_text(result_obj: Any) -> str:
 
 
 def parse_copilot_file(path: str) -> List[NormalizedSession]:
+    return run_rust_parser_mode(
+        "copilot-cli",
+        path,
+        "parse_copilot_file_json",
+        (path,),
+        {},
+        lambda: _parse_copilot_file_py(path),
+    )
+
+
+def _parse_copilot_file_py(path: str) -> List[NormalizedSession]:
     base = os.path.basename(path)
     if base == "events.jsonl":
         session_id = os.path.basename(os.path.dirname(path))

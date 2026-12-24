@@ -748,6 +748,19 @@ def detect_tech_tags(
     routes passive shell probes (`cat ... 2>/dev/null`, `ls`, `head`, `test -f`) to weak weight,
     and strips ephemeral `python3 -c`, `node -e`, `ruby -e`, and `php -r` shell one-liners."""
     from collections import defaultdict
+    from .rust_bridge import get_native_module, get_rust_mode, log as _rust_log
+
+    rust_mode = get_rust_mode("ATC_RUST_TECH_TAGS")
+    if rust_mode == "on":
+        return list(
+            get_native_module().detect_tech_tags_json(
+                json.dumps(list(messages or ()), ensure_ascii=False),
+                str(project or ""),
+                str(title or ""),
+                str(cwd or ""),
+                str(topic or ""),
+            )
+        )
 
     THRESHOLD = 3.0
     base_scores: Dict[str, float] = defaultdict(float)
@@ -1048,7 +1061,23 @@ def detect_tech_tags(
     ordered_dyn = sorted(
         t for t, _ in _DYNAMIC_TAG_PATTERNS if scores.get(t, 0.0) >= THRESHOLD and t not in ordered_known
     )
-    return ordered_known + ordered_dyn
+    py_tags = ordered_known + ordered_dyn
+    if rust_mode == "shadow":
+        try:
+            rs_tags = list(
+                get_native_module().detect_tech_tags_json(
+                    json.dumps(msg_list, ensure_ascii=False),
+                    str(project or ""),
+                    str(title or ""),
+                    str(cwd or ""),
+                    str(topic or ""),
+                )
+            )
+            if rs_tags != py_tags:
+                _rust_log.warning("ATC_RUST_TECH_TAGS shadow diff project=%s py=%s rs=%s", project, py_tags, rs_tags)
+        except Exception as exc:
+            _rust_log.warning("ATC_RUST_TECH_TAGS shadow error: %s", exc)
+    return py_tags
 
 
 def _merge_pinned_and_hidden_tech_tags(auto_tags: Iterable[str], meta: Optional[Dict[str, Any]]) -> List[str]:

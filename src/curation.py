@@ -578,6 +578,57 @@ def detect_trajectory_signals(
     turn_metrics: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Detect deterministic O(N) trajectory anti-pattern signals."""
+    from .rust_bridge import get_native_module, get_rust_mode, log as _rust_log
+
+    rust_mode = get_rust_mode("ATC_RUST_CURATION")
+    if rust_mode == "on":
+        native = get_native_module()
+        if native is not None and hasattr(native, "detect_trajectory_signals_json"):
+            return json.loads(
+                native.detect_trajectory_signals_json(
+                    json.dumps(list(messages), ensure_ascii=False),
+                    json.dumps(tool_outcomes, ensure_ascii=False) if tool_outcomes is not None else None,
+                    json.dumps(verification_info, ensure_ascii=False) if verification_info is not None else None,
+                    json.dumps(list(tool_definitions), ensure_ascii=False) if tool_definitions is not None else None,
+                    json.dumps(list(turn_metrics), ensure_ascii=False) if turn_metrics is not None else None,
+                )
+            )
+    py_res = _detect_trajectory_signals_py(
+        messages,
+        tool_outcomes,
+        verification_info=verification_info,
+        tool_definitions=tool_definitions,
+        turn_metrics=turn_metrics,
+    )
+    if rust_mode == "shadow":
+        try:
+            native = get_native_module()
+            if native is not None and hasattr(native, "detect_trajectory_signals_json"):
+                rs_res = json.loads(
+                    native.detect_trajectory_signals_json(
+                        json.dumps(list(messages), ensure_ascii=False),
+                        json.dumps(tool_outcomes, ensure_ascii=False) if tool_outcomes is not None else None,
+                        json.dumps(verification_info, ensure_ascii=False) if verification_info is not None else None,
+                        json.dumps(list(tool_definitions), ensure_ascii=False) if tool_definitions is not None else None,
+                        json.dumps(list(turn_metrics), ensure_ascii=False) if turn_metrics is not None else None,
+                    )
+                )
+                if rs_res != py_res:
+                    _rust_log.warning("ATC_RUST_CURATION shadow diff (signals) py=%s rs=%s", py_res, rs_res)
+        except Exception as exc:
+            _rust_log.warning("ATC_RUST_CURATION shadow error (signals): %s", exc)
+    return py_res
+
+
+def _detect_trajectory_signals_py(
+    messages: Sequence[Dict[str, Any]],
+    tool_outcomes: Optional[Dict[str, str]] = None,
+    *,
+    verification_info: Optional[Dict[str, Any]] = None,
+    tool_definitions: Optional[Sequence[Dict[str, Any]]] = None,
+    turn_metrics: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Pure-Python deterministic O(N) trajectory anti-pattern detector."""
     tool_out_by_id: Dict[str, str] = {}
     tool_msg_err_by_id: Dict[str, bool] = {}
     for m in messages:
@@ -789,9 +840,25 @@ def derive_outcome_and_verdict(
     turn_metrics: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Compute (outcome, verification_info, heuristic_judge_verdict)."""
+    from .rust_bridge import get_native_module, get_rust_mode, log as _rust_log
+
+    rust_mode = get_rust_mode("ATC_RUST_CURATION")
+    if rust_mode == "on":
+        native = get_native_module()
+        if native is not None and hasattr(native, "derive_outcome_and_verdict_json"):
+            rs_obj = json.loads(
+                native.derive_outcome_and_verdict_json(
+                    json.dumps(list(messages), ensure_ascii=False),
+                    json.dumps(tool_outcomes, ensure_ascii=False),
+                    json.dumps(list(tool_definitions), ensure_ascii=False) if tool_definitions is not None else None,
+                    json.dumps(list(turn_metrics), ensure_ascii=False) if turn_metrics is not None else None,
+                )
+            )
+            return rs_obj["outcome"], rs_obj["verification"], rs_obj["verdict"]
+
     verif = detect_verification(messages, tool_outcomes)
     has_verification = verif["has_verification"]
-    sig_info = detect_trajectory_signals(
+    sig_info = _detect_trajectory_signals_py(
         messages,
         tool_outcomes,
         verification_info=verif,
@@ -880,6 +947,26 @@ def derive_outcome_and_verdict(
         "goal_completeness": goal_completeness,
         "_signals_detail": sig_info,
     }
+    if rust_mode == "shadow":
+        try:
+            native = get_native_module()
+            if native is not None and hasattr(native, "derive_outcome_and_verdict_json"):
+                rs_obj = json.loads(
+                    native.derive_outcome_and_verdict_json(
+                        json.dumps(list(messages), ensure_ascii=False),
+                        json.dumps(tool_outcomes, ensure_ascii=False),
+                        json.dumps(list(tool_definitions), ensure_ascii=False) if tool_definitions is not None else None,
+                        json.dumps(list(turn_metrics), ensure_ascii=False) if turn_metrics is not None else None,
+                    )
+                )
+                if (rs_obj["outcome"], rs_obj["verification"], rs_obj["verdict"]) != (outcome, verif, verdict):
+                    _rust_log.warning(
+                        "ATC_RUST_CURATION shadow diff (verdict) py=%s rs=%s",
+                        (outcome, verif, verdict),
+                        (rs_obj["outcome"], rs_obj["verification"], rs_obj["verdict"]),
+                    )
+        except Exception as exc:
+            _rust_log.warning("ATC_RUST_CURATION shadow error (verdict): %s", exc)
     return outcome, verif, verdict
 
 

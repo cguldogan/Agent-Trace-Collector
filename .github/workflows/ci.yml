@@ -42,4 +42,22 @@ jobs:
           node --version
 
       - name: Run collector unit & privacy firewall test suite
-        run: python -m unittest -v tests/test_collector.py
+        run: python -m unittest discover -s tests -v
+
+  rust-test:
+    name: Rust Core Tests & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Run atc-core tests & clippy
+        working-directory: rust
+        run: |
+          cargo clippy -p atc-core --all-targets -- -D warnings
+          cargo test -p atc-core

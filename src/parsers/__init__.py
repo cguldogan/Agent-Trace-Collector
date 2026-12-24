@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import getpass
+import json as _json
 import os
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import curation as _curation_mod
 from ..curation import derive_outcome_and_verdict
-from ..media import extract_media_from_messages, media_capture_enabled
+from ..media import default_media_root, extract_media_from_messages, media_capture_enabled
 from ..privacy import WORKSPACE, SessionPrivacyFirewall
+from ..rust_bridge import get_native_module, get_rust_mode, log as _rust_log
 from ..sft_pipeline import (
     _fast_msgs_chars,
     normalize_call_result_pairing,
@@ -337,3 +340,116 @@ def finalize_session(
         messages=scrubbed_messages,
         metadata=meta,
     )
+
+
+def rust_parser_env_kwargs() -> Dict[str, Any]:
+    """Collect current host/env settings so Rust parsers match Python defaults 1:1."""
+    host_home = (os.environ.get("HOST_HOME") or os.path.expanduser("~")).rstrip("/")
+    host_user = os.environ.get("HOST_USER")
+    if not host_user:
+        try:
+            host_user = getpass.getuser()
+        except Exception:
+            host_user = ""
+    salt = os.environ.get("REDACT_SALT") or "sft-surrogate-salt"
+    m_enabled = media_capture_enabled()
+    m_root = str(default_media_root()) if m_enabled else None
+    ignore_proj = os.environ.get("TRACE_IGNORE_PROJECTS", "")
+    return {
+        "host_home": host_home or None,
+        "host_user": host_user or None,
+        "salt": salt,
+        "media_enabled": m_enabled,
+        "media_root": m_root,
+        "ignore_projects": ignore_proj,
+    }
+
+
+def sessions_from_rust_json(raw_json: str) -> List[NormalizedSession]:
+    """Reconstruct `List[NormalizedSession]` from the Rust PyO3 JSON array."""
+    rows = _json.loads(raw_json)
+    if not isinstance(rows, list):
+        return []
+    out: List[NormalizedSession] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        out.append(NormalizedSession(**item))
+    return out
+
+
+def _normalize_shadow_dict(d: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize ephemeral fallback timestamps only if close to wall-clock now."""
+    out = dict(d)
+    now = datetime.now(timezone.utc)
+    for k in ("started_at", "updated_at"):
+        v = out.get(k)
+        if isinstance(v, str):
+            try:
+                dt = datetime.fromisoformat(v)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if abs((now - dt).total_seconds()) < 5.0:
+                    out[k] = "<NOW>"
+            except Exception:
+                pass
+    return out
+
+
+def compare_shadow_sessions(
+    agent: str,
+    source_key: str,
+    py_sessions: List[NormalizedSession],
+    rs_sessions: List[NormalizedSession],
+) -> None:
+    """Log a warning if Python and Rust parser outputs diverge in `shadow` mode."""
+    if len(py_sessions) != len(rs_sessions):
+        _rust_log.warning(
+            "ATC_RUST_PARSERS shadow count diff agent=%s source=%s py=%d rs=%d",
+            agent,
+            source_key,
+            len(py_sessions),
+            len(rs_sessions),
+        )
+        return
+    for py_s, rs_s in zip(py_sessions, rs_sessions):
+        py_d = _normalize_shadow_dict(asdict(py_s))
+        rs_d = _normalize_shadow_dict(asdict(rs_s))
+        if py_d != rs_d:
+            diff_keys = [k for k in py_d if py_d.get(k) != rs_d.get(k)]
+            _rust_log.warning(
+                "ATC_RUST_PARSERS shadow diff agent=%s id=%s keys=%s",
+                agent,
+                py_s.id,
+                diff_keys,
+            )
+
+
+def run_rust_parser_mode(
+    agent: str,
+    source_key: str,
+    rust_fn_name: str,
+    rust_args: Tuple[Any, ...],
+    rust_kwargs: Dict[str, Any],
+    py_runner: Any,
+) -> List[NormalizedSession]:
+    """Execute a parser under `ATC_RUST_PARSERS` (`off` | `shadow` | `on`)."""
+    mode = get_rust_mode("ATC_RUST_PARSERS")
+    if mode == "off":
+        return py_runner()
+    native = get_native_module()
+    rust_fn = getattr(native, rust_fn_name, None) if native is not None else None
+    if rust_fn is None:
+        return py_runner()
+    env_kw = rust_parser_env_kwargs()
+    merged_kw = {**env_kw, **rust_kwargs}
+    if mode == "on":
+        return sessions_from_rust_json(rust_fn(*rust_args, **merged_kw))
+    # shadow mode
+    py_res = py_runner()
+    try:
+        rs_res = sessions_from_rust_json(rust_fn(*rust_args, **merged_kw))
+        compare_shadow_sessions(agent, source_key, py_res, rs_res)
+    except Exception as exc:
+        _rust_log.warning("ATC_RUST_PARSERS shadow error agent=%s source=%s: %s", agent, source_key, exc)
+    return py_res

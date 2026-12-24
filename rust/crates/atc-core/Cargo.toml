@@ -1,0 +1,19 @@
+[package]
+name = "atc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-performance Rust core for Agent Trace Collector (privacy firewall, tech-stack detector, pricing, media EXIF stripper)"
+
+[dependencies]
+aho-corasick = "1.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+fancy-regex = "0.14"
+hex = "0.4"
+hmac = "0.12"
+regex = "1.11"
+rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"

@@ -11,3 +11,7 @@ venv/
 *.egg-info/
 *.log
 .DS_Store
+rust/target/
+src/_atc_rust*.so
+src/_atc_rust*.dylib
+src/_atc_rust*.pyd

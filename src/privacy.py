@@ -431,6 +431,10 @@ class SessionPrivacyFirewall:
         self._mac_map: Dict[str, str] = {}
         self._phone_map: Dict[str, str] = {}
         self._ner_vault: Dict[str, str] = {}
+        self._ner_counts: Counter = Counter()
+        self._rust_fw: Any = None
+        self._rust_shadow_fw: Any = None
+        self._in_py_scrub_messages: bool = False
         if ner_scanner is not None:
             self._ner_scanner = ner_scanner
         else:
@@ -508,6 +512,24 @@ class SessionPrivacyFirewall:
     def scrub_text(self, text: str, is_assistant_target: bool = False) -> str:
         if not text:
             return text
+        orig_text = text
+        rust_mode = "off"
+        if not self._in_py_scrub_messages:
+            from .rust_bridge import get_rust_mode
+
+            rust_mode = get_rust_mode("ATC_RUST_PRIVACY")
+            if rust_mode == "on":
+                rfw = self._get_rust_fw(shadow=False)
+                out = rfw.scrub_text(text, is_assistant_target=is_assistant_target)
+                self._sync_rust_audit(json.loads(rfw.audit_json()))
+                if self._ner_scanner is not None:
+                    before_ner = Counter(self._ner_counts)
+                    out = self._ner_scanner.scrub_text_with_vault(out, self._ner_vault, self._ner_counts)
+                    for k, v in self._ner_counts.items():
+                        diff = v - before_ner.get(k, 0)
+                        if diff:
+                            self.audit.counts[k] += diff
+                return out
         if "\x00" in text:
             text = text.replace("\x00", "")
 
@@ -752,6 +774,20 @@ class SessionPrivacyFirewall:
         # 11. Optional Local NER PII fallback (only active when LOCAL_NER_PII_ENABLED=true or injected)
         if self._ner_scanner is not None:
             text = self._ner_scanner.scrub_text_with_vault(text, self._ner_vault, self.audit.counts)
+        elif rust_mode == "shadow" and not self._in_py_scrub_messages:
+            from .rust_bridge import log as _rust_log
+
+            try:
+                rs_out = self._get_rust_fw(shadow=True).scrub_text(
+                    orig_text, is_assistant_target=is_assistant_target
+                )
+                if rs_out != text:
+                    _rust_log.warning(
+                        "ATC_RUST_PRIVACY scrub_text shadow diff on session=%s",
+                        self.session_id,
+                    )
+            except Exception as exc:
+                _rust_log.warning("ATC_RUST_PRIVACY scrub_text shadow error on session=%s: %s", self.session_id, exc)
 
         return text
 
@@ -794,87 +830,170 @@ class SessionPrivacyFirewall:
                         return ".env/credential-cmd", False
         return None, False
 
+    def _get_rust_fw(self, *, shadow: bool = False) -> Any:
+        attr = "_rust_shadow_fw" if shadow else "_rust_fw"
+        rfw = getattr(self, attr, None)
+        if rfw is None:
+            from .rust_bridge import get_native_module
+
+            rfw = get_native_module().RustPrivacyFirewall(
+                self.session_id,
+                None,
+                list(self.roots),
+                self.host_home or None,
+                self.host_user or None,
+                self.salt.decode("utf-8", errors="replace"),
+            )
+            setattr(self, attr, rfw)
+        return rfw
+
+    def _sync_rust_audit(self, audit_dict: Dict[str, Any]) -> None:
+        self.audit.counts = Counter(audit_dict.get("redaction_counts") or {})
+        if self._ner_counts:
+            self.audit.counts.update(self._ner_counts)
+        self.audit.assistant_secret_hits = int(audit_dict.get("assistant_secret_hits") or 0)
+        self.audit.assistant_secret_turns = int(audit_dict.get("assistant_secret_turns") or 0)
+        self.audit.assistant_turn_count = int(audit_dict.get("assistant_turn_count") or 0)
+        self.audit.sensitive_files_read = set(audit_dict.get("sensitive_files_read") or ())
+        self.audit.sensitive_files_written = set(audit_dict.get("sensitive_files_written") or ())
+        self.audit.financial_records_detected = bool(audit_dict.get("financial_records_detected"))
+        self.audit.personal_mail_detected = bool(audit_dict.get("personal_mail_detected"))
+
+    def _run_rust_scrub_messages(
+        self, messages: List[Dict[str, Any]], *, shadow: bool = False
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        rfw = self._get_rust_fw(shadow=shadow)
+        cleaned_json, audit_json = rfw.scrub_messages_json(json.dumps(messages, ensure_ascii=False))
+        return json.loads(cleaned_json), json.loads(audit_json)
+
     def scrub_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Scrub a full OpenAI-style message trajectory in place/copy and populate self.audit."""
+        from .rust_bridge import get_rust_mode, log as _rust_log
+
+        rust_mode = get_rust_mode("ATC_RUST_PRIVACY")
+        if rust_mode == "on":
+            cleaned_messages, audit_dict = self._run_rust_scrub_messages(messages, shadow=False)
+            self._sync_rust_audit(audit_dict)
+            if self._ner_scanner is not None:
+                before_ner = Counter(self._ner_counts)
+                for msg in cleaned_messages:
+                    if isinstance(msg.get("content"), str):
+                        msg["content"] = self._ner_scanner.scrub_text_with_vault(
+                            msg["content"], self._ner_vault, self._ner_counts
+                        )
+                    if isinstance(msg.get("reasoning_content"), str):
+                        msg["reasoning_content"] = self._ner_scanner.scrub_text_with_vault(
+                            msg["reasoning_content"], self._ner_vault, self._ner_counts
+                        )
+                for k, v in self._ner_counts.items():
+                    diff = v - before_ner.get(k, 0)
+                    if diff:
+                        self.audit.counts[k] += diff
+            return cleaned_messages
+
         sensitive_call_ids: Dict[str, str] = {}
         cleaned_messages: List[Dict[str, Any]] = []
 
-        for msg in messages:
-            role = msg.get("role", "")
-            is_target = role == "assistant"
-            if is_target:
-                self.audit.assistant_turn_count += 1
-            hits_before = self.audit.assistant_secret_hits
-            new_msg = dict(msg)
+        self._in_py_scrub_messages = True
+        try:
+            for msg in messages:
+                role = msg.get("role", "")
+                is_target = role == "assistant"
+                if is_target:
+                    self.audit.assistant_turn_count += 1
+                hits_before = self.audit.assistant_secret_hits
+                new_msg = dict(msg)
 
-            # Check tool_calls BEFORE scrubbing paths so we recognize .env / .ssh / auth.json
-            if role == "assistant" and isinstance(msg.get("tool_calls"), list):
-                new_calls = []
-                for tc in msg["tool_calls"]:
-                    tc_copy = dict(tc)
-                    fn = dict(tc.get("function") or {})
-                    call_id = str(tc.get("id") or "")
-                    tname = str(fn.get("name") or "")
-                    raw_args = fn.get("arguments", "{}")
-                    parsed_ok = False
-                    parsed_args: Any = None
-                    if isinstance(raw_args, str):
-                        try:
-                            parsed_args = json.loads(raw_args)
-                            parsed_ok = True
-                        except Exception:
-                            parsed_ok = False
-                    else:
-                        parsed_args = raw_args
-                        parsed_ok = True
-
-                    sens_label, is_write = self._inspect_tool_call_sensitivity(
-                        tname, parsed_args if parsed_ok else raw_args
-                    )
-                    if sens_label:
-                        if is_write:
-                            self.audit.sensitive_files_written.add(sens_label)
+                # Check tool_calls BEFORE scrubbing paths so we recognize .env / .ssh / auth.json
+                if role == "assistant" and isinstance(msg.get("tool_calls"), list):
+                    new_calls = []
+                    for tc in msg["tool_calls"]:
+                        tc_copy = dict(tc)
+                        fn = dict(tc.get("function") or {})
+                        call_id = str(tc.get("id") or "")
+                        tname = str(fn.get("name") or "")
+                        raw_args = fn.get("arguments", "{}")
+                        parsed_ok = False
+                        parsed_args: Any = None
+                        if isinstance(raw_args, str):
+                            try:
+                                parsed_args = json.loads(raw_args)
+                                parsed_ok = True
+                            except Exception:
+                                parsed_ok = False
                         else:
-                            self.audit.sensitive_files_read.add(sens_label)
-                        if call_id:
-                            sensitive_call_ids[call_id] = sens_label
-                    # Scrub JSON arguments while preserving valid JSON string encoding
-                    if parsed_ok:
-                        scrubbed_args = self.scrub_value(parsed_args, is_assistant_target=True)
-                        fn["arguments"] = json.dumps(scrubbed_args, ensure_ascii=False)
-                    else:
-                        fn["arguments"] = self.scrub_text(str(raw_args), is_assistant_target=True)
-                    tc_copy["function"] = fn
-                    new_calls.append(tc_copy)
-                new_msg["tool_calls"] = new_calls
+                            parsed_args = raw_args
+                            parsed_ok = True
 
-            # Blank entire tool result if it came from reading a sensitive file
-            if role == "tool":
-                call_id = str(msg.get("tool_call_id") or "")
-                if call_id in sensitive_call_ids:
-                    label = sensitive_call_ids[call_id]
-                    new_msg["content"] = (
-                        f"# Sensitive file content omitted for SFT privacy safety ({label})\n"
-                        "EXAMPLE_KEY=example_value"
+                        sens_label, is_write = self._inspect_tool_call_sensitivity(
+                            tname, parsed_args if parsed_ok else raw_args
+                        )
+                        if sens_label:
+                            if is_write:
+                                self.audit.sensitive_files_written.add(sens_label)
+                            else:
+                                self.audit.sensitive_files_read.add(sens_label)
+                            if call_id:
+                                sensitive_call_ids[call_id] = sens_label
+                        # Scrub JSON arguments while preserving valid JSON string encoding
+                        if parsed_ok:
+                            scrubbed_args = self.scrub_value(parsed_args, is_assistant_target=True)
+                            fn["arguments"] = json.dumps(scrubbed_args, ensure_ascii=False)
+                        else:
+                            fn["arguments"] = self.scrub_text(str(raw_args), is_assistant_target=True)
+                        tc_copy["function"] = fn
+                        new_calls.append(tc_copy)
+                    new_msg["tool_calls"] = new_calls
+
+                # Blank entire tool result if it came from reading a sensitive file
+                if role == "tool":
+                    call_id = str(msg.get("tool_call_id") or "")
+                    if call_id in sensitive_call_ids:
+                        label = sensitive_call_ids[call_id]
+                        new_msg["content"] = (
+                            f"# Sensitive file content omitted for SFT privacy safety ({label})\n"
+                            "EXAMPLE_KEY=example_value"
+                        )
+                        self.audit.counts["sensitive_file_blanked"] += 1
+                        cleaned_messages.append(new_msg)
+                        continue
+
+                if isinstance(new_msg.get("content"), str):
+                    new_msg["content"] = self.scrub_text(new_msg["content"], is_assistant_target=is_target)
+                elif new_msg.get("content") is not None:
+                    new_msg["content"] = self.scrub_value(new_msg["content"], is_assistant_target=is_target)
+
+                if isinstance(new_msg.get("reasoning_content"), str):
+                    new_msg["reasoning_content"] = self.scrub_text(
+                        new_msg["reasoning_content"], is_assistant_target=is_target
                     )
-                    self.audit.counts["sensitive_file_blanked"] += 1
-                    cleaned_messages.append(new_msg)
-                    continue
 
-            if isinstance(new_msg.get("content"), str):
-                new_msg["content"] = self.scrub_text(new_msg["content"], is_assistant_target=is_target)
-            elif new_msg.get("content") is not None:
-                new_msg["content"] = self.scrub_value(new_msg["content"], is_assistant_target=is_target)
+                if is_target and self.audit.assistant_secret_hits > hits_before:
+                    self.audit.assistant_secret_turns += 1
 
-            if isinstance(new_msg.get("reasoning_content"), str):
-                new_msg["reasoning_content"] = self.scrub_text(
-                    new_msg["reasoning_content"], is_assistant_target=is_target
-                )
+                cleaned_messages.append(new_msg)
+        finally:
+            self._in_py_scrub_messages = False
 
-            if is_target and self.audit.assistant_secret_hits > hits_before:
-                self.audit.assistant_secret_turns += 1
-
-            cleaned_messages.append(new_msg)
+        if rust_mode == "shadow" and self._ner_scanner is None:
+            try:
+                rust_msgs, rust_audit = self._run_rust_scrub_messages(messages, shadow=True)
+                py_audit = self.audit.to_dict()
+                if (
+                    rust_msgs != cleaned_messages
+                    or rust_audit.get("privacy_quarantine") != py_audit.get("privacy_quarantine")
+                    or rust_audit.get("redaction_counts") != py_audit.get("redaction_counts")
+                ):
+                    _rust_log.warning(
+                        "ATC_RUST_PRIVACY shadow diff on session=%s py_quar=%s rs_quar=%s py_counts=%s rs_counts=%s",
+                        self.session_id,
+                        py_audit.get("privacy_quarantine"),
+                        rust_audit.get("privacy_quarantine"),
+                        py_audit.get("redaction_counts"),
+                        rust_audit.get("redaction_counts"),
+                    )
+            except Exception as exc:
+                _rust_log.warning("ATC_RUST_PRIVACY shadow error on session=%s: %s", self.session_id, exc)
 
         return cleaned_messages
 
@@ -1211,10 +1330,16 @@ def _compiled_user_leak_re(user: str) -> Optional[re.Pattern]:
 
 def verify_zero_leaks(serialized_json: str, host_user: Optional[str] = None) -> List[str]:
     """Hard pre-export safety gate: returns a list of leak reasons if ANY raw PII/secret survived."""
+    from .rust_bridge import get_native_module, get_rust_mode, log as _rust_log
+
+    user = host_user or os.environ.get("HOST_USER") or ""
+    rust_mode = get_rust_mode("ATC_RUST_PRIVACY")
+    if rust_mode == "on":
+        return list(get_native_module().verify_zero_leaks(serialized_json, user or None))
+
     leaks: List[str] = []
     if "/Users/" in serialized_json and HOME_PATH_RE.search(serialized_json):
         leaks.append("unredacted /Users/<name> path")
-    user = host_user or os.environ.get("HOST_USER") or ""
     user_re = _compiled_user_leak_re(user)
     if user_re is not None and user_re.search(serialized_json):
         leaks.append("unredacted host username")
@@ -1227,4 +1352,11 @@ def verify_zero_leaks(serialized_json: str, host_user: Optional[str] = None) -> 
         for name, pattern, _prefix in VENDOR_PATTERNS:
             if pattern.search(serialized_json):
                 leaks.append(f"unredacted vendor secret ({name})")
+    if rust_mode == "shadow":
+        try:
+            rs_leaks = list(get_native_module().verify_zero_leaks(serialized_json, user or None))
+            if rs_leaks != leaks:
+                _rust_log.warning("ATC_RUST_PRIVACY verify_zero_leaks shadow diff py=%s rs=%s", leaks, rs_leaks)
+        except Exception as exc:
+            _rust_log.warning("ATC_RUST_PRIVACY verify_zero_leaks shadow error: %s", exc)
     return leaks

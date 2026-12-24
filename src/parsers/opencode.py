@@ -23,7 +23,7 @@ import tempfile
 from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session, parse_iso_ts
+from . import NormalizedSession, finalize_session, parse_iso_ts, run_rust_parser_mode
 
 
 # Tables the parser may read. Everything else (OpenCode/Kilo `credential` with plaintext provider keys,
@@ -528,6 +528,33 @@ def _session_needs_ingest(
 
 
 def parse_opencode_db(
+    root_dir: str,
+    *,
+    db_filename: str = "opencode.db",
+    agent: str = "opencode",
+    known_sessions: Optional[Dict[str, Tuple[Optional[str], int]]] = None,
+) -> List[NormalizedSession]:
+    ks_json = (
+        json.dumps({k: [v[0], int(v[1])] for k, v in known_sessions.items()})
+        if known_sessions
+        else None
+    )
+    return run_rust_parser_mode(
+        agent,
+        os.path.join(root_dir, db_filename),
+        "parse_opencode_db_json",
+        (root_dir,),
+        {"db_filename": db_filename, "agent": agent, "known_sessions_json": ks_json},
+        lambda: _parse_opencode_db_py(
+            root_dir,
+            db_filename=db_filename,
+            agent=agent,
+            known_sessions=known_sessions,
+        ),
+    )
+
+
+def _parse_opencode_db_py(
     root_dir: str,
     *,
     db_filename: str = "opencode.db",

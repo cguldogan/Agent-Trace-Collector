@@ -19,7 +19,7 @@ import re
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import NormalizedSession, finalize_session, scandir_files_with_stat
+from . import NormalizedSession, finalize_session, run_rust_parser_mode, scandir_files_with_stat
 
 # High-volume non-DAG telemetry event types in Claude Code JSONLs (never carry message parentUuid links).
 # Note: `"type":"attachment"` and `"type":"system"` (including `compact_boundary`) DO participate in
@@ -119,6 +119,17 @@ def _detect_subagent_lineage(path: str) -> Tuple[bool, Optional[str]]:
 
 
 def parse_claude_file(path: str) -> List[NormalizedSession]:
+    return run_rust_parser_mode(
+        "claude-code",
+        path,
+        "parse_claude_file_json",
+        (path,),
+        {},
+        lambda: _parse_claude_file_py(path),
+    )
+
+
+def _parse_claude_file_py(path: str) -> List[NormalizedSession]:
     is_subagent, parent_id = _detect_subagent_lineage(path)
     base_id = os.path.splitext(os.path.basename(path))[0]
 
