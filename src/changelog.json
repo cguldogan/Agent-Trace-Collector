@@ -6,7 +6,7 @@
     {
       "version": "2.0.0",
       "date": "2026-12-24",
-      "title": "Pure Rust Standalone Runtime (`atc`): Single 12 MB Binary, ~24x Lower Web RAM, Heap-Trimmed Worker & Zero Python/OpenSSL Dependencies",
+      "title": "Pure Rust Standalone Runtime (`atc`): Single 12 MB Binary, ~14x Lower Web RAM, Heap-Trimmed Worker & Zero Python/OpenSSL Dependencies",
       "highlights": [
         {
           "tag": "Architecture",
@@ -15,8 +15,8 @@
         },
         {
           "tag": "Performance",
-          "title": "3 MiB Web / 39 MiB Worker RAM (`MALLOC_ARENA_MAX=2` + `malloc_trim`), ~2x Smaller Image & Sub-Second Scans",
-          "desc": "Cuts live web RAM from ~72 MiB to ~3 MiB (~24x lower) and idle worker RAM from ~124 MiB to ~39 MiB (~3.2x lower) via `MALLOC_ARENA_MAX=2` and glibc `malloc_trim(0)` after scan, judge, backup, and export bursts; shrinks the container image from 318 MB to 169 MB, runs idle 600-file scans in ~50 ms, and ingests 100+ MB mega-sessions up to 8.4x faster."
+          "title": "~5 MiB Web / ~39 MiB Worker RAM (`MALLOC_ARENA_MAX=2` + `malloc_trim`), ~2x Smaller Image & Sub-Second Scans",
+          "desc": "Cuts steady-state web RAM from ~72 MiB to ~5 MiB (~14x lower) and idle worker RAM from ~124 MiB to ~39 MiB (~3.2x lower) via `MALLOC_ARENA_MAX=2` and glibc `malloc_trim(0)` after scan, judge, backup, and export bursts; shrinks the container image from 318 MB to 169 MB, runs idle 600-file scans in ~50 ms, and ingests 100+ MB mega-sessions up to 8.4x faster."
         },
         {
           "tag": "Export & TLS",
