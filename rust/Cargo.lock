@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "atc-cli"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "atc-core",
  "atc-db",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "atc-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "atc-db"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "atc-core",
  "chrono",

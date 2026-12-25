@@ -1,8 +1,20 @@
 {
-  "version": "2.1.0",
+  "version": "2.1.1",
   "released_at": "2026-12-25",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "2.1.1",
+      "date": "2026-12-25",
+      "title": "Recycle Inflated Postgres Wire Buffers After Backups, Exports & Mega-Sessions",
+      "highlights": [
+        {
+          "tag": "Performance",
+          "title": "Reclaim Idle Worker RAM After 4-Hourly Backups & Mega-Session Queries",
+          "desc": "Calls deadpool_postgres::Object::take(client) after archive backup snapshots, dataset exports, and mega-session reads/upserts (plus lowers default BACKUP_CURSOR_ITERSIZE from 8 to 2) so tokio-postgres wire buffers do not remain pinned in idle pooled connections, pairing with glibc malloc_trim(0) to drop idle worker RSS sharply."
+        }
+      ]
+    },
     {
       "version": "2.1.0",
       "date": "2026-12-25",

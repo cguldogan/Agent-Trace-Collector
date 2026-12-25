@@ -54,7 +54,7 @@ pub async fn export_backup_snapshot(
     let cursor_itersize: i64 = env::var("BACKUP_CURSOR_ITERSIZE")
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(8)
+        .unwrap_or(2)
         .max(1);
 
     let mut client = store.pool().get().await?;
@@ -116,6 +116,10 @@ pub async fn export_backup_snapshot(
         Ok(written)
     }
     .await;
+
+    // Discard this pooled connection so tokio-postgres does not retain its expanded
+    // multi-MB BytesMut wire buffer from streaming mega-sessions in the idle pool.
+    let _ = deadpool_postgres::Object::take(client);
 
     let written = match write_res {
         Ok(n) => n,

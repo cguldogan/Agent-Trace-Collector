@@ -717,6 +717,9 @@ impl PostgresTraceStore {
             )
             .await?;
         tx.commit().await?;
+        if size_bytes >= 8 * 1024 * 1024 {
+            let _ = deadpool_postgres::Object::take(client);
+        }
         if upserted > 0 {
             self.invalidate_stats_cache();
         }
@@ -1587,10 +1590,14 @@ WHERE (
         let row = client
             .query_opt("SELECT messages FROM sessions WHERE id = $1", &[&session_id])
             .await?;
-        Ok(row
+        let msgs = row
             .and_then(|r| r.try_get::<_, Option<Value>>("messages").ok().flatten())
             .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if msgs.len() >= 300 {
+            let _ = deadpool_postgres::Object::take(client);
+        }
+        Ok(msgs)
     }
 
     /// Save LLM judge verdict and optionally auto-scrub semantic PII spans in-place.
@@ -3546,7 +3553,17 @@ WHERE (
         let row = client
             .query_opt("SELECT * FROM sessions WHERE id = $1", &[&session_id])
             .await?;
-        Ok(row.map(|r| row_to_json(&r)))
+        let out = row.map(|r| row_to_json(&r));
+        if out
+            .as_ref()
+            .and_then(|v| v.get("message_count"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            >= 300
+        {
+            let _ = deadpool_postgres::Object::take(client);
+        }
+        Ok(out)
     }
 
     /// Fetch session metadata and (when oversized or explicitly requested) slice `messages`
@@ -4498,6 +4515,7 @@ WHERE (
         }
         tx.execute("CLOSE export_stream_cursor", &[]).await?;
         tx.commit().await?;
+        let _ = deadpool_postgres::Object::take(client);
         Ok(count)
     }
 
