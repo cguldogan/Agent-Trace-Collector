@@ -26,6 +26,7 @@ ENV APP_DIR=/app/src \
     PORT=8430 \
     EXPORTS_DIR=/app/exports \
     CERTS_DIR=/app/certs \
+    MALLOC_ARENA_MAX=2 \
     RUST_LOG=info
 
 RUN mkdir -p /app/exports /app/certs

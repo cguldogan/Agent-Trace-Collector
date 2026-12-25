@@ -2731,6 +2731,7 @@ async fn handle_post_export(
     });
 
     let out_dir_str = out_dir.to_string_lossy().to_string();
+    crate::worker::trim_process_heap();
     let run_row = match state
         .store
         .record_export_run(

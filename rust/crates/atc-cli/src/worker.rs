@@ -396,6 +396,22 @@ pub fn should_tombstone_missing(seen_count: usize, active_known_count: usize) ->
     seen_count > 0 || active_known_count <= 2
 }
 
+/// Ask glibc to return freed heap arenas/pages to the OS after large scan/judge/backup bursts.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim_process_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no pointer arguments.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+/// No-op heap trim on non-glibc platforms (e.g., macOS / musl).
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim_process_heap() {}
+
 /// Write an atomic rolling `.jsonl.gz` snapshot honoring `BACKUP_MIN_INTERVAL_SEC` (default 14400s).
 pub async fn maybe_run_archive_backup(
     store: &PostgresTraceStore,
@@ -439,7 +455,7 @@ pub async fn maybe_run_archive_backup(
         }
     }
 
-    match store.export_backup_snapshot(&bpath, None).await {
+    let res = match store.export_backup_snapshot(&bpath, None).await {
         Ok(written) => {
             if written > 0 {
                 mark_archive_backup_dirty(false);
@@ -455,7 +471,9 @@ pub async fn maybe_run_archive_backup(
             warn!("archive backup snapshot failed: {exc}");
             0
         }
-    }
+    };
+    trim_process_heap();
+    res
 }
 
 #[derive(Debug, Clone, Default)]
@@ -870,6 +888,8 @@ pub async fn run_scan_cycle(
         )
         .await;
     }
+
+    trim_process_heap();
 
     Ok(ScanCycleStats {
         files_ingested: total_files_ingested,
@@ -1434,6 +1454,7 @@ pub async fn run_llm_judge_batch(
     if run_backup && !dry_run && total_scored > 0 {
         maybe_run_archive_backup(store, false, true, None, None).await;
     }
+    trim_process_heap();
 
     JudgeBatchStats {
         scored: total_scored,
@@ -1667,6 +1688,7 @@ pub async fn run_auto_scrub_quarantined(
         }
     }
     info!("Auto-scrub quarantined finished: promoted={promoted} kept_quarantined={kept}");
+    trim_process_heap();
     AutoScrubStats {
         promoted,
         kept_quarantined: kept,
@@ -1953,6 +1975,7 @@ pub async fn run_tech_tag_verification(
     info!(
         "LLM tech-stack verification complete: verified={verified_total} failed={failed_total}"
     );
+    trim_process_heap();
     TechVerifyStats {
         verified: verified_total,
         failed: failed_total,
