@@ -7,7 +7,7 @@
   <title>Agent Trace Collector — Privacy-Safe Multi-Agent SFT &amp; RL Dataset Platform</title>
   <meta name="description" content="Privacy-safe multi-agent coding trajectory archive &amp; SFT/DPO/GRPO/RL dataset builder for NVIDIA CUDA and Apple Silicon MLX. Supports Claude Code, Codex, OpenCode, Kilo Code, OMP, Antigravity, and GitHub Copilot CLI." />
   <meta property="og:title" content="Agent Trace Collector v2.0.0" />
-  <meta property="og:description" content="Continuously archive coding-agent trajectories into PostgreSQL 16 (JSONB), scrub secrets pre-ingest with format-preserving surrogates, and export 9 post-training formats for CUDA &amp; Apple Silicon MLX." />
+  <meta property="og:description" content="Pure-Rust coding-agent trajectory archive into PostgreSQL 16 (JSONB) (~5 MiB web RAM), SIMD pre-ingest privacy firewall, and 17 post-training formats + Apache Parquet for NVIDIA CUDA, NeMo &amp; Apple Silicon MLX." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://cguldogan.github.io/Agent-Trace-Collector/" />
   <meta property="og:image" content="https://cguldogan.github.io/Agent-Trace-Collector/assets/dashboard-overview.jpg" />
@@ -719,7 +719,7 @@
     <section class="hero">
       <div class="container">
         <div class="eyebrow">
-          <strong>Local-First</strong> &middot; PostgreSQL 16 JSONB Archive &middot; SFT / DPO / GRPO / RL Dataset Builder
+          <strong>Pure Rust (<code>atc</code>)</strong> &middot; Local-First &middot; PostgreSQL 16 JSONB &middot; 17 SFT / DPO / GRPO / NeMo / Parquet Formats
         </div>
         <h1>
           Turn Everyday Coding-Agent Sessions into <span class="gradient-accent">Privacy-Safe Post-Training Datasets</span>
@@ -733,9 +733,10 @@
           <a class="btn" href="https://github.com/cguldogan/Agent-Trace-Collector" target="_blank" rel="noopener">View Source &amp; Docs</a>
         </div>
         <div class="pill-strip">
+          <span class="pill"><b>Pure Rust</b> ~5 MiB Web RAM &middot; Zero Python</span>
           <span class="pill"><b>7 Agents</b> Unified to OpenAI Schema</span>
-          <span class="pill"><b>Pre-Ingest</b> Zero-Leak HMAC Firewall</span>
-          <span class="pill"><b>9 Formats</b> SFT &middot; DPO &middot; GRPO &middot; veRL &middot; MLX</span>
+          <span class="pill"><b>Pre-Ingest</b> SIMD Zero-Leak Firewall</span>
+          <span class="pill"><b>17 Formats</b> SFT &middot; DPO &middot; GRPO &middot; NeMo &middot; Parquet</span>
           <span class="pill"><b>38 Stacks</b> Outcome-Correlated Detector v3</span>
           <span class="pill"><b>LLM Optional</b> <code>LLM_ENABLED=false</code> Ready</span>
         </div>
@@ -834,23 +835,23 @@
             </div>
           </article>
 
-          <!-- 4. 9 Post-Training Export Formats -->
+          <!-- 4. 17 Post-Training Export Formats + Pure-Rust Parquet -->
           <article class="card">
             <div class="card-head">
               <span class="card-icon icon-blue">04</span>
-              <span class="card-tag">CUDA &amp; Apple Silicon</span>
+              <span class="card-tag">CUDA, NeMo &amp; MLX</span>
             </div>
-            <h3>9 Post-Training Export Formats</h3>
+            <h3>17 Post-Training Formats, Pure-Rust Parquet &amp; NeMo YAML Sidecars</h3>
             <p>
-              Synthesizes OpenAI <code>tools</code> JSON Schemas, enforces strict <code>tool_calls</code> &harr; <code>tool</code> pairing, budgets <code>16k</code>&ndash;<code>128k</code> student context windows, and exports SFT (<code>opencode-sft/v2</code>), Preference (<code>DPO</code>/<code>ORPO</code>/<code>CPO</code>), <code>GRPO</code>, <code>KTO</code>, <code>Online RL</code>, <code>PRM</code>, <code>LLaMA-Factory</code>, <code>veRL</code>, and <code>NeMo SteerLM</code>.
+              Synthesizes OpenAI <code>tools</code> JSON Schemas, enforces strict <code>tool_calls</code> &harr; <code>tool</code> pairing, supports turn-level loss masking &amp; reasoning history controls, budgets <code>16k</code>&ndash;<code>128k</code> context windows, and exports JSONL + native Apache Parquet across SFT, Preference (<code>DPO</code>/<code>ORPO</code>/<code>CPO</code>), <code>GRPO</code>, <code>KTO</code>, <code>veRL</code>, <code>LLaMA-Factory</code>, <code>PRM</code>, 8 <strong>NVIDIA-NeMo</strong> formats (RL, Gym, SteerLM, Energon, Megatron Packed, Polar, Tool Eval), and <code>ATIF-v1.7</code> &mdash; with 6 ready-to-run YAML training configs.
             </p>
             <div class="chip-list">
-              <span class="chip chip-blue">TRL</span>
-              <span class="chip chip-blue">Unsloth</span>
-              <span class="chip chip-blue">Axolotl</span>
+              <span class="chip chip-blue">NVIDIA NeMo</span>
+              <span class="chip chip-blue">Apache Parquet</span>
+              <span class="chip chip-blue">ATIF-v1.7</span>
+              <span class="chip chip-blue">TRL / Unsloth</span>
               <span class="chip chip-blue">LLaMA-Factory</span>
               <span class="chip chip-blue">veRL</span>
-              <span class="chip chip-blue">NeMo SteerLM</span>
               <span class="chip chip-purple">mlx-lm-lora</span>
             </div>
           </article>
@@ -872,44 +873,45 @@
             </div>
           </article>
 
-          <!-- 6. Mobile-First & Browser-Trusted HTTPS -->
+          <!-- 6. Mobile-First, Pure-Rust TLS & Opt-In Token Proxy -->
           <article class="card">
             <div class="card-head">
               <span class="card-icon icon-green">06</span>
-              <span class="card-tag">Local CA + Tailscale</span>
+              <span class="card-tag">Pure-Rust TLS + Proxy</span>
             </div>
-            <h3>Mobile-First UI &amp; Browser-Trusted HTTPS</h3>
+            <h3>Mobile-First UI, Zero-OpenSSL HTTPS &amp; Token-First Proxy</h3>
             <p>
-              Touch-responsive card layouts and a full-screen <code>100dvh</code> Trace Drawer work cleanly on iPhone and Android without horizontal overflow. Dual HTTP/HTTPS multiplexing supports hot-reloaded 365-day Local Root CA certificates with one-tap iOS <code>.mobileconfig</code> profiles and zero-install Tailscale <code>*.ts.net</code> Let's Encrypt TLS.
+              Touch-responsive layouts and a <code>100dvh</code> Trace Drawer work cleanly on iPhone and Android. Pure-Rust <code>rustls</code>/<code>rcgen</code> dual HTTP/HTTPS multiplexing serves hot-reloaded 365-day Local Root CA certs (with iOS <code>.mobileconfig</code>) and Tailscale Let's Encrypt TLS in ~5 MiB RAM &mdash; plus an opt-in <code>/proxy/v1/*</code> token-ID/logprobs capture proxy.
             </p>
             <div class="chip-list">
+              <span class="chip chip-green">rustls / Zero OpenSSL</span>
               <span class="chip chip-green">.mobileconfig Root CA</span>
               <span class="chip chip-green">Tailscale Let's Encrypt</span>
-              <span class="chip">127.0.0.1 Default</span>
+              <span class="chip">/proxy/v1/*</span>
             </div>
           </article>
         </div>
 
-        <div class="pipeline-bar" aria-label="6-stage dataset pipeline overview">
+        <div class="pipeline-bar" aria-label="4-stage dataset pipeline overview">
           <div class="step">
             <span class="step-num">STAGE 01</span>
-            <strong>Ingest &amp; Rescue</strong>
-            <span>Read-only mounts + <code>LISTEN/NOTIFY</code> sub-second wakeups into Postgres 16 <code>JSONB</code>.</span>
+            <strong>Pure-Rust Ingest &amp; Rescue</strong>
+            <span>Single 12 MB <code>atc</code> binary: ~50 ms idle scans + <code>LISTEN/NOTIFY</code> wakeups into Postgres 16 <code>JSONB</code>.</span>
           </div>
           <div class="step">
             <span class="step-num">STAGE 02</span>
-            <strong>HMAC Privacy Scrub</strong>
+            <strong>SIMD HMAC Privacy Scrub</strong>
             <span>Session-consistent surrogates + sensitive credential payload blanking before DB write.</span>
           </div>
           <div class="step">
             <span class="step-num">STAGE 03</span>
             <strong>Score &amp; Tag 38 Stacks</strong>
-            <span>Deterministic verification &amp; anti-pattern heuristics + optional Local LLM Judge.</span>
+            <span>Deterministic verification, Compass anti-patterns &amp; user-correction mining + optional Local LLM Judge.</span>
           </div>
           <div class="step">
             <span class="step-num">STAGE 04</span>
-            <strong>Zero-Leak Export</strong>
-            <span>Tool-schema synthesis, context budgeting, repo-grouped split &amp; <code>verify_zero_leaks()</code>.</span>
+            <strong>17 Formats + Parquet Export</strong>
+            <span>Loss masking, context budgeting, deterministic SHA-256 splits, NeMo YAMLs &amp; <code>verify_zero_leaks()</code>.</span>
           </div>
         </div>
       </div>
