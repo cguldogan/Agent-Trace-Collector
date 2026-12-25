@@ -23,7 +23,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "server-auto", "service"] }
-parquet = { version = "54", default-features = false, features = ["snap", "flate2", "zstd"] }
+parquet = { version = "60", default-features = false, features = ["snap", "flate2-rust_backend", "zstd"] }
 rcgen = { version = "0.13", features = ["x509-parser"] }
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip"] }

@@ -1,8 +1,20 @@
 {
-  "version": "2.1.1",
+  "version": "2.1.2",
   "released_at": "2026-12-25",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "2.1.2",
+      "date": "2026-12-25",
+      "title": "Security: Upgrade Parquet Reader to v60.2 (Eliminates Vulnerable Transitive `thrift` Crate / CVE-2026-43868)",
+      "highlights": [
+        {
+          "tag": "Security",
+          "title": "Upgrade `parquet` v54 → v60.2 (`flate2-rust_backend`) & Drop Legacy `thrift` Dependency",
+          "desc": "Resolves GitHub Dependabot alert #1 (GHSA-2f9f-gq7v-9h6m / CVE-2026-43868) by upgrading the pure-Rust Parquet reader to v60.2, which replaces the legacy `thrift v0.17.0` crate with Apache Arrow-RS's built-in safe Thrift codec."
+        }
+      ]
+    },
     {
       "version": "2.1.1",
       "date": "2026-12-25",

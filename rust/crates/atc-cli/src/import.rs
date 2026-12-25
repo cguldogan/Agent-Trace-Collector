@@ -843,6 +843,8 @@ pub fn parquet_field_to_json(field: &Field) -> Value {
             Err(_) => Value::String(hex::encode(b.data())),
         },
         Field::Date(v) => json!(*v),
+        Field::TimeMillis(v) => json!(*v),
+        Field::TimeMicros(v) => json!(*v),
         Field::TimestampMillis(v) => json!(*v),
         Field::TimestampMicros(v) => json!(*v),
         Field::Group(row) => parquet_row_to_json(row),
