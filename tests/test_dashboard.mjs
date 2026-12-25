@@ -58,6 +58,22 @@ test('dashboard.html has single <script> tag, favicons, and valid JS syntax', ()
     '.tech-hit-mark.is-current',
     'drawer-tech-lens-btn',
     'onDrawerTechPinClick',
+    'id="tab-external"',
+    'EXTERNAL · ISOLATED',
+    'id="extImportBackdrop"',
+    'id="extDrawerBackdrop"',
+    'id="extExportBackdrop"',
+    'id="exBlendDetails"',
+    'id="exExcludeInfraErrors"',
+    'id="exExcludeRepetitionLoops"',
+    'id="exReasoningFidelity"',
+    'id="exDecontamLockbox"',
+    'openExtImportModal',
+    'renderExternalRecordsTable',
+    'openExternalRecordDrawer',
+    'renderExternalDrawerBody',
+    'triggerExternalExport',
+    'collectExternalBlendPayload',
   ]) {
     assert.ok(DASHBOARD_HTML.includes(marker), `dashboard.html missing expected marker: ${marker}`);
   }
@@ -636,4 +652,251 @@ test('Heuristic-Only Mode UI disables LLM actions and sets score_source', () => 
   assert.equal(els['heuristicModeInfoBanner'].classList.contains('hidden'), false);
   assert.ok(actionBtns.every((b) => b.disabled === true));
   assert.equal(sandbox.getBuilderFilters().score_source, 'heuristic');
+});
+
+test('External Dataset Explorer drawer renders SFT/DPO/GRPO safely and enforces opt-in blending', () => {
+  const script = SCRIPT_MATCHES[0][1];
+  const els = {};
+  let mockBlendRows = [];
+
+  function mkClassList() {
+    const s = new Set(['hidden']);
+    return {
+      add(c) { s.add(c); },
+      remove(c) { s.delete(c); },
+      toggle(c, b) {
+        if (b === undefined) { if (s.has(c)) s.delete(c); else s.add(c); }
+        else if (b) s.add(c);
+        else s.delete(c);
+      },
+      contains(c) { return s.has(c); },
+    };
+  }
+  function mkEl(id) {
+    return {
+      id: id || '',
+      style: { setProperty() {}, removeProperty() {} },
+      classList: mkClassList(),
+      addEventListener() {},
+      removeEventListener() {},
+      setAttribute() {},
+      querySelector() { return mkEl(''); },
+      querySelectorAll() { return []; },
+      getContext() { return { save() {}, scale() {}, restore() {}, clearRect() {}, fillRect() {}, strokeRect() {} }; },
+      getBoundingClientRect() { return { width: 1200, height: 44, top: 0, left: 0 }; },
+      scrollIntoView() {},
+      scrollTo() {},
+      appendChild() {},
+      insertAdjacentHTML() {},
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      options: [],
+      dataset: {},
+    };
+  }
+
+  const extTbody = mkEl('extRecordsTbody');
+  const sandbox = {
+    console,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+    URLSearchParams,
+    encodeURIComponent,
+    decodeURIComponent,
+    Math,
+    Date,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    RegExp,
+    Promise,
+    localStorage: { getItem: () => '2.0.0', setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => '1', setItem() {}, removeItem() {} },
+    history: { replaceState() {} },
+    screen: { width: 1440, height: 900 },
+    navigator: { userAgent: 'Mozilla/5.0 Macintosh', maxTouchPoints: 0, clipboard: { writeText: () => Promise.resolve() } },
+    window: {
+      innerWidth: 1440,
+      devicePixelRatio: 2,
+      location: { search: '', hash: '', protocol: 'https:', hostname: 'localhost', port: '8430', host: 'localhost:8430', pathname: '/', origin: 'https://localhost:8430' },
+      addEventListener() {},
+    },
+    document: {
+      cookie: '',
+      body: mkEl('body'),
+      documentElement: mkEl('html'),
+      activeElement: null,
+      getElementById: (id) => (els[id] = els[id] || mkEl(id)),
+      querySelector: (sel) => (sel === '#extRecordsTable tbody' ? extTbody : mkEl('')),
+      querySelectorAll: (sel) => (sel === '.ext-blend-row' ? mockBlendRows : []),
+      addEventListener() {},
+      createElement: () => {
+        let t = '';
+        return {
+          set textContent(v) { t = String(v || ''); },
+          get innerHTML() { return t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); },
+          style: {},
+          setAttribute() {},
+        };
+      },
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(script, sandbox);
+
+  // Verify functions exist
+  for (const fnName of [
+    'openExtImportModal',
+    'renderExternalRecordsTable',
+    'openExternalRecordDrawer',
+    'renderExternalDrawerBody',
+    'triggerExternalExport',
+    'collectExternalBlendPayload',
+  ]) {
+    assert.equal(typeof sandbox[fnName], 'function', `Expected global function ${fnName}`);
+  }
+
+  // 1. SFT Drawer Rendering + <think> accordion + XSS escape
+  const sftHtml = sandbox.renderExternalDrawerBody({
+    id: 'ext:sft:1',
+    record_kind: 'sft',
+    domain: 'kernel',
+    model: 'gemini-4-neon',
+    reasoning_fidelity: 'full_cot',
+    privacy_status: 'scrubbed',
+    privacy_audit: { emails: 1 },
+    tech_tags: ['python', 'shaders-gpu'],
+    messages: [
+      { role: 'user', content: 'Write a Triton softmax kernel <script>alert(1)</script>' },
+      { role: 'assistant', content: '<think>Analyze shared memory tiles & <img src=x onerror=alert(2)></think>\nHere is the kernel:\n```python\n@triton.jit\ndef softmax(): pass\n```' },
+    ],
+  }, false);
+  assert.ok(sftHtml.includes('fmt-think'), 'SFT drawer must render collapsible <think> accordion');
+  assert.ok(sftHtml.includes('Full CoT'), 'SFT drawer must show Full CoT fidelity badge');
+  assert.ok(sftHtml.includes('Scrubbed'), 'SFT drawer must show privacy status');
+  assert.ok(!sftHtml.includes('<script>'), 'SFT drawer must escape <script> XSS');
+  assert.ok(!sftHtml.includes('<img src=x'), 'SFT drawer must escape <img> XSS inside <think>');
+
+  // 2. DPO Side-by-Side Chosen vs Rejected + infra_error + rejected_reason + loop badges
+  const dpoHtml = sandbox.renderExternalDrawerBody({
+    id: 'ext:dpo:2',
+    record_kind: 'dpo',
+    domain: 'terminal_code',
+    chosen_model: 'claude-opus-4',
+    rejected_model: 'qwen-32b',
+    rejected_reason: 'loop_detected',
+    is_infra_error: true,
+    infra_error_kind: 'module_not_found',
+    has_repetition_loop: true,
+    reasoning_fidelity: 'summarized',
+    privacy_status: 'clean',
+    chosen: [
+      { role: 'user', content: 'Fix failing pytest suite' },
+      { role: 'assistant', content: '<think>Check imports first.</think>\nFixed the import cleanly.' },
+    ],
+    rejected: [
+      { role: 'user', content: 'Fix failing pytest suite' },
+      { role: 'assistant', content: '<think>Wait wait wait...</think>\nModuleNotFoundError: No module named foo' },
+    ],
+  }, false);
+  assert.ok(dpoHtml.includes('ext-dpo-grid'), 'DPO drawer must render side-by-side grid');
+  assert.ok(dpoHtml.includes('is-chosen') && dpoHtml.includes('is-rejected'), 'DPO drawer must render Chosen and Rejected columns');
+  assert.ok(dpoHtml.includes('claude-opus-4') && dpoHtml.includes('qwen-32b'), 'DPO drawer must display chosen_model and rejected_model');
+  assert.ok(dpoHtml.includes('loop_detected'), 'DPO drawer must display rejected_reason');
+  assert.ok(dpoHtml.includes('Infra Error') && dpoHtml.includes('module_not_found'), 'DPO drawer must display is_infra_error badge');
+  assert.ok(dpoHtml.includes('Repetition Loop'), 'DPO drawer must display has_repetition_loop badge');
+  assert.ok((dpoHtml.match(/fmt-think/g) || []).length >= 2, 'DPO drawer must render collapsible <think> in both chosen and rejected');
+
+  // 3. GRPO Rollout Group Viewer sorted by reward (+1.0 / 0.0 / -0.5) + advantage bars
+  const grpoHtml = sandbox.renderExternalDrawerBody({
+    id: 'ext:grpo:r1',
+    record_kind: 'grpo',
+    group_id: 'grp_42',
+    domain: 'math',
+    model: 'deepseek-r1',
+    privacy_status: 'clean',
+    messages: [{ role: 'user', content: 'Solve x^2 = 9' }],
+    group_rollouts: [
+      { id: 'ext:grpo:r3', external_id: 'r3', reward: -0.5, advantage: -1.12, passed: false, has_repetition_loop: true, messages: [{ role: 'assistant', content: '<think>loop</think>bad' }] },
+      { id: 'ext:grpo:r1', external_id: 'r1', reward: 1.0, advantage: 1.34, passed: true, messages: [{ role: 'assistant', content: '<think>x=3 or -3</think>x = ±3' }] },
+      { id: 'ext:grpo:r2', external_id: 'r2', reward: 0.0, advantage: -0.22, passed: false, messages: [{ role: 'assistant', content: 'x = 3 only' }] },
+    ],
+  }, false);
+  assert.ok(grpoHtml.includes('grp_42'), 'GRPO drawer must display group_id');
+  assert.ok(grpoHtml.includes('+1.0') && grpoHtml.includes('ext-reward-pos'), 'GRPO drawer must render +1.0 green reward badge');
+  assert.ok(grpoHtml.includes('0.0') && grpoHtml.includes('ext-reward-zero'), 'GRPO drawer must render 0.0 muted reward badge');
+  assert.ok(grpoHtml.includes('-0.5') && grpoHtml.includes('ext-reward-neg'), 'GRPO drawer must render -0.5 red reward badge');
+  assert.ok(grpoHtml.includes('ext-adv-bar pos') && grpoHtml.includes('ext-adv-bar neg'), 'GRPO drawer must render visual advantage bars');
+  assert.ok(grpoHtml.indexOf('+1.0') < grpoHtml.indexOf('0.0') && grpoHtml.indexOf('0.0') < grpoHtml.indexOf('-0.5'), 'GRPO rollouts must be sorted by reward descending');
+
+  // 4. Table renderer smoke check
+  sandbox.renderExternalRecordsTable([
+    {
+      id: 'ext:row:1',
+      external_id: 'of10k_000001',
+      title: 'Kernel <script>x</script>',
+      subset: 'default',
+      record_kind: 'sft',
+      domain: 'kernel',
+      model: 'gemini-4-neon',
+      reasoning_fidelity: 'full_cot',
+      tech_tags: ['python', 'shaders-gpu'],
+      privacy_status: 'scrubbed',
+      has_repetition_loop: true,
+      is_infra_error: false,
+      output_tokens: 2400,
+    },
+  ], 1, 0);
+  assert.ok(extTbody.innerHTML.includes('of10k_000001'));
+  assert.ok(extTbody.innerHTML.includes('Full CoT'));
+  assert.ok(extTbody.innerHTML.includes('Loop'));
+  assert.ok(!extTbody.innerHTML.includes('<script>'));
+
+  // 5. collectExternalBlendPayload(): strictly opt-in (empty by default, populated only when checked)
+  const makeBlendRow = ({ id, checked, maxRows, subset, cleanOnly }) => ({
+    dataset: { datasetId: id },
+    querySelector(sel) {
+      if (sel === '.ext-blend-chk') return { checked, dataset: { datasetId: id } };
+      if (sel === '.ext-blend-max') return { value: String(maxRows) };
+      if (sel === '.ext-blend-subset') return { value: subset };
+      if (sel === '.ext-blend-clean') return { checked: cleanOnly };
+      return null;
+    },
+  });
+
+  // Unchecked by default -> returns []
+  mockBlendRows = [
+    makeBlendRow({ id: 'ds_openfrontier', checked: false, maxRows: 1000, subset: 'default', cleanOnly: true }),
+    makeBlendRow({ id: 'ds_other', checked: false, maxRows: 500, subset: 'all', cleanOnly: true }),
+  ];
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(sandbox.collectExternalBlendPayload())),
+    [],
+    'collectExternalBlendPayload must return [] when no datasets are checked',
+  );
+
+  // Explicitly checking one dataset -> returns only that dataset's formatted blend entry
+  mockBlendRows = [
+    makeBlendRow({ id: 'ds_openfrontier', checked: true, maxRows: 2000, subset: 'default', cleanOnly: true }),
+    makeBlendRow({ id: 'ds_other', checked: false, maxRows: 500, subset: 'all', cleanOnly: false }),
+  ];
+  const blend = sandbox.collectExternalBlendPayload();
+  assert.equal(blend.length, 1);
+  assert.equal(blend[0].dataset_id, 'ds_openfrontier');
+  assert.equal(blend[0].max_rows, 2000);
+  assert.equal(blend[0].subset, 'default');
+  assert.equal(blend[0].filters.exclude_loops, true);
+  assert.equal(blend[0].filters.exclude_infra_errors, true);
+  assert.equal(blend[0].filters.exclude_quarantined, true);
 });

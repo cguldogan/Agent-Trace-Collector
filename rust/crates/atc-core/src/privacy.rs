@@ -242,6 +242,158 @@ static PEM_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("pem re")
 });
 
+static PEM_BEGIN_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("pem begin header re")
+});
+
+static PEM_END_FOOTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("pem end footer re")
+});
+
+const DUMMY_PEM_BODY_SNIPPET: &str =
+    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7example00000";
+
+/// Checks whether `text` (plain text OR JSON-serialized string with `\n` escapes)
+/// contains an unredacted PEM private key block.
+///
+/// Triggers ONLY when a `-----BEGIN ... PRIVATE KEY-----` header is followed by:
+/// - an accompanying `-----END ... PRIVATE KEY-----` marker (not matching our dummy surrogate), OR
+/// - at least 40 characters of base64/PEM body lines.
+///
+/// Prose/documentation mentions such as `` `-----BEGIN OPENSSH PRIVATE KEY-----` ``
+/// without a key body or footer do NOT trigger a false positive.
+fn has_unredacted_pem_private_key(text: &str) -> bool {
+    if !text.contains("PRIVATE KEY-----") {
+        return false;
+    }
+
+    for m in PEM_BEGIN_HEADER_RE.find_iter(text) {
+        let after = &text[m.end()..];
+
+        // Skip leading line breaks (raw `\r`/`\n` or JSON-escaped `\r`/`\n`) and spaces.
+        fn skip_linebreaks(mut s: &str) -> (&str, bool) {
+            let mut saw_sep = false;
+            loop {
+                if let Some(rest) = s.strip_prefix("\\r\\n") {
+                    s = rest;
+                    saw_sep = true;
+                } else if let Some(rest) = s.strip_prefix("\\n") {
+                    s = rest;
+                    saw_sep = true;
+                } else if let Some(rest) = s.strip_prefix("\\r") {
+                    s = rest;
+                    saw_sep = true;
+                } else if let Some(rest) = s.strip_prefix('\n') {
+                    s = rest;
+                    saw_sep = true;
+                } else if let Some(rest) = s.strip_prefix('\r') {
+                    s = rest;
+                    saw_sep = true;
+                } else if let Some(rest) = s.strip_prefix(' ') {
+                    s = rest;
+                    saw_sep = true;
+                } else if let Some(rest) = s.strip_prefix('\t') {
+                    s = rest;
+                    saw_sep = true;
+                } else {
+                    break;
+                }
+            }
+            (s, saw_sep)
+        }
+
+        let (body_start, saw_sep) = skip_linebreaks(after);
+
+        // Skip our own safe surrogate `DUMMY_PEM_BLOCK`.
+        if body_start.starts_with(DUMMY_PEM_BODY_SNIPPET) {
+            continue;
+        }
+
+        // Inline backtick / closing paren / quote right after the header (e.g. `` `-----BEGIN OPENSSH PRIVATE KEY-----` ``)
+        // is a documentation mention unless followed by a genuine BEGIN..END key body.
+        let starts_with_inline_prose_delim = matches!(
+            after.as_bytes().first(),
+            Some(b'`' | b'"' | b'\'' | b')' | b']' | b',' | b'.' | b';')
+        );
+
+        // Condition 1: accompanying `-----END ... PRIVATE KEY-----` marker.
+        if let Some(end_m) = PEM_END_FOOTER_RE.find(after) {
+            let between = &after[..end_m.start()];
+            if !between.contains(DUMMY_PEM_BODY_SNIPPET) {
+                // Guard against prose like: ``keys start with `-----BEGIN PRIVATE KEY-----` and end with `-----END PRIVATE KEY-----` ``
+                if !starts_with_inline_prose_delim {
+                    return true;
+                }
+            } else {
+                continue;
+            }
+        }
+
+        if starts_with_inline_prose_delim || !saw_sep {
+            continue;
+        }
+
+        // Condition 2: at least 40 characters of base64/PEM body lines following the header.
+        let mut b64_chars: usize = 0;
+        let mut rest = body_start;
+        while !rest.is_empty() && b64_chars < 40 {
+            // Split off one logical line (terminated by `\n`, `\r`, `\\n`, `\\r`, or JSON quote `"`).
+            let mut line_end = rest.len();
+            let bytes = rest.as_bytes();
+            let mut idx = 0usize;
+            while idx < bytes.len() {
+                if bytes[idx] == b'\n' || bytes[idx] == b'\r' || bytes[idx] == b'"' {
+                    line_end = idx;
+                    break;
+                }
+                if bytes[idx] == b'\\'
+                    && idx + 1 < bytes.len()
+                    && matches!(bytes[idx + 1], b'n' | b'r')
+                {
+                    line_end = idx;
+                    break;
+                }
+                idx += 1;
+            }
+            let raw_line = rest[..line_end].trim();
+            // Advance past line + delimiter
+            rest = if line_end < rest.len() {
+                if rest.as_bytes()[line_end] == b'"' {
+                    ""
+                } else {
+                    skip_linebreaks(&rest[line_end..]).0
+                }
+            } else {
+                ""
+            };
+
+            if raw_line.is_empty() {
+                continue;
+            }
+            // Allow RFC 1421 PEM metadata headers (e.g. `Proc-Type: 4,ENCRYPTED`, `DEK-Info: ...`)
+            if raw_line.starts_with("Proc-Type:") || raw_line.starts_with("DEK-Info:") {
+                continue;
+            }
+            // A base64/PEM body line consists exclusively of base64 characters (no prose spaces/punctuation)
+            // and is at least 16 chars long (standard PEM lines are 64-76 chars; final line may be shorter).
+            let is_b64_line = raw_line.len() >= 16
+                && raw_line
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+            if is_b64_line {
+                b64_chars += raw_line.len();
+            } else {
+                break;
+            }
+        }
+        if b64_chars >= 40 {
+            return true;
+        }
+    }
+
+    false
+}
+
 struct VendorRule {
     name: &'static str,
     pattern: Regex,
@@ -1751,10 +1903,7 @@ pub fn verify_zero_leaks(serialized_json: &str, host_user: Option<&str>) -> Vec<
             }
         }
     }
-    if serialized_json.contains("PRIVATE KEY-----")
-        && !serialized_json
-            .contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7example00000")
-    {
+    if has_unredacted_pem_private_key(serialized_json) {
         leaks.push("unredacted PEM private key".to_string());
     }
     if serialized_json.contains("<ACCTID>") || serialized_json.contains("<acctid>") {
@@ -1858,5 +2007,49 @@ mod tests {
         let out_ni = fw_ni.scrub_text("NI: AB\t12\t34\t56\tA", false);
         assert_eq!(out_ni, "NI: QQ123456C");
         assert_eq!(fw_ni.audit.counts.get("uk_ni_number"), Some(&1));
+    }
+
+    #[test]
+    fn test_pem_header_only_prose_passes_while_real_pem_fails() {
+        // Exact prose pattern from OpenFrontier-10K row of10k_000615 (plain and JSON-serialized)
+        let prose = "Algorithm: `-t ed25519` produces an OpenSSH private key (`-----BEGIN OPENSSH PRIVATE KEY-----`) and a public key beginning with `ssh-ed25519`.";
+        assert!(verify_zero_leaks(prose, None).is_empty());
+        let prose_json = serde_json::to_string(&json!({"content": prose})).unwrap();
+        assert!(verify_zero_leaks(&prose_json, None).is_empty());
+
+        // Real complete PEM block (plain and JSON-serialized) MUST fail verify_zero_leaks
+        let real_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n-----END OPENSSH PRIVATE KEY-----";
+        assert!(verify_zero_leaks(real_pem, None)
+            .iter()
+            .any(|l| l.contains("PEM private key")));
+        let real_pem_json = serde_json::to_string(&json!({"content": real_pem})).unwrap();
+        assert!(verify_zero_leaks(&real_pem_json, None)
+            .iter()
+            .any(|l| l.contains("PEM private key")));
+
+        // Truncated real PEM block (>= 40 base64 chars, no END marker) MUST fail verify_zero_leaks
+        let trunc_pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAz7exampleRealKeyPayloadData1234567890abcdef";
+        assert!(verify_zero_leaks(trunc_pem, None)
+            .iter()
+            .any(|l| l.contains("PEM private key")));
+        let trunc_pem_json = serde_json::to_string(&json!({"content": trunc_pem})).unwrap();
+        assert!(verify_zero_leaks(&trunc_pem_json, None)
+            .iter()
+            .any(|l| l.contains("PEM private key")));
+
+        // Scrubbing a real PEM block produces DUMMY_PEM_BLOCK which passes verify_zero_leaks
+        let mut fw = SessionPrivacyFirewall::new("sess-pem", None, &[], None, None, Some("salt"));
+        let scrubbed = fw.scrub_text(real_pem, false);
+        assert_eq!(scrubbed, DUMMY_PEM_BLOCK);
+        assert_eq!(fw.audit.counts.get("private_key_pem"), Some(&1));
+        assert!(verify_zero_leaks(&scrubbed, None).is_empty());
+        let scrubbed_json = serde_json::to_string(&json!({"content": scrubbed})).unwrap();
+        assert!(verify_zero_leaks(&scrubbed_json, None).is_empty());
+
+        // A document containing BOTH a scrubbed dummy PEM and an unredacted real PEM MUST still fail
+        let mixed = format!("{DUMMY_PEM_BLOCK}\n\n{real_pem}");
+        assert!(verify_zero_leaks(&mixed, None)
+            .iter()
+            .any(|l| l.contains("PEM private key")));
     }
 }

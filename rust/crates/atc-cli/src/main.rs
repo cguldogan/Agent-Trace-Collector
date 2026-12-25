@@ -1,5 +1,6 @@
-//! Standalone `atc` CLI entrypoint (`web` | `worker` | `push` | `healthcheck`).
+//! Standalone `atc` CLI entrypoint (`web` | `worker` | `push` | `import` | `healthcheck`).
 
+mod import;
 mod judge;
 mod proxy;
 mod push;
@@ -44,6 +45,8 @@ enum Command {
     },
     /// Push local laptop agent traces to a remote collector server
     Push(Box<push::PushArgs>),
+    /// Import an external dataset (Hugging Face Hub, Parquet, JSONL) into isolated external tables
+    Import(import::ImportArgs),
     /// Check container health (worker heartbeat by default, or --web for HTTP /healthz)
     Healthcheck {
         #[arg(long)]
@@ -105,6 +108,7 @@ async fn main() {
             }
         }
         Some(Command::Push(args)) => push::run_push(*args).await,
+        Some(Command::Import(args)) => import::run_import_cli(args).await,
         Some(Command::Healthcheck { web, port }) => {
             if web {
                 check_web_health(port).await
@@ -113,7 +117,7 @@ async fn main() {
             }
         }
         None => {
-            println!("atc ready (subcommands: web, worker, push, healthcheck)");
+            println!("atc ready (subcommands: web, worker, push, import, healthcheck)");
             Ok(())
         }
     };

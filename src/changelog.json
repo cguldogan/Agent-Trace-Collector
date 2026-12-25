@@ -1,8 +1,30 @@
 {
-  "version": "2.0.0",
-  "released_at": "2026-12-24",
+  "version": "2.1.0",
+  "released_at": "2026-12-25",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "2.1.0",
+      "date": "2026-12-25",
+      "title": "External Dataset Import & Refinery (`hf://` / Parquet / JSONL), Strictly Isolated Explorer Tab, 13-Gram Decontamination & Loop/Infra-Error Cleaning",
+      "highlights": [
+        {
+          "tag": "External Datasets",
+          "title": "Universal Hugging Face / Parquet / JSONL Importer (`atc import`) & Strictly Isolated Explorer Tab",
+          "desc": "Adds dedicated isolated PostgreSQL tables (`external_datasets`, `external_records`) that never touch your private local `sessions`, stats, backups, or LLM judge queue. Import any Hugging Face repo (`hf://aimar00/OpenFrontier-10K`), local `.parquet`, or `.jsonl(.gz)` (SFT, DPO, GRPO, ShareGPT, ATIF) with a pure-Rust Parquet reader (13,199 rows imported & audited in ~12s) and drive it in the new External Datasets tab with adaptive SFT `<think>`, side-by-side DPO Chosen vs Rejected, and grouped GRPO rollout drawers."
+        },
+        {
+          "tag": "Curation & Hygiene",
+          "title": "Text/CoT Repetition-Loop Detector, Infra-Error Classifier, Reasoning Fidelity & 13-Gram Decontamination",
+          "desc": "Detects degenerative prose/CoT repetition loops (93.7% precision / 92.9% recall on OpenFrontier-10K ground truth), separates sandbox infra errors like `ModuleNotFoundError` from model failures (100% precision/recall on 422 labeled DPO pairs), classifies `full_cot` vs `summarized` reasoning traces, adds a 13-gram benchmark decontamination gate in exports, and emits 3-valued GRPO rewards + within-group normalized advantages."
+        },
+        {
+          "tag": "Privacy & Export",
+          "title": "CUDA/Triton Tech-Tag Upgrade, PEM Prose False-Positive Fix, HF Parquet Tuning & Opt-In Corpus Blending",
+          "desc": "Boosts GPU kernel `shaders-gpu` detection from 0.8% to 98.9% and single-shot SWE detection to 97.6%, fixes `verify_zero_leaks` false positives on header-only PEM documentation prose, defaults Parquet `row_group_size=250` for fast Hugging Face Viewer previews, and supports standalone 17-format external cleaning or strictly opt-in blending with local traces in Dataset Builder."
+        }
+      ]
+    },
     {
       "version": "2.0.0",
       "date": "2026-12-24",

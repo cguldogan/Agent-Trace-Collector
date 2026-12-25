@@ -404,7 +404,13 @@ const KNOWN_SPECS_DEF: &[(&str, Option<&str>, ExtKind, SpecialRule)] = &[
     ),
     (
         "shaders-gpu",
-        Some(r"(?i)\bnvcc\b"),
+        Some(concat!(
+            r"(?i)(?:\bnvcc\b|@triton\.jit\b|\btriton\.language\b",
+            r"|\btl\.(?:load|store|program_id|arange|constexpr|atomic_add|dot)\b",
+            r"|\b__global__\b|\b__shared__\b|\b__syncthreads\b",
+            r"|\b(?:blockIdx|threadIdx)\b|\bcudaMalloc\b",
+            r"|\btorch\.utils\.cpp_extension\b|\bload_inline\b)"
+        )),
         ExtKind::PathCi(&["metal", "wgsl", "glsl", "hlsl", "cu", "cuh"]),
         SpecialRule::None,
     ),
@@ -1005,11 +1011,11 @@ fn direct_basename_tags(base_low: &str) -> &'static [&'static str] {
 
 fn fence_lang_tags(lang_low: &str) -> &'static [&'static str] {
     match lang_low {
-        "python" | "py" => &["python"],
+        "python" | "py" | "python3" => &["python"],
         "swift" => &["swift"],
         "kotlin" | "kt" => &["android-kotlin"],
         "java" => &["java"],
-        "csharp" | "cs" | "c#" | "fsharp" | "razor" => &["dotnet"],
+        "csharp" | "cs" | "c#" | "fsharp" | "fs" | "razor" => &["dotnet"],
         "tsx" => &["react", "typescript"],
         "jsx" => &["react", "javascript"],
         "typescript" | "ts" => &["typescript"],
@@ -1019,7 +1025,7 @@ fn fence_lang_tags(lang_low: &str) -> &'static [&'static str] {
         "svelte" => &["web-html-css", "svelte"],
         "rust" | "rs" => &["rust"],
         "go" | "golang" => &["go"],
-        "cpp" | "c++" | "c" | "objc" => &["cpp-c"],
+        "cpp" | "c++" | "cxx" | "cc" | "hpp" | "h" | "c" | "objc" => &["cpp-c"],
         "gdscript" | "gd" => &["godot"],
         "dart" => &["flutter-dart"],
         "ruby" | "rb" => &["ruby"],
@@ -1027,7 +1033,7 @@ fn fence_lang_tags(lang_low: &str) -> &'static [&'static str] {
         "elixir" | "ex" => &["elixir"],
         "zig" => &["zig"],
         "lua" => &["lua"],
-        "wgsl" | "glsl" | "hlsl" | "metal" | "cuda" => &["shaders-gpu"],
+        "wgsl" | "glsl" | "hlsl" | "metal" | "cuda" | "cu" | "triton" | "ptx" => &["shaders-gpu"],
         "hcl" | "terraform" | "tf" => &["terraform-iac"],
         "dockerfile" => &["docker-devops"],
         "sql" | "postgresql" | "pgsql" | "sqlite" => &["sql-db"],
@@ -1861,6 +1867,223 @@ pub fn detect_tech_tags(
     ordered_known
 }
 
+static DIFF_HEADER_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^(?:diff --git a/\S+ b/|(?:\+\+\+|---) [ab]/)([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,12})\b")
+        .expect("diff header path re")
+});
+
+static CODE_BLOCK_BODY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)```[^\n]*\n(.*?)```").expect("code block body re"));
+
+static EXTERNAL_CODE_IDIOMS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    vec![
+        (
+            "rust",
+            Regex::new(r"(?m)(?:^\s*(?:pub\s+)?fn\s+[a-z_][a-z0-9_]*\s*(?:<[^>]*>)?\s*\(|^\s*use\s+std::|^\s*#\[derive\(|^\s*impl(?:<[^>]*>)?\s+[A-Z])")
+                .expect("ext rust idiom re"),
+        ),
+        (
+            "python",
+            Regex::new(r#"(?m)(?:^\s*(?:async\s+)?def\s+[a-z_][a-z0-9_]*\s*\(|^\s*if\s+__name__\s*==\s*['"]__main__['"]|^\s*from\s+[a-z_][a-z0-9_.]*\s+import\s+)"#)
+                .expect("ext py idiom re"),
+        ),
+        (
+            "cpp-c",
+            Regex::new(r#"(?m)(?:^\s*#include\s*<[a-zA-Z0-9_./]+>|\bstd::(?:vector|string|unique_ptr|shared_ptr|map|unordered_map|cout|endl)\b|\bint\s+main\s*\()"#)
+                .expect("ext cpp idiom re"),
+        ),
+        (
+            "go",
+            Regex::new(r"(?m)(?:^\s*package\s+[a-z][a-z0-9_]*\s*$|^\s*func\s+(?:\([^)]+\)\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(|\bfmt\.(?:Print|Printf|Println|Sprintf|Errorf)\b)")
+                .expect("ext go idiom re"),
+        ),
+        (
+            "sql-db",
+            Regex::new(r"(?i)\b(?:CREATE\s+TABLE|INSERT\s+INTO|ALTER\s+TABLE|SELECT\s+.{1,80}\s+FROM\s+[a-z_])")
+                .expect("ext sql idiom re"),
+        ),
+        (
+            "typescript",
+            Regex::new(r"(?m)(?:^\s*(?:export\s+)?interface\s+[A-Z][A-Za-z0-9_]*\s*\{|:\s*(?:string|number|boolean)\s*[;,)=])")
+                .expect("ext ts idiom re"),
+        ),
+    ]
+});
+
+/// Tech-stack detector tuned for single-shot and non-tool-call external datasets
+/// (e.g., SFT/DPO/GRPO corpora like `OpenFrontier-10K`).
+///
+/// Unlike `detect_tech_tags` (which weights file-editing tool calls heavily and clips
+/// assistant prose early), this strips `<think>...</think>` blocks so visible code
+/// solutions, fenced code blocks, unified diffs, and CUDA/Triton GPU kernels are
+/// scanned in full without false positives on generic prose.
+pub fn detect_tech_tags_external(messages: &[Value], domain: &str, title: &str) -> Vec<String> {
+    let has_tool_calls = messages.iter().any(|m| {
+        m.get("tool_calls")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+    });
+    if has_tool_calls {
+        return detect_tech_tags(messages, "", title, "", domain);
+    }
+
+    const THRESHOLD: f64 = 3.0;
+    let mut scores: HashMap<&'static str, f64> = HashMap::new();
+    let mut user_chunks: Vec<String> = Vec::new();
+    let mut asst_chunks: Vec<String> = Vec::new();
+    let mut code_blocks: Vec<String> = Vec::new();
+    let mut user_chars = 0usize;
+    let mut asst_chars = 0usize;
+
+    let scan_fences_and_diffs = |text: &str, scores: &mut HashMap<&'static str, f64>, code_blocks: &mut Vec<String>| {
+        if text.contains("```") {
+            for fm in CODE_FENCE_LANG_RE.captures_iter(text) {
+                if let Some(g) = fm.get(1) {
+                    for &ft in fence_lang_tags(&g.as_str().to_ascii_lowercase()) {
+                        *scores.entry(ft).or_insert(0.0) += 3.5;
+                    }
+                }
+            }
+            for bm in CODE_BLOCK_BODY_RE.captures_iter(text) {
+                if let Some(g) = bm.get(1) {
+                    let body = g.as_str();
+                    if body.len() >= 20 && code_blocks.len() < 24 {
+                        code_blocks.push(clip_at_boundary(body, 6000));
+                    }
+                }
+            }
+        }
+        if text.contains("diff --git") || text.contains("+++ b/") || text.contains("--- a/") {
+            let mut seen_diff_paths: HashSet<String> = HashSet::new();
+            for dm in DIFF_HEADER_PATH_RE.captures_iter(text) {
+                if let Some(g) = dm.get(1) {
+                    let p = g.as_str();
+                    if seen_diff_paths.insert(p.to_ascii_lowercase()) {
+                        let (p_tags, is_scratch) = tags_from_direct_file_path(p);
+                        for t in p_tags {
+                            *scores.entry(t).or_insert(0.0) += if is_scratch { 0.75 } else { 3.5 };
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if !title.trim().is_empty() {
+        user_chunks.push(clip_at_boundary(title, 600));
+    }
+
+    for m in messages {
+        let Some(obj) = m.as_object() else {
+            continue;
+        };
+        let role = obj.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "system" {
+            continue;
+        }
+        let Some(c_raw) = obj.get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if c_raw.is_empty() {
+            continue;
+        }
+        if role == "user" && user_chars < 24_000 {
+            let mut uc = clip_at_boundary(c_raw, 12_000);
+            scan_fences_and_diffs(&uc, &mut scores, &mut code_blocks);
+            let uc_low = uc.to_ascii_lowercase();
+            if uc_low.contains("not ")
+                || uc_low.contains("don't")
+                || uc_low.contains("never ")
+                || uc_low.contains("avoid ")
+            {
+                uc = NEG_SCOPE_INSTRUCTION_RE.replace_all(&uc, " ").into_owned();
+            }
+            user_chars += uc.chars().count();
+            user_chunks.push(uc);
+        } else if role == "assistant" && asst_chars < 48_000 {
+            // Strip `<think>...</think>` so long CoT never pushes the actual solution past the clip limit
+            let (_, visible) = crate::curation::split_inline_think(c_raw);
+            let ac = clip_at_boundary(&visible, 28_000);
+            scan_fences_and_diffs(&ac, &mut scores, &mut code_blocks);
+            asst_chars += ac.chars().count();
+            asst_chunks.push(ac);
+        }
+    }
+
+    // Evaluate strong language idioms strictly inside fenced code blocks (>= 2 distinct idiom hits)
+    if !code_blocks.is_empty() {
+        let code_blob = code_blocks.join("\n\n");
+        for (tag, rx) in EXTERNAL_CODE_IDIOMS.iter() {
+            if scores.get(*tag).copied().unwrap_or(0.0) < THRESHOLD
+                && rx.find_iter(&code_blob).take(2).count() >= 2
+            {
+                *scores.entry(*tag).or_insert(0.0) += 3.0;
+            }
+        }
+    }
+
+    let user_blob = sanitize_tech_blob(&user_chunks.join("\n"));
+    let mut asst_blob = sanitize_tech_blob(&asst_chunks.join("\n"));
+    let mut user_hits = BlobHits::scan(&user_blob);
+    let mut asst_hits = BlobHits::scan(&asst_blob);
+    let union_mask = user_hits.mask | asst_hits.mask;
+
+    let cand_specs: Vec<&TechSpec> = ALL_TECH_SPECS
+        .iter()
+        .filter(|spec| {
+            scores.get(spec.tag).copied().unwrap_or(0.0) >= THRESHOLD
+                || (union_mask & (1u64 << spec.idx)) != 0
+        })
+        .collect();
+
+    let mut cand_fam_bits = 0u32;
+    for sp in &cand_specs {
+        cand_fam_bits |= tech_family_bit(sp.tag);
+    }
+    if cand_fam_bits.count_ones() >= 5 {
+        let (_, uh) = filter_non_polyglot_chunks(&user_chunks, &cand_specs, 5);
+        let (ab, ah) = filter_non_polyglot_chunks(&asst_chunks, &cand_specs, 5);
+        user_hits = uh;
+        asst_blob = ab;
+        asst_hits = ah;
+    }
+
+    for spec in &cand_specs {
+        if scores.get(spec.tag).copied().unwrap_or(0.0) >= THRESHOLD {
+            continue;
+        }
+        if user_hits.has(spec.idx) {
+            *scores.entry(spec.tag).or_insert(0.0) += 2.5;
+        }
+        if asst_hits.has(spec.idx) {
+            let add = if has_at_least_two_matches(spec, &asst_blob) {
+                3.0
+            } else {
+                1.5
+            };
+            *scores.entry(spec.tag).or_insert(0.0) += add;
+        }
+    }
+
+    let mut ordered_known: Vec<String> = Vec::new();
+    let mut known_set: HashSet<&'static str> = HashSet::new();
+    let mut dyn_tags: Vec<String> = Vec::new();
+
+    for spec in ALL_TECH_SPECS.iter() {
+        if scores.get(spec.tag).copied().unwrap_or(0.0) >= THRESHOLD {
+            if !spec.is_dynamic {
+                ordered_known.push(spec.tag.to_string());
+                known_set.insert(spec.tag);
+            } else if !known_set.contains(spec.tag) {
+                dyn_tags.push(spec.tag.to_string());
+            }
+        }
+    }
+    dyn_tags.sort();
+    ordered_known.extend(dyn_tags);
+    ordered_known
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1891,5 +2114,56 @@ mod tests {
         let tags = detect_tech_tags(&msgs, "my-crate", "Fix rust lib", "/workspace/project", "");
         assert!(tags.contains(&"rust".to_string()));
         assert!(!tags.contains(&"python".to_string()));
+    }
+
+    #[test]
+    fn test_gpu_kernels_and_external_single_shot_detection() {
+        // 1. Triton GPU kernel inside a Python fence after a long <think> block
+        let long_think = format!("<think>\n{}\n</think>\n", "Analyzing memory coalescing. ".repeat(200));
+        let triton_msgs = vec![
+            json!({"role": "user", "content": "Write a fused Triton kernel for elementwise SiLU in PyTorch."}),
+            json!({
+                "role": "assistant",
+                "content": format!(
+                    "{long_think}```python\nimport torch\nimport torch.nn as nn\nimport triton\nimport triton.language as tl\n\n@triton.jit\ndef silu_kernel(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n    offs = pid * BLOCK + tl.arange(0, BLOCK)\n    x = tl.load(x_ptr + offs, mask=offs < n_elements)\n    tl.store(out_ptr + offs, x * tl.sigmoid(x), mask=offs < n_elements)\n```"
+                )
+            }),
+        ];
+        let triton_tags = detect_tech_tags_external(&triton_msgs, "kernel", "");
+        assert!(triton_tags.contains(&"shaders-gpu".to_string()), "got {triton_tags:?}");
+        assert!(triton_tags.contains(&"python".to_string()));
+        assert!(triton_tags.contains(&"pytorch".to_string()));
+
+        // 2. CUDA C++ load_inline kernel
+        let cuda_msgs = vec![
+            json!({"role": "user", "content": "Optimize this PyTorch operator with CUDA."}),
+            json!({
+                "role": "assistant",
+                "content": "```python\nimport torch\nfrom torch.utils.cpp_extension import load_inline\nsrc = r'''\n__global__ void fused_kernel(float* x) {\n    __shared__ float smem[256];\n    int idx = blockIdx.x * blockDim.x + threadIdx.x;\n    __syncthreads();\n}\n'''\nmod = load_inline(name='k', cpp_sources='', cuda_sources=src)\n```"
+            }),
+        ];
+        let cuda_tags = detect_tech_tags_external(&cuda_msgs, "kernel", "");
+        assert!(cuda_tags.contains(&"shaders-gpu".to_string()), "got {cuda_tags:?}");
+
+        // 3. Single-shot unified diff after long <think> block
+        let diff_msgs = vec![
+            json!({"role": "user", "content": "Fix block indentation in the Caddyfile formatter."}),
+            json!({
+                "role": "assistant",
+                "content": format!(
+                    "{long_think}```diff\ndiff --git a/caddyconfig/caddyfile/formatter.go b/caddyconfig/caddyfile/formatter.go\n--- a/caddyconfig/caddyfile/formatter.go\n+++ b/caddyconfig/caddyfile/formatter.go\n@@ -10,1 +10,2 @@\n+func formatBlock() {{}}\n```"
+                )
+            }),
+        ];
+        let diff_tags = detect_tech_tags_external(&diff_msgs, "terminal_code", "");
+        assert!(diff_tags.contains(&"go".to_string()), "got {diff_tags:?}");
+
+        // 4. Pure math prose with no code MUST NOT produce false-positive tech tags
+        let prose_msgs = vec![
+            json!({"role": "user", "content": "Compute the integral of f(x) = x over the Cantor set."}),
+            json!({"role": "assistant", "content": "<think>The Cantor set has Lebesgue measure zero.</think>Therefore the integral is $1/2$."}),
+        ];
+        let prose_tags = detect_tech_tags_external(&prose_msgs, "ml_math", "");
+        assert!(prose_tags.is_empty(), "expected empty tags on pure math prose, got {prose_tags:?}");
     }
 }

@@ -12,7 +12,7 @@
 //! - Auto-generated YAML trainer config sidecars (`nemo_rl_sft.yaml`, `nemo_automodel_sft.yaml`,
 //!   `nemo_rl_dpo.yaml`, `nemo_rl_grpo_gym.yaml`, `nemo_rl_megatron_packed.yaml`, `compass_config.yaml`).
 
-use crate::curation::detect_user_corrections;
+use crate::curation::{classify_infra_error, detect_user_corrections};
 use crate::parsers::{to_py_json_string, to_py_json_string_sorted};
 use crate::privacy::verify_zero_leaks;
 
@@ -340,6 +340,7 @@ pub fn extract_nemo_rl_preference_records<FToolFail, FEstMsgs, FPrep>(
     mut stats: Option<&mut BTreeMap<String, usize>>,
     skip_leak_check: bool,
     host_user: Option<&str>,
+    exclude_infra_errors: bool,
 ) -> (Vec<Value>, Vec<Value>)
 where
     FToolFail: Fn(&str, &str, &HashMap<String, String>, &str) -> bool,
@@ -487,6 +488,25 @@ where
             if !step_failed {
                 continue;
             }
+            if exclude_infra_errors {
+                let row_reason = row.get("rejected_reason").and_then(|v| v.as_str());
+                let is_infra = row
+                    .get("is_infra_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || tcs.iter().any(|tc| {
+                        let cid = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let out_s = tool_content_by_id
+                            .get(cid)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        classify_infra_error(out_s, row_reason).is_some()
+                    });
+                if is_infra {
+                    inc_stat(&mut stats, "nemo_rl_pref_infra_errors_skipped", 1);
+                    continue;
+                }
+            }
 
             let mut good_msg: Option<&Value> = None;
             let search_end = (pos + 5).min(assistant_indices.len());
@@ -548,6 +568,17 @@ where
         }
 
         // Source 2: explicit user_correction (from Phase 3 signals / judge, with fallback detector)
+        if exclude_infra_errors
+            && (row
+                .get("is_infra_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || classify_infra_error("", row.get("rejected_reason").and_then(|v| v.as_str()))
+                    .is_some())
+        {
+            inc_stat(&mut stats, "nemo_rl_pref_infra_errors_skipped", 1);
+            continue;
+        }
         let mut corr_turns: Vec<Value> = row
             .get("judge")
             .and_then(|j| j.get("_signals_detail"))
@@ -657,6 +688,20 @@ where
             }
 
             for neg_row in negative_rows {
+                if exclude_infra_errors
+                    && (neg_row
+                        .get("is_infra_error")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        || classify_infra_error(
+                            "",
+                            neg_row.get("rejected_reason").and_then(|v| v.as_str()),
+                        )
+                        .is_some())
+                {
+                    inc_stat(&mut stats, "nemo_rl_pref_infra_errors_skipped", 1);
+                    continue;
+                }
                 let neg_score = neg_row
                     .get("effective_score")
                     .and_then(|v| v.as_i64())

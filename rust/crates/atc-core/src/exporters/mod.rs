@@ -5,16 +5,20 @@
 //! `nemo_gym_turn_sim`, `atif`, `megatron_packed`, `tool_eval`, `polar_trace`, `nemo_energon`),
 //! native Apache Parquet v1 writing, and NVIDIA-NeMo YAML trainer config sidecars.
 
+pub mod decontam;
 pub mod nemo;
 pub mod parquet;
 pub mod sft_pipeline;
 
+pub use decontam::{NgramDecontaminator, DEFAULT_DECONTAM_NGRAM};
 pub use nemo::*;
-pub use parquet::{convert_jsonl_to_parquet, write_records_to_parquet};
+pub use parquet::{
+    convert_jsonl_to_parquet, write_records_to_parquet, DEFAULT_PARQUET_ROW_GROUP_SIZE,
+};
 pub use sft_pipeline::{
-    export_sft_dataset, prepare_portable_record, ExportConfig, ExportReport, HoldoutLeakCheck,
-    TokenStats, ValidationSummary, PORTABLE_SCHEMA_VERSION, PORTABLE_SYSTEM_MESSAGE,
-    SUPPORTED_DATASET_FORMATS,
+    build_grpo_record, compute_grpo_group_advantages, export_sft_dataset, prepare_portable_record,
+    ExportConfig, ExportReport, HoldoutLeakCheck, TokenStats, ValidationSummary,
+    PORTABLE_SCHEMA_VERSION, PORTABLE_SYSTEM_MESSAGE, SUPPORTED_DATASET_FORMATS,
 };
 
 #[cfg(test)]
@@ -581,6 +585,11 @@ mod tests {
         assert!(cfg.deduplicate_prefixes);
         assert!(cfg.split_long_sessions);
         assert!(cfg.write_parquet.is_none());
+        assert!(cfg.exclude_infra_errors);
+        assert!(!cfg.exclude_repetition_loops);
+        assert_eq!(cfg.reasoning_fidelity_filter, "any");
+        assert!(cfg.decontam_lockbox_paths.is_empty());
+        assert_eq!(cfg.parquet_row_group_size, 250);
 
         // BPE estimator basic sanity
         assert!(estimate_text_bpe_tokens("fn main() { println!(\"hello 123\"); }") >= 10);
@@ -804,5 +813,235 @@ mod tests {
         assert_eq!(polar[0]["metadata"]["has_token_ids"], json!(true));
         assert_eq!(polar[0]["metadata"]["token_estimate"]["method"], "exact_token_ids");
         assert_eq!(polar[0]["reward"], json!(1.0));
+    }
+
+    #[test]
+    fn test_decontam_gate_fidelity_and_repetition_loop_filters() {
+        let tmp = TempDirGuard::new("phase1_gates");
+        let lockbox_path = tmp.path.join("lockbox.jsonl");
+        fs::write(
+            &lockbox_path,
+            format!(
+                "{}\n",
+                json!({
+                    "id": "bench_1",
+                    "prompt": "Solve the exact shortest path in a directed acyclic graph with negative edge weights in linear topological time."
+                })
+            ),
+        )
+        .unwrap();
+
+        let contaminated_row = json!({
+            "id": "r_contam",
+            "agent": "external",
+            "raw_session_id": "raw_contam",
+            "project": "bench",
+            "primary_model": "antigravity/gemini-4-neon",
+            "messages": [
+                {"role": "user", "content": "Please solve the exact shortest path in a directed acyclic graph with negative edge weights in linear topological time."},
+                {"role": "assistant", "content": "<think>We topologically sort the DAG first and relax edges in O(V+E).</think>Use Kahn's algorithm followed by single-pass DP relaxation."}
+            ]
+        });
+        let loop_row = json!({
+            "id": "r_loop",
+            "agent": "external",
+            "raw_session_id": "raw_loop",
+            "project": "bench",
+            "primary_model": "antigravity/gemini-4-neon",
+            "messages": [
+                {"role": "user", "content": "Write a custom lock-free MPSC queue in C++20."},
+                {"role": "assistant", "content": "<think>\nChecking memory ordering carefully.\nChecking memory ordering carefully.\nChecking memory ordering carefully.\nChecking memory ordering carefully.\n</think>Here is an MPSC queue implementation."}
+            ]
+        });
+        let summarized_row = json!({
+            "id": "r_sum",
+            "agent": "external",
+            "raw_session_id": "raw_sum",
+            "project": "bench",
+            "primary_model": "anthropic/claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "Explain how Raft leader election avoids split votes."},
+                {"role": "assistant", "content": "<think>I'm trying to outline randomized election timeouts cleanly.</think>Raft uses randomized election timeouts per node."}
+            ]
+        });
+        let clean_full_cot_row = json!({
+            "id": "r_clean",
+            "agent": "external",
+            "raw_session_id": "raw_clean",
+            "project": "bench",
+            "primary_model": "antigravity/gemini-4-neon",
+            "messages": [
+                {"role": "user", "content": "Explain why B-trees are preferred over red-black trees for disk-backed databases."},
+                {"role": "assistant", "content": "<think>Disk I/O reads fixed-size pages (4KB-16KB); high branching factor minimizes tree height and page faults.</think>B-trees maximize fanout per disk page, keeping height logarithmic with base B instead of 2."}
+            ]
+        });
+
+        let out_dir = tmp.path.join("out");
+        let cfg = ExportConfig {
+            dataset_format: "sft".to_string(),
+            valid_ratio: 0.0,
+            reasoning_mode: "field".to_string(),
+            exclude_repetition_loops: true,
+            reasoning_fidelity_filter: "full_cot_only".to_string(),
+            decontam_lockbox_paths: vec![lockbox_path.to_string_lossy().into_owned()],
+            write_parquet: Some(true),
+            parquet_row_group_size: 250,
+            host_user: Some("testuser_unused".to_string()),
+            ..ExportConfig::default()
+        };
+
+        let report = export_sft_dataset(
+            &[contaminated_row, loop_row, summarized_row, clean_full_cot_row],
+            &[],
+            &out_dir,
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(report.emitted_total, 1);
+        assert_eq!(report.decontaminated_dropped, 1);
+        assert_eq!(report.transform_counts.get("repetition_loops_dropped"), Some(&1));
+        assert_eq!(report.transform_counts.get("reasoning_fidelity_filtered"), Some(&1));
+        assert!(report.parquet_exported);
+        assert!(out_dir.join("train.parquet").is_file());
+
+        let train_txt = fs::read_to_string(out_dir.join("train.jsonl")).unwrap();
+        let kept: Value = serde_json::from_str(train_txt.trim()).unwrap();
+        assert_eq!(kept["metadata"]["reasoning_fidelity"], "full_cot");
+        assert_eq!(kept["metadata"]["has_repetition_loop"], false);
+        assert!(kept["messages"][1]["content"].as_str().unwrap().contains("B-trees"));
+    }
+
+    #[test]
+    fn test_preference_excludes_infra_errors_and_grpo_3valued_rewards() {
+        // 1. Preference export skips ModuleNotFoundError infra failure by default
+        let infra_row = json!({
+            "id": "inf1",
+            "agent": "claude-code",
+            "raw_session_id": "raw_inf1",
+            "project": "proj-inf",
+            "messages": [
+                {"role": "user", "content": "Run the scipy curve fitting script and report the result."},
+                {
+                    "role": "assistant",
+                    "content": "Running python script.",
+                    "tool_calls": [{
+                        "id": "c_inf",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": "{\"command\":\"python3 fit.py\"}"}
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c_inf",
+                    "is_error": true,
+                    "content": "Traceback (most recent call last):\n  File \"fit.py\", line 1\nModuleNotFoundError: No module named 'scipy'\nExit code: 1"
+                },
+                {"role": "assistant", "content": "The sandbox does not have scipy installed; switching to pure Python math."}
+            ]
+        });
+        let real_err_row = make_rich_session(
+            "real1",
+            "proj-real",
+            "Fix the off-by-one bug in src/math.py and verify with pytest.",
+            5,
+        );
+
+        let tmp = TempDirGuard::new("pref_infra");
+        let pref_cfg = ExportConfig {
+            dataset_format: "preference".to_string(),
+            valid_ratio: 0.0,
+            exclude_infra_errors: true,
+            host_user: Some("testuser_unused".to_string()),
+            ..ExportConfig::default()
+        };
+        let pref_rep = export_sft_dataset(&[infra_row, real_err_row], &[], &tmp.path, &pref_cfg).unwrap();
+        assert_eq!(pref_rep.transform_counts.get("preference_infra_errors_skipped"), Some(&1));
+        assert_eq!(pref_rep.emitted_total, 1);
+
+        // 2. GRPO 3-valued rewards (-0.5, 0.0, 1.0) + group_id + standardized advantage
+        let shared_prompt = "Implement a fused Triton kernel for RMSNorm along the hidden dimension.";
+        let r_pass = json!({
+            "id": "g_pass",
+            "group_id": "grp_rmsnorm_1",
+            "agent": "external",
+            "raw_session_id": "raw_g_pass",
+            "project": "kernels",
+            "outcome": "success",
+            "has_verification": true,
+            "effective_score": 5,
+            "messages": [
+                {"role": "user", "content": shared_prompt},
+                {"role": "assistant", "content": "Verified Triton RMSNorm kernel with passing tolerance check."}
+            ]
+        });
+        let r_fail = json!({
+            "id": "g_fail",
+            "group_id": "grp_rmsnorm_1",
+            "agent": "external",
+            "raw_session_id": "raw_g_fail",
+            "project": "kernels",
+            "outcome": "failure",
+            "has_verification": false,
+            "effective_score": 2,
+            "messages": [
+                {"role": "user", "content": shared_prompt},
+                {"role": "assistant", "content": "Attempted RMSNorm kernel with wrong eps scaling."}
+            ]
+        });
+        let r_loop = json!({
+            "id": "g_loop",
+            "group_id": "grp_rmsnorm_1",
+            "agent": "external",
+            "raw_session_id": "raw_g_loop",
+            "project": "kernels",
+            "outcome": "failure",
+            "has_repetition_loop": true,
+            "effective_score": 1,
+            "messages": [
+                {"role": "user", "content": shared_prompt},
+                {"role": "assistant", "content": "Looping RMSNorm kernel draft."}
+            ]
+        });
+
+        let tmp_g = TempDirGuard::new("grpo_3val");
+        let grpo_cfg = ExportConfig {
+            dataset_format: "grpo".to_string(),
+            valid_ratio: 0.0,
+            deduplicate_prefixes: false,
+            host_user: Some("testuser_unused".to_string()),
+            ..ExportConfig::default()
+        };
+        let grpo_rep = export_sft_dataset(&[r_pass, r_fail, r_loop], &[], &tmp_g.path, &grpo_cfg).unwrap();
+        assert_eq!(grpo_rep.emitted_total, 3);
+
+        let lines: Vec<Value> = fs::read_to_string(tmp_g.path.join("train.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        let mut rewards: Vec<f64> = lines.iter().map(|r| r["reward"].as_f64().unwrap()).collect();
+        rewards.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(rewards, vec![-0.5, 0.0, 1.0]);
+        for rec in &lines {
+            assert_eq!(rec["group_id"], "grp_rmsnorm_1");
+        }
+        let adv_sum: f64 = lines.iter().map(|r| r["advantage"].as_f64().unwrap()).sum();
+        assert!(adv_sum.abs() < 1e-3, "advantages should be zero-mean, got sum={adv_sum}");
+        let pass_adv = lines
+            .iter()
+            .find(|r| r["reward"].as_f64() == Some(1.0))
+            .unwrap()["advantage"]
+            .as_f64()
+            .unwrap();
+        let loop_adv = lines
+            .iter()
+            .find(|r| r["reward"].as_f64() == Some(-0.5))
+            .unwrap()["advantage"]
+            .as_f64()
+            .unwrap();
+        assert!(pass_adv > 1.0 && loop_adv < -1.0);
     }
 }

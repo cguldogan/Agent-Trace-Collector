@@ -21,6 +21,10 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
+/// Default Parquet row group size (`250` rows) optimized for fast Hugging Face
+/// Dataset Viewer streaming previews while maintaining strong GZIP compression.
+pub const DEFAULT_PARQUET_ROW_GROUP_SIZE: usize = 250;
+
 // ---------------------------------------------------------------------------
 // Parquet Thrift Enums (official apache/parquet-format parquet.thrift)
 // ---------------------------------------------------------------------------

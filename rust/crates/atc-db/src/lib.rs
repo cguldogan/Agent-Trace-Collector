@@ -3,8 +3,9 @@
 //! 100% schema & behavioral parity with `src/db.py` using `deadpool-postgres` + `tokio-postgres`.
 //!
 //! Modules:
-//! - [`schema`]: Exact 5-table PostgreSQL 16 schema, advisory-locked `init_schema()`, LLM config defaults/masking, and tech-tag normalization
+//! - [`schema`]: PostgreSQL 16 schema (5 local tables + 2 strictly isolated external dataset tables), advisory-locked `init_schema()`, LLM config defaults/masking, and tech-tag normalization
 //! - [`queries`]: Pooled [`PostgresTraceStore`] with watermark-cached stats rollups, monotonic anti-truncation upserts, Postgres-side `work_mem='96MB'` turn slicing, and cursor-batched exports
+//! - [`external`]: Strictly isolated `external_datasets` & `external_records` types, filter builder, batched upserts, and explorer/export queries
 //! - [`backup`]: Streaming `.jsonl.gz` snapshot export & non-destructive restore with daily hard-link rotation
 //! - [`pii_scrub`]: Deterministic HMAC-SHA256 synthetic entity vault & LLM semantic PII replacement scrubber
 //! - [`types`]: [`SessionFilters`], [`IngestSourceInfo`], [`SessionWatermark`], [`HeartbeatUpdate`], and row-to-JSON helpers
@@ -12,6 +13,7 @@
 
 pub mod backup;
 pub mod error;
+pub mod external;
 pub mod pii_scrub;
 pub mod queries;
 pub mod schema;
@@ -19,6 +21,10 @@ pub mod types;
 
 pub use backup::{export_backup_snapshot, restore_backup_snapshot};
 pub use error::{DbError, DbResult};
+pub use external::{
+    build_external_where, ExternalDatasetManifest, ExternalRecordFilters, ExternalRecordInput,
+    EXTERNAL_BATCH_CHUNK_SIZE,
+};
 pub use pii_scrub::{apply_llm_pii_replacements, scrub_strings_with_replacements, SyntheticEntityVault};
 pub use queries::PostgresTraceStore;
 pub use schema::{
@@ -46,6 +52,8 @@ mod tests {
             "CREATE TABLE IF NOT EXISTS ingest_sources",
             "CREATE TABLE IF NOT EXISTS sessions",
             "CREATE TABLE IF NOT EXISTS export_runs",
+            "CREATE TABLE IF NOT EXISTS external_datasets",
+            "CREATE TABLE IF NOT EXISTS external_records",
             "idx_sessions_activity",
             "idx_sessions_timeline",
             "idx_sessions_unjudged_queue",
@@ -53,6 +61,10 @@ mod tests {
             "idx_sessions_signals_gin",
             "idx_sessions_parent",
             "idx_sessions_fts",
+            "idx_ext_records_dataset_filter",
+            "idx_ext_records_group",
+            "idx_ext_records_tech_tags_gin",
+            "idx_ext_records_fts",
             "effective_score SMALLINT GENERATED ALWAYS AS",
             "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS tech_tags JSONB",
             "ALTER TABLE worker_heartbeats ADD COLUMN IF NOT EXISTS active_items JSONB",
@@ -137,6 +149,150 @@ mod tests {
         assert!(where_sql.contains("plainto_tsquery('english'"));
         assert!(where_sql.contains("is_subagent = FALSE"));
         assert!(!pb.as_params().is_empty());
+    }
+
+    #[test]
+    fn external_schema_sql_contains_isolated_tables_columns_and_indexes() {
+        for needle in [
+            "CREATE TABLE IF NOT EXISTS external_datasets",
+            "CREATE TABLE IF NOT EXISTS external_records",
+            "REFERENCES external_datasets(id) ON DELETE CASCADE",
+            "sft_count INTEGER NOT NULL DEFAULT 0",
+            "dpo_count INTEGER NOT NULL DEFAULT 0",
+            "grpo_count INTEGER NOT NULL DEFAULT 0",
+            "full_cot_count INTEGER NOT NULL DEFAULT 0",
+            "summarized_cot_count INTEGER NOT NULL DEFAULT 0",
+            "subsets_json JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "audit_report_json JSONB NOT NULL DEFAULT '{}'::jsonb",
+            "rejected_model TEXT NOT NULL DEFAULT ''",
+            "reasoning_fidelity TEXT NOT NULL DEFAULT 'none'",
+            "infra_error_kind TEXT NOT NULL DEFAULT ''",
+            "group_id TEXT NOT NULL DEFAULT ''",
+            "passed BOOLEAN",
+            "reward DOUBLE PRECISION",
+            "advantage DOUBLE PRECISION",
+            "privacy_status TEXT NOT NULL DEFAULT 'clean'",
+            "has_repetition_loop BOOLEAN NOT NULL DEFAULT FALSE",
+            "search_text TEXT NOT NULL DEFAULT ''",
+            "CREATE INDEX IF NOT EXISTS idx_ext_records_dataset_filter",
+            "CREATE INDEX IF NOT EXISTS idx_ext_records_group",
+            "CREATE INDEX IF NOT EXISTS idx_ext_records_tech_tags_gin",
+            "CREATE INDEX IF NOT EXISTS idx_ext_records_fts",
+        ] {
+            assert!(
+                SCHEMA_SQL.contains(needle),
+                "SCHEMA_SQL missing expected external DDL fragment: {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_external_where_handles_all_filters_and_edge_cases() {
+        // 1. Minimal filters: only dataset_id scope, ignoring "all"/"any" sentinel values
+        let empty_filters = ExternalRecordFilters::from_json(&json!({
+            "subset": "all",
+            "record_kind": "mixed",
+            "domain": "ALL",
+            "model": "",
+            "tech_tag": "all",
+            "privacy_status": "all",
+            "reasoning_fidelity": "any",
+            "search": "   "
+        }));
+        let mut pb0 = ParamBuilder::new();
+        let w0 = build_external_where("hf:aimar00/OpenFrontier-10K", &empty_filters, &mut pb0);
+        assert_eq!(w0, "dataset_id = $1");
+        assert_eq!(pb0.as_params().len(), 1);
+
+        // 2. Full filter set: subset, record_kind, domain, model, tech_tag, privacy_status,
+        //    reasoning_fidelity, exclude_loops, exclude_infra_errors, exclude_quarantined,
+        //    verified_only, group_id, and search
+        let full_filters = ExternalRecordFilters::from_json(&json!({
+            "subset": "preferences",
+            "record_kind": "DPO",
+            "domain": "kernel",
+            "model": "gemini-4-neon",
+            "tech_tag": "cpp,shaders-gpu",
+            "privacy_status": "scrubbed",
+            "exclude_quarantined": true,
+            "verified_only": true,
+            "reasoning_fidelity": "full_cot_only",
+            "exclude_loops": true,
+            "exclude_infra_errors": true,
+            "group_id": "grp-42",
+            "search": "triton matmul"
+        }));
+
+        let mut pb = ParamBuilder::new();
+        let where_sql = PostgresTraceStore::build_external_where(
+            "hf:aimar00/OpenFrontier-10K",
+            &full_filters,
+            &mut pb,
+        );
+
+        assert!(where_sql.contains("dataset_id = $1"));
+        assert!(where_sql.contains("subset = $2"));
+        assert!(where_sql.contains("record_kind = $3"));
+        assert!(where_sql.contains("domain = $4"));
+        assert!(where_sql.contains("model = $5"));
+        assert!(where_sql.contains("tech_tags ?| $6"));
+        assert!(where_sql.contains("privacy_status = $7"));
+        assert!(where_sql.contains("privacy_quarantine = FALSE AND privacy_status <> 'quarantined'"));
+        assert!(where_sql.contains("verified = TRUE"));
+        assert!(where_sql.contains("reasoning_fidelity = $8"));
+        assert!(where_sql.contains("has_repetition_loop = FALSE"));
+        assert!(where_sql.contains("is_infra_error = FALSE"));
+        assert!(where_sql.contains("group_id = $9"));
+        assert!(where_sql.contains("plainto_tsquery('english', $10)"));
+        assert!(where_sql.contains("title ILIKE $11"));
+        assert!(where_sql.contains("external_id ILIKE $12"));
+        assert!(where_sql.contains("domain ILIKE $13"));
+        assert!(where_sql.contains("model ILIKE $14"));
+        assert_eq!(pb.as_params().len(), 14);
+
+        // 3. Only-loops / only-infra-errors toggles & `q` alias for search
+        let health_filters = ExternalRecordFilters::from_json(&json!({
+            "only_loops": true,
+            "only_infra_errors": true,
+            "q": "ModuleNotFoundError",
+            "limit": 25,
+            "offset": 50
+        }));
+        assert_eq!(health_filters.limit, Some(25));
+        assert_eq!(health_filters.offset, Some(50));
+        let mut pb2 = ParamBuilder::new();
+        let w2 = build_external_where("local:demo", &health_filters, &mut pb2);
+        assert!(w2.contains("has_repetition_loop = TRUE"));
+        assert!(w2.contains("is_infra_error = TRUE"));
+        assert!(w2.contains("plainto_tsquery('english'"));
+    }
+
+    #[test]
+    fn external_types_roundtrip_serde_with_defaults() {
+        let manifest: ExternalDatasetManifest = serde_json::from_value(json!({
+            "id": "hf:aimar00/OpenFrontier-10K",
+            "slug": "openfrontier-10k",
+            "display_name": "OpenFrontier-10K",
+            "source_uri": "hf://aimar00/OpenFrontier-10K"
+        }))
+        .expect("deserialize manifest");
+        assert_eq!(manifest.record_kind, "mixed");
+        assert_eq!(manifest.license, "");
+        assert!(manifest.subsets.is_empty());
+
+        let rec: ExternalRecordInput = serde_json::from_value(json!({
+            "id": "hf:aimar00/OpenFrontier-10K::default::of10k_000001",
+            "dataset_id": "hf:aimar00/OpenFrontier-10K",
+            "external_id": "of10k_000001"
+        }))
+        .expect("deserialize record");
+        assert_eq!(rec.subset, "default");
+        assert_eq!(rec.record_kind, "sft");
+        assert_eq!(rec.reasoning_fidelity, "none");
+        assert_eq!(rec.privacy_status, "clean");
+        assert!(rec.messages.is_array());
+        assert!(rec.chosen.is_array());
+        assert!(rec.rejected.is_array());
     }
 
     #[test]

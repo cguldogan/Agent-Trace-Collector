@@ -11,6 +11,7 @@
 
 use crate::parsers::{take_chars, to_py_json_string, to_py_json_string_sorted};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -65,6 +66,413 @@ const PATH_ARG_KEYS: &[&str] = &[
 
 static THINK_BLOCK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<think>.*?</think>\s*").expect("think block re"));
+
+static THINK_CONTENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<think>(.*?)</think>").expect("think content re"));
+
+static FENCE_BLOCK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)```[^\n]*\n.*?```").expect("fence block re"));
+
+static PIP_INSTALL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bpip3?['",\s]+install\b"#).expect("pip install re"));
+
+static INFRA_MISSING_PY_MOD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bModuleNotFoundError\b|\bNo module named\b)").expect("infra py mod re")
+});
+
+static INFRA_MISSING_PKG_BIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bcommand not found\b|\bImportError:\s*cannot import\b|\bENOENT\b)")
+        .expect("infra pkg bin re")
+});
+
+static INFRA_NETWORK_TIMEOUT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bECONNREFUSED\b|\bETIMEDOUT\b|Temporary failure in name resolution)")
+        .expect("infra net timeout re")
+});
+
+static INFRA_PERM_DISK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bPermissionError\b|No space left on device|Read-only file system)")
+        .expect("infra perm disk re")
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepetitionLoopResult {
+    pub detected: bool,
+    pub reason: Option<String>,
+    pub repeat_count: usize,
+}
+
+impl RepetitionLoopResult {
+    fn none() -> Self {
+        Self {
+            detected: false,
+            reason: None,
+            repeat_count: 0,
+        }
+    }
+
+    fn hit(reason: impl Into<String>, repeat_count: usize) -> Self {
+        Self {
+            detected: true,
+            reason: Some(reason.into()),
+            repeat_count,
+        }
+    }
+}
+
+/// Cleanly extracts leading/embedded `<think>...</think>` blocks into
+/// `(Some(reasoning), visible_content)` or `(None, content)` if none are present.
+pub fn split_inline_think(content: &str) -> (Option<String>, String) {
+    if !content.contains("<think>") || !content.contains("</think>") {
+        return (None, content.to_string());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for caps in THINK_CONTENT_RE.captures_iter(content) {
+        if let Some(m) = caps.get(1) {
+            let trimmed = m.as_str().trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    let visible = THINK_BLOCK_RE.replace_all(content, "").trim().to_string();
+    if parts.is_empty() {
+        (None, visible)
+    } else {
+        (Some(parts.join("\n\n")), visible)
+    }
+}
+
+/// Classifies reasoning fidelity as `"none"`, `"summarized"`, or `"full_cot"`.
+///
+/// Conservatively flags `"summarized"` for Anthropic summarized-thinking progress/recap
+/// markers (`"Still writing"`, `"Still working"`, `"I'm trying to"`, `"I need to check"`,
+/// `"Thinking Process:"`) on Claude/Anthropic models, or unambiguous line-start
+/// `"Still writing"` / `"Still working"` stubs regardless of model name.
+pub fn detect_reasoning_fidelity(model: &str, reasoning: &str) -> &'static str {
+    let trimmed = reasoning.trim();
+    if trimmed.is_empty() {
+        return "none";
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let model_low = model.to_ascii_lowercase();
+    let is_claude = model_low.contains("claude") || model_low.contains("anthropic");
+
+    // Unambiguous Anthropic summarized-thinking progress stubs at line start.
+    let has_progress_stub = low.lines().any(|ln| {
+        let s = ln.trim_start();
+        s.starts_with("still writing") || s.starts_with("still working")
+    });
+    if has_progress_stub {
+        return "summarized";
+    }
+
+    if is_claude {
+        const CLAUDE_SUMMARIZED_MARKERS: &[&str] = &[
+            "still writing",
+            "still working",
+            "i'm trying to",
+            "i need to check",
+            "thinking process:",
+        ];
+        if CLAUDE_SUMMARIZED_MARKERS.iter().any(|m| low.contains(m)) {
+            return "summarized";
+        }
+    }
+
+    "full_cot"
+}
+
+fn is_table_or_rule_line(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with('|') && t.ends_with('|') {
+        return true;
+    }
+    t.bytes()
+        .all(|b| matches!(b, b'-' | b'=' | b'_' | b'*' | b'#' | b'|' | b'+' | b':' | b' ' | b'/'))
+}
+
+fn normalize_ws_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+#[inline]
+fn fnv1a_words(words: &[&str]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &w in words {
+        for &b in w.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn check_prose_segment_repetition(
+    segment: &str,
+    label: &str,
+    line_total_thresh: usize,
+    line_consec_thresh: usize,
+    ngram8_thresh: usize,
+) -> Option<RepetitionLoopResult> {
+    if segment.trim().is_empty() {
+        return None;
+    }
+    let prose = FENCE_BLOCK_RE.replace_all(segment, "\n");
+
+    // 1. Line-level consecutive and total repetition
+    let mut line_counts: HashMap<String, usize> = HashMap::new();
+    let mut prev_line = String::new();
+    let mut consec_lines = 0usize;
+
+    for raw_ln in prose.lines() {
+        let norm = normalize_ws_lower(raw_ln);
+        if norm.len() < 14
+            || is_table_or_rule_line(&norm)
+            || norm.chars().filter(|c| c.is_alphabetic()).count() < 6
+        {
+            consec_lines = 0;
+            prev_line.clear();
+            continue;
+        }
+        if norm == prev_line {
+            consec_lines += 1;
+            if consec_lines >= line_consec_thresh {
+                return Some(RepetitionLoopResult::hit(
+                    format!("consec_line_{label}"),
+                    consec_lines,
+                ));
+            }
+        } else {
+            prev_line = norm.clone();
+            consec_lines = 1;
+        }
+        let c = line_counts.entry(norm).or_insert(0);
+        *c += 1;
+    }
+
+    if let Some((_, &max_c)) = line_counts.iter().max_by_key(|&(_, c)| c) {
+        if max_c >= line_total_thresh {
+            return Some(RepetitionLoopResult::hit(
+                format!("repeat_line_{label}"),
+                max_c,
+            ));
+        }
+    }
+
+    // 2. Consecutive repeated paragraphs (>= 3 identical non-trivial paragraphs)
+    let mut prev_para = String::new();
+    let mut consec_para = 0usize;
+    for raw_para in prose.split("\n\n") {
+        let norm = normalize_ws_lower(raw_para);
+        if norm.len() < 20
+            || is_table_or_rule_line(&norm)
+            || norm.chars().filter(|c| c.is_alphabetic()).count() < 12
+        {
+            consec_para = 0;
+            prev_para.clear();
+            continue;
+        }
+        if norm == prev_para {
+            consec_para += 1;
+            if consec_para >= 3 {
+                return Some(RepetitionLoopResult::hit(
+                    format!("consec_paragraph_{label}"),
+                    consec_para,
+                ));
+            }
+        } else {
+            prev_para = norm;
+            consec_para = 1;
+        }
+    }
+
+    // 3. Consecutive repeated sentences (>= 3 identical non-trivial sentences)
+    let mut prev_sent = String::new();
+    let mut consec_sent = 0usize;
+    for raw_sent in prose.split(['.', '!', '?']) {
+        let norm = normalize_ws_lower(raw_sent);
+        if norm.len() < 20
+            || is_table_or_rule_line(&norm)
+            || norm.chars().filter(|c| c.is_alphabetic()).count() < 12
+        {
+            consec_sent = 0;
+            prev_sent.clear();
+            continue;
+        }
+        if norm == prev_sent {
+            consec_sent += 1;
+            if consec_sent >= 3 {
+                return Some(RepetitionLoopResult::hit(
+                    format!("consec_sentence_{label}"),
+                    consec_sent,
+                ));
+            }
+        } else {
+            prev_sent = norm;
+            consec_sent = 1;
+        }
+    }
+
+    // 4. Sliding 8-word shingle repetition
+    let lowered = prose.to_ascii_lowercase();
+    let words: Vec<&str> = lowered.split_whitespace().collect();
+    if words.len() >= 24 {
+        let mut shingle_counts: HashMap<u64, usize> = HashMap::with_capacity(words.len());
+        let alpha_lens: Vec<usize> = words
+            .iter()
+            .map(|w| w.bytes().filter(|b| b.is_ascii_alphabetic()).count())
+            .collect();
+        let mut win_alpha: usize = alpha_lens[..8].iter().sum();
+        for i in 0..=(words.len() - 8) {
+            if i > 0 {
+                win_alpha = win_alpha - alpha_lens[i - 1] + alpha_lens[i + 7];
+            }
+            if win_alpha < 16 {
+                continue;
+            }
+            let h = fnv1a_words(&words[i..i + 8]);
+            let cnt = shingle_counts.entry(h).or_insert(0);
+            *cnt += 1;
+            if *cnt >= ngram8_thresh {
+                return Some(RepetitionLoopResult::hit(format!("ngram8_{label}"), *cnt));
+            }
+        }
+    }
+
+    None
+}
+
+fn check_code_fences_repetition(text: &str) -> Option<RepetitionLoopResult> {
+    for m in FENCE_BLOCK_RE.find_iter(text) {
+        let block = m.as_str();
+        let mut prev = "";
+        let mut consec = 0usize;
+        for raw_ln in block.lines().skip(1) {
+            let ln = raw_ln.trim();
+            if ln.starts_with("```") {
+                break;
+            }
+            // Guard against normal CUDA unrolling, comments, and table/rule separators
+            if ln.len() < 20
+                || is_table_or_rule_line(ln)
+                || ln.starts_with("#pragma")
+                || ln.starts_with("//")
+                || ln.starts_with('#')
+            {
+                consec = 0;
+                prev = "";
+                continue;
+            }
+            if ln == prev {
+                consec += 1;
+                if consec >= 8 {
+                    return Some(RepetitionLoopResult::hit("consec_code_line", consec));
+                }
+            } else {
+                prev = ln;
+                consec = 1;
+            }
+        }
+    }
+    None
+}
+
+/// Detects degenerative text / chain-of-thought repetition loops in assistant responses.
+///
+/// Checks repeated lines, consecutive repeated sentences/paragraphs, and sliding 8-word
+/// shingles across `<think>` blocks and visible prose while guarding against false
+/// positives on normal code blocks, CUDA `#pragma unroll` patterns, and markdown tables.
+pub fn detect_text_repetition_loop(text: &str) -> RepetitionLoopResult {
+    if text.len() < 60 {
+        return RepetitionLoopResult::none();
+    }
+    let (think_opt, visible) = split_inline_think(text);
+    if let Some(ref think_text) = think_opt {
+        if let Some(hit) = check_prose_segment_repetition(think_text, "think", 4, 3, 4) {
+            return hit;
+        }
+    }
+    if let Some(hit) = check_prose_segment_repetition(&visible, "visible", 6, 4, 5) {
+        return hit;
+    }
+    if let Some(hit) = check_code_fences_repetition(text) {
+        return hit;
+    }
+    RepetitionLoopResult::none()
+}
+
+pub(crate) fn detect_text_repetition_loop_for_reasoning(reasoning: &str) -> RepetitionLoopResult {
+    if reasoning.len() < 60 {
+        return RepetitionLoopResult::none();
+    }
+    if let Some(hit) = check_prose_segment_repetition(reasoning, "think", 4, 3, 4) {
+        return hit;
+    }
+    if let Some(hit) = check_code_fences_repetition(reasoning) {
+        return hit;
+    }
+    RepetitionLoopResult::none()
+}
+
+fn classify_infra_error_str(s: &str) -> Option<&'static str> {
+    if s.is_empty() {
+        return None;
+    }
+    if INFRA_MISSING_PY_MOD_RE.is_match(s) {
+        return Some("missing_python_module");
+    }
+    if INFRA_MISSING_PKG_BIN_RE.is_match(s) || PIP_INSTALL_RE.is_match(s) {
+        return Some("missing_package_or_binary");
+    }
+    if INFRA_NETWORK_TIMEOUT_RE.is_match(s) {
+        return Some("sandbox_network_or_timeout");
+    }
+    if INFRA_PERM_DISK_RE.is_match(s) {
+        return Some("sandbox_permission_or_disk");
+    }
+    None
+}
+
+/// Deterministically classifies sandbox/environment infrastructure errors vs. model mistakes.
+///
+/// Returns one of:
+/// - `Some("missing_python_module")` (`ModuleNotFoundError`, `No module named`)
+/// - `Some("missing_package_or_binary")` (`command not found`, `ImportError: cannot import`, `pip install`, `ENOENT`)
+/// - `Some("sandbox_network_or_timeout")` (`ECONNREFUSED`, `ETIMEDOUT`, `Temporary failure in name resolution`)
+/// - `Some("sandbox_permission_or_disk")` (`PermissionError`, `No space left on device`, `Read-only file system`)
+/// - `None` for normal model mistakes or clean outputs.
+pub fn classify_infra_error(text: &str, rejected_reason: Option<&str>) -> Option<&'static str> {
+    if let Some(reason) = rejected_reason {
+        if let Some(kind) = classify_infra_error_str(reason) {
+            return Some(kind);
+        }
+    }
+    classify_infra_error_str(text)
+}
 
 static UNRESOLVED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -637,6 +1045,7 @@ pub fn detect_trajectory_signals(
     let mut thrash_turns_set: BTreeSet<usize> = BTreeSet::new();
     let mut blind_edit_turns_set: BTreeSet<usize> = BTreeSet::new();
     let mut invalid_arg_turns_set: BTreeSet<usize> = BTreeSet::new();
+    let mut repetition_loop_turns_set: BTreeSet<usize> = BTreeSet::new();
 
     let mut tool_schemas_by_name: HashMap<String, Value> = HashMap::new();
     if let Some(defs) = tool_definitions {
@@ -676,6 +1085,16 @@ pub fn detect_trajectory_signals(
     for (msg_idx, msg) in messages.iter().enumerate() {
         if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
             continue;
+        }
+        let content_str = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let reasoning_str = msg
+            .get("reasoning_content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if detect_text_repetition_loop(content_str).detected
+            || detect_text_repetition_loop_for_reasoning(reasoning_str).detected
+        {
+            repetition_loop_turns_set.insert(msg_idx);
         }
         let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) else {
             continue;
@@ -891,6 +1310,7 @@ pub fn detect_trajectory_signals(
     let thrash_turns: Vec<usize> = thrash_turns_set.into_iter().collect();
     let blind_edit_turns: Vec<usize> = blind_edit_turns_set.into_iter().collect();
     let invalid_arg_turns: Vec<usize> = invalid_arg_turns_set.into_iter().collect();
+    let repetition_loop_turns: Vec<usize> = repetition_loop_turns_set.into_iter().collect();
     let cache_bust_info = detect_cache_busting(turn_metrics.unwrap_or(&[]));
     let corrected_turns = detect_user_corrections(messages);
 
@@ -908,6 +1328,9 @@ pub fn detect_trajectory_signals(
     }
     if !invalid_arg_turns.is_empty() {
         flags.push("invalid_tool_args");
+    }
+    if !repetition_loop_turns.is_empty() {
+        flags.push("repetition_loop");
     }
     let cache_bust_count = cache_bust_info
         .get("cache_bust_count")
@@ -943,6 +1366,7 @@ pub fn detect_trajectory_signals(
         "thrash_turns": thrash_turns,
         "blind_edit_turns": blind_edit_turns,
         "invalid_arg_turns": invalid_arg_turns,
+        "repetition_loop_turns": repetition_loop_turns,
         "duplicate_read_count": duplicate_read_count,
         "cache_bust_turns": cache_bust_info.get("cache_bust_turns").cloned().unwrap_or_else(|| json!([])),
         "cache_bust_count": cache_bust_count,
@@ -1166,5 +1590,330 @@ mod tests {
         assert!(flags.contains(&"invalid_tool_args"));
         assert!(flags.contains(&"cache_busting"));
         assert!(flags.contains(&"user_correction"));
+    }
+
+    #[test]
+    fn test_detect_text_repetition_loop_and_code_table_guards() {
+        // 1. Degenerative CoT line loop inside <think>
+        let cot_loop = "<think>\nPlanning the formatter fix.\nStill writing the formatter code...\nStill writing the formatter code...\nStill writing the formatter code...\nStill writing the formatter code...\n</think>\nHere is the final patch.";
+        let res = detect_text_repetition_loop(cot_loop);
+        assert!(res.detected);
+        assert!(res.repeat_count >= 3);
+
+        // 2. Sliding 8-word shingle loop inside <think>
+        let shingle_loop = "<think>\nStill working out the lazy zstd wrapper, this time checking headers.\nStill working out the lazy zstd wrapper, this time checking trailers.\nStill working out the lazy zstd wrapper, this time checking framing.\nStill working out the lazy zstd wrapper, this time checking buffers.\n</think>\nDone.";
+        let res_ng = detect_text_repetition_loop(shingle_loop);
+        assert!(res_ng.detected);
+        assert_eq!(res_ng.reason.as_deref(), Some("ngram8_think"));
+
+        // 3. Consecutive repeated sentences in visible prose
+        let sent_loop = "We verify the invariant across all worker threads carefully. We verify the invariant across all worker threads carefully. We verify the invariant across all worker threads carefully.";
+        let res_s = detect_text_repetition_loop(sent_loop);
+        assert!(res_s.detected);
+
+        // 4. CUDA #pragma unroll & normal code block MUST NOT trigger false positive
+        let cuda_code = "Here is the optimized Blackwell kernel:\n```cuda\n#pragma unroll\nfor (int i = 0; i < 4; ++i) { acc[i] += val[i]; }\n#pragma unroll\nfor (int i = 0; i < 4; ++i) { acc[i] += val[i]; }\n#pragma unroll\nfor (int i = 0; i < 4; ++i) { acc[i] += val[i]; }\n#pragma unroll\nfor (int i = 0; i < 4; ++i) { acc[i] += val[i]; }\n#pragma unroll\nfor (int i = 0; i < 4; ++i) { acc[i] += val[i]; }\n```\nBenchmark shows 2.1x speedup.";
+        assert!(!detect_text_repetition_loop(cuda_code).detected);
+
+        // 5. Markdown table with repeated rows MUST NOT trigger false positive
+        let md_table = "| Team | W | D | L | Pts |\n|---|---|---|---|---|\n| A | 2 | 1 | 2 | 5 |\n| B | 2 | 1 | 2 | 5 |\n| C | 2 | 1 | 2 | 5 |\n| D | 2 | 1 | 2 | 5 |\n| E | 2 | 1 | 2 | 5 |\n| F | 2 | 1 | 2 | 5 |\n";
+        assert!(!detect_text_repetition_loop(md_table).detected);
+
+        // 6. Emits `repetition_loop` flag in detect_trajectory_signals (even without tool_calls)
+        let msgs = vec![
+            json!({"role": "user", "content": "Write a fused Triton kernel."}),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "Still writing the Triton kernel...\nStill writing the Triton kernel...\nStill writing the Triton kernel...\nStill writing the Triton kernel...",
+                "content": "Here is the kernel."
+            }),
+        ];
+        let sig = detect_trajectory_signals(&msgs, None, None, None, None);
+        let flags: Vec<&str> = sig["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(flags.contains(&"repetition_loop"));
+        assert_eq!(sig["repetition_loop_turns"], json!([1]));
+    }
+
+    #[test]
+    fn test_classify_infra_error() {
+        assert_eq!(
+            classify_infra_error("", Some("test_failed:ModuleNotFoundError: No module named 'scipy'")),
+            Some("missing_python_module")
+        );
+        assert_eq!(
+            classify_infra_error("bash: cargo: command not found", None),
+            Some("missing_package_or_binary")
+        );
+        assert_eq!(
+            classify_infra_error(
+                "",
+                Some("test_failed:subprocess.CalledProcessError: Command '['python3', '-m', 'pip', 'install', '--quiet', 'django']'")
+            ),
+            Some("missing_package_or_binary")
+        );
+        assert_eq!(
+            classify_infra_error("ImportError: cannot import name 'foo' from 'bar'", None),
+            Some("missing_package_or_binary")
+        );
+        assert_eq!(
+            classify_infra_error("ENOENT: no such file or directory, spawn git", None),
+            Some("missing_package_or_binary")
+        );
+        assert_eq!(
+            classify_infra_error("dial tcp 127.0.0.1:5432: ECONNREFUSED", None),
+            Some("sandbox_network_or_timeout")
+        );
+        assert_eq!(
+            classify_infra_error("socket.gaierror: Temporary failure in name resolution", None),
+            Some("sandbox_network_or_timeout")
+        );
+        assert_eq!(
+            classify_infra_error("OSError: [Errno 28] No space left on device", None),
+            Some("sandbox_permission_or_disk")
+        );
+        assert_eq!(
+            classify_infra_error("PermissionError: [Errno 13] Permission denied: '/etc/hosts'", None),
+            Some("sandbox_permission_or_disk")
+        );
+        // Model mistakes must NOT be classified as infra errors
+        assert_eq!(
+            classify_infra_error("AssertionError: expected 42, got 41", Some("math_mismatch")),
+            None
+        );
+        assert_eq!(
+            classify_infra_error("SyntaxError: invalid syntax", Some("kernel_syntax_error:invalid syntax")),
+            None
+        );
+    }
+
+    #[test]
+    fn test_split_inline_think_and_reasoning_fidelity() {
+        let (r, v) = split_inline_think("<think>\nStep 1: check bounds.\n</think>\nFinal answer: 42.");
+        assert_eq!(r.as_deref(), Some("Step 1: check bounds."));
+        assert_eq!(v, "Final answer: 42.");
+
+        let (r2, v2) = split_inline_think("No think tags here.");
+        assert!(r2.is_none());
+        assert_eq!(v2, "No think tags here.");
+
+        let (r3, v3) = split_inline_think("<think>First.</think> Mid <think>Second.</think> End.");
+        assert_eq!(r3.as_deref(), Some("First.\n\nSecond."));
+        assert_eq!(v3, "Mid End.");
+
+        assert_eq!(detect_reasoning_fidelity("anthropic/claude-opus-5-5", "   "), "none");
+        assert_eq!(
+            detect_reasoning_fidelity("anthropic/claude-opus-5-5", "I'm trying to recall the exact commit for this fix."),
+            "summarized"
+        );
+        assert_eq!(
+            detect_reasoning_fidelity("anthropic/claude-fable-5-2", "Thinking Process:\n1. Inspect AST"),
+            "summarized"
+        );
+        assert_eq!(
+            detect_reasoning_fidelity("unknown", "Still writing the CUDA kernel..."),
+            "summarized"
+        );
+        assert_eq!(
+            detect_reasoning_fidelity(
+                "antigravity/gemini-4-neon",
+                "The primary optimization exploits the slice immediately following conv3d, eliminating redundant memory traffic."
+            ),
+            "full_cot"
+        );
+        assert_eq!(
+            detect_reasoning_fidelity(
+                "anthropic/claude-opus-5-5",
+                "Let's derive the recurrence relation carefully: for n >= 2, a(n) = 2*a(n-1) + 1."
+            ),
+            "full_cot"
+        );
+    }
+
+    #[test]
+    #[ignore = "Requires ATC_OF10K_DIR pointing to OpenFrontier-10K JSONL exports"]
+    fn bench_openfrontier_10k_ground_truth() {
+        use std::fs::File;
+        use std::io::{BufRead, BufReader};
+        use std::path::PathBuf;
+
+        let dir = PathBuf::from(
+            std::env::var("ATC_OF10K_DIR").expect("set ATC_OF10K_DIR to OpenFrontier-10K dir"),
+        );
+
+        // 1. preferences.jsonl: repetition-loop & infra-error benchmarks
+        let pref_file = File::open(dir.join("preferences.jsonl")).expect("open preferences.jsonl");
+        let (mut l_tp, mut l_fp, mut l_fn, mut l_tn) = (0usize, 0usize, 0usize, 0usize);
+        let (mut la_tp, mut la_fp, mut la_fn, mut la_tn) = (0usize, 0usize, 0usize, 0usize);
+        let (mut i_tp, mut i_fp, mut i_fn, mut i_tn) = (0usize, 0usize, 0usize, 0usize);
+        let mut chosen_loops = 0usize;
+        let mut pref_total = 0usize;
+
+        for line in BufReader::new(pref_file).lines() {
+            let line = line.unwrap();
+            if line.trim().is_empty() {
+                continue;
+            }
+            let row: Value = serde_json::from_str(&line).unwrap();
+            pref_total += 1;
+            let rr = row.get("rejected_reason").and_then(|v| v.as_str()).unwrap_or("");
+            let is_infra_gt = row.get("is_infra_error").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rej_asst = row
+                .get("rejected")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.last())
+                .and_then(|m| m.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let chosen_asst = row
+                .get("chosen")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.last())
+                .and_then(|m| m.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            let loop_gt = rr.starts_with("loop_detected");
+            let loop_all_gt = loop_gt || rr == "trace_loop" || rr == "too_short_or_loop";
+            let loop_pred = detect_text_repetition_loop(rej_asst).detected;
+            match (loop_gt, loop_pred) {
+                (true, true) => l_tp += 1,
+                (false, true) => l_fp += 1,
+                (true, false) => l_fn += 1,
+                (false, false) => l_tn += 1,
+            }
+            match (loop_all_gt, loop_pred) {
+                (true, true) => la_tp += 1,
+                (false, true) => la_fp += 1,
+                (true, false) => la_fn += 1,
+                (false, false) => la_tn += 1,
+            }
+            if detect_text_repetition_loop(chosen_asst).detected {
+                chosen_loops += 1;
+            }
+
+            let infra_pred = classify_infra_error("", Some(rr)).is_some();
+            match (is_infra_gt, infra_pred) {
+                (true, true) => i_tp += 1,
+                (false, true) => i_fp += 1,
+                (true, false) => i_fn += 1,
+                (false, false) => i_tn += 1,
+            }
+        }
+
+        let l_prec = l_tp as f64 / (l_tp + l_fp).max(1) as f64;
+        let l_rec = l_tp as f64 / (l_tp + l_fn).max(1) as f64;
+        let la_prec = la_tp as f64 / (la_tp + la_fp).max(1) as f64;
+        let la_rec = la_tp as f64 / (la_tp + la_fn).max(1) as f64;
+        let i_prec = i_tp as f64 / (i_tp + i_fp).max(1) as f64;
+        let i_rec = i_tp as f64 / (i_tp + i_fn).max(1) as f64;
+
+        println!("=== preferences.jsonl (N={pref_total}) ===");
+        println!("Repetition loop [loop_detected:*]: TP={l_tp} FP={l_fp} FN={l_fn} TN={l_tn} Prec={:.2}% Rec={:.2}%", l_prec * 100.0, l_rec * 100.0);
+        println!("Repetition loop [all *loop*]:      TP={la_tp} FP={la_fp} FN={la_fn} TN={la_tn} Prec={:.2}% Rec={:.2}%", la_prec * 100.0, la_rec * 100.0);
+        println!("Chosen unflagged loops caught: {chosen_loops} / {pref_total}");
+        println!("Infra error:                       TP={i_tp} FP={i_fp} FN={i_fn} TN={i_tn} Prec={:.2}% Rec={:.2}%", i_prec * 100.0, i_rec * 100.0);
+
+        // 2. default.jsonl: privacy zero-leak on of10k_000615, tech_tags_external, reasoning_fidelity
+        let def_file = File::open(dir.join("default.jsonl")).expect("open default.jsonl");
+        let mut def_total = 0usize;
+        let mut pem_leaks_after_scrub = 0usize;
+        let mut kernel_total = 0usize;
+        let mut kernel_gpu_tagged = 0usize;
+        let mut term_total = 0usize;
+        let mut term_tagged = 0usize;
+        let mut cyber_total = 0usize;
+        let mut cyber_tagged = 0usize;
+        let mut math_total = 0usize;
+        let mut math_tagged = 0usize;
+        let mut fidelity_by_model: HashMap<(String, &'static str), usize> = HashMap::new();
+
+        for line in BufReader::new(def_file).lines() {
+            let line = line.unwrap();
+            if line.trim().is_empty() {
+                continue;
+            }
+            let row: Value = serde_json::from_str(&line).unwrap();
+            def_total += 1;
+            let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let domain = row.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+            let model = row.get("model").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let msgs = row
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            if id == "of10k_000615" {
+                let mut fw = crate::privacy::SessionPrivacyFirewall::new(id, None, &[], None, None, Some("bench"));
+                let scrubbed = fw.scrub_messages(msgs);
+                let ser = serde_json::to_string(&scrubbed).unwrap();
+                let leaks = crate::privacy::verify_zero_leaks(&ser, None);
+                if leaks.iter().any(|l| l.contains("PEM")) {
+                    pem_leaks_after_scrub += 1;
+                }
+                println!("of10k_000615 verify_zero_leaks after scrub: {leaks:?}");
+            }
+
+            let tags = crate::tech_tags::detect_tech_tags_external(msgs, domain, "");
+            match domain {
+                "kernel" => {
+                    kernel_total += 1;
+                    if tags.iter().any(|t| t == "shaders-gpu") {
+                        kernel_gpu_tagged += 1;
+                    }
+                }
+                "terminal_code" => {
+                    term_total += 1;
+                    if !tags.is_empty() {
+                        term_tagged += 1;
+                    }
+                }
+                "cyber" => {
+                    cyber_total += 1;
+                    if !tags.is_empty() {
+                        cyber_tagged += 1;
+                    }
+                }
+                "ml_math" => {
+                    math_total += 1;
+                    if !tags.is_empty() {
+                        math_tagged += 1;
+                    }
+                }
+                _ => {}
+            }
+
+            let asst_content = msgs
+                .last()
+                .and_then(|m| m.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let (think_opt, _) = split_inline_think(asst_content);
+            let fid = detect_reasoning_fidelity(model, think_opt.as_deref().unwrap_or(""));
+            *fidelity_by_model.entry((model.to_string(), fid)).or_insert(0) += 1;
+        }
+
+        println!("=== default.jsonl (N={def_total}) ===");
+        println!("of10k_000615 PEM false positives: {pem_leaks_after_scrub}");
+        println!("kernel shaders-gpu: {kernel_gpu_tagged} / {kernel_total} ({:.1}%)", 100.0 * kernel_gpu_tagged as f64 / kernel_total.max(1) as f64);
+        println!("terminal_code tagged: {term_tagged} / {term_total} ({:.1}%)", 100.0 * term_tagged as f64 / term_total.max(1) as f64);
+        println!("cyber tagged: {cyber_tagged} / {cyber_total} ({:.1}%)", 100.0 * cyber_tagged as f64 / cyber_total.max(1) as f64);
+        println!("ml_math tagged (FP check): {math_tagged} / {math_total} ({:.2}%)", 100.0 * math_tagged as f64 / math_total.max(1) as f64);
+        let mut fid_sorted: Vec<_> = fidelity_by_model.into_iter().collect();
+        fid_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        for ((m, f), c) in fid_sorted {
+            println!("  fidelity {m:32} {f:10}: {c}");
+        }
+
+        assert!(l_prec >= 0.90, "precision below 90%: {l_prec}");
+        assert!(l_rec >= 0.80, "recall below 80%: {l_rec}");
+        assert_eq!(i_tp, 422);
+        assert_eq!(i_fp, 0);
+        assert_eq!(pem_leaks_after_scrub, 0);
     }
 }

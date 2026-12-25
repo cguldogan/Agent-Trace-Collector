@@ -2739,6 +2739,318 @@
     font-size: 13px;
     z-index: 200;
   }
+
+  /* =====================================================================
+     EXTERNAL DATASETS — STRICT ISOLATION UX & ADAPTIVE INSPECTOR
+     ===================================================================== */
+  .tab.tab-external {
+    margin-left: auto;
+    border-left: 1px solid var(--border);
+    padding-left: 16px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tab.tab-external.active {
+    border-bottom-color: var(--yellow);
+    color: var(--yellow);
+  }
+  .ext-tab-pill {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid rgba(210, 153, 34, 0.52);
+    background: rgba(210, 153, 34, 0.14);
+    color: var(--yellow);
+    text-transform: uppercase;
+  }
+  .ext-isolated-bar {
+    background: linear-gradient(180deg, rgba(210, 153, 34, 0.08), rgba(22, 27, 34, 0.96));
+    border: 1px solid rgba(210, 153, 34, 0.42);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .ext-isolated-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .ext-isolated-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(210, 153, 34, 0.6);
+    background: rgba(210, 153, 34, 0.16);
+    color: var(--yellow);
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .ext-isolated-sub {
+    color: var(--muted);
+    font-size: 12px;
+    margin-top: 4px;
+    line-height: 1.45;
+  }
+  .ext-actions-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .ext-switcher-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .ext-dataset-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex: 1 1 320px;
+    min-width: 0;
+  }
+  .ext-ds-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease;
+    max-width: 100%;
+  }
+  .ext-ds-pill:hover {
+    border-color: var(--accent);
+    background: #1c2430;
+  }
+  .ext-ds-pill.active {
+    border-color: var(--yellow);
+    background: rgba(210, 153, 34, 0.13);
+    box-shadow: 0 0 0 1px rgba(210, 153, 34, 0.25);
+  }
+  .ext-ds-pill-meta {
+    color: var(--muted);
+    font-size: 11px;
+    font-family: var(--mono);
+  }
+  .ext-import-banner {
+    background: linear-gradient(90deg, rgba(88, 166, 255, 0.10), rgba(188, 140, 255, 0.08));
+    border: 1px solid rgba(88, 166, 255, 0.45);
+    border-radius: 10px;
+    padding: 12px 15px;
+    margin-bottom: 14px;
+  }
+  .ext-import-banner.is-done {
+    border-color: rgba(63, 185, 80, 0.55);
+    background: rgba(63, 185, 80, 0.09);
+  }
+  .ext-import-banner.is-err {
+    border-color: rgba(248, 81, 73, 0.55);
+    background: rgba(248, 81, 73, 0.10);
+  }
+  .ext-prog-track {
+    width: 100%;
+    height: 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    margin-top: 8px;
+  }
+  .ext-prog-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), var(--purple));
+    transition: width 0.25s ease;
+  }
+  .ext-kind-sft { background: rgba(88, 166, 255, 0.16); color: var(--accent); border: 1px solid rgba(88, 166, 255, 0.35); }
+  .ext-kind-dpo { background: rgba(188, 140, 255, 0.16); color: var(--purple); border: 1px solid rgba(188, 140, 255, 0.35); }
+  .ext-kind-grpo { background: rgba(63, 185, 80, 0.16); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.35); }
+  .ext-kind-mixed { background: rgba(210, 153, 34, 0.16); color: var(--yellow); border: 1px solid rgba(210, 153, 34, 0.35); }
+  .ext-fid-full { background: rgba(63, 185, 80, 0.15); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.36); }
+  .ext-fid-sum { background: rgba(210, 153, 34, 0.16); color: var(--yellow); border: 1px solid rgba(210, 153, 34, 0.38); }
+  .ext-fid-none { background: rgba(139, 150, 168, 0.14); color: var(--muted); border: 1px solid rgba(139, 150, 168, 0.28); }
+  .ext-issue-loop { background: rgba(240, 136, 62, 0.18); color: #f0883e; border: 1px solid rgba(240, 136, 62, 0.45); }
+  .ext-issue-infra { background: rgba(248, 81, 73, 0.18); color: var(--red); border: 1px solid rgba(248, 81, 73, 0.45); }
+  .ext-preset-btn {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(88, 166, 255, 0.45);
+    background: rgba(88, 166, 255, 0.08);
+    color: var(--text);
+    margin-bottom: 12px;
+  }
+  .ext-preset-btn:hover {
+    background: rgba(88, 166, 255, 0.15);
+    border-color: var(--accent);
+  }
+  .ext-audit-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    margin-bottom: 12px;
+  }
+  .ext-prompt-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel-2);
+    padding: 12px 14px;
+    margin-bottom: 12px;
+  }
+  .ext-section-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    margin-bottom: 8px;
+  }
+  .ext-dpo-tabs {
+    display: none;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .ext-dpo-tab-btn {
+    flex: 1 1 0;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 7px;
+  }
+  .ext-dpo-tab-btn.active.is-chosen {
+    border-color: var(--green);
+    background: rgba(63, 185, 80, 0.16);
+    color: var(--green);
+  }
+  .ext-dpo-tab-btn.active.is-rejected {
+    border-color: var(--red);
+    background: rgba(248, 81, 73, 0.16);
+    color: var(--red);
+  }
+  .ext-dpo-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+  .ext-dpo-col {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel-2);
+    padding: 12px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .ext-dpo-col.is-chosen {
+    border-top: 3px solid var(--green);
+  }
+  .ext-dpo-col.is-rejected {
+    border-top: 3px solid var(--red);
+  }
+  .ext-grpo-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ext-grpo-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel-2);
+    padding: 11px 13px;
+  }
+  .ext-grpo-card.is-active-row {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.25);
+  }
+  .ext-reward-pos { background: rgba(63, 185, 80, 0.18); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.45); }
+  .ext-reward-zero { background: rgba(139, 150, 168, 0.15); color: var(--muted); border: 1px solid rgba(139, 150, 168, 0.35); }
+  .ext-reward-neg { background: rgba(248, 81, 73, 0.18); color: var(--red); border: 1px solid rgba(248, 81, 73, 0.45); }
+  .ext-adv-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-family: var(--mono);
+    color: var(--muted);
+  }
+  .ext-adv-track {
+    position: relative;
+    width: 84px;
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .ext-adv-mid {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: rgba(255, 255, 255, 0.28);
+  }
+  .ext-adv-bar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border-radius: 999px;
+  }
+  .ext-adv-bar.pos { background: var(--green); left: 50%; }
+  .ext-adv-bar.neg { background: var(--red); right: 50%; }
+  .ext-blend-row {
+    display: grid;
+    grid-template-columns: minmax(180px, 1.4fr) minmax(110px, 0.8fr) minmax(130px, 0.9fr) auto;
+    gap: 10px;
+    align-items: center;
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel-2);
+    margin-bottom: 8px;
+  }
+  @media (max-width: 860px) {
+    .tab.tab-external { margin-left: 0; border-left: none; padding-left: 12px; }
+    .ext-dpo-tabs { display: flex; }
+    .ext-dpo-grid { grid-template-columns: minmax(0, 1fr); }
+    .ext-dpo-col.ext-mobile-hidden { display: none; }
+    .ext-blend-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  }
+  html.is-mobile .tab.tab-external { margin-left: 0; border-left: none; padding-left: 10px; }
+  html.is-mobile .ext-dpo-tabs { display: flex; }
+  html.is-mobile .ext-dpo-grid { grid-template-columns: minmax(0, 1fr); }
+  html.is-mobile .ext-dpo-col.ext-mobile-hidden { display: none; }
+  html.is-mobile .ext-blend-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 </style>
 </head>
 <body>
@@ -2782,10 +3094,11 @@
 </header>
 
 <div class="tabs">
-  <button class="tab active" onclick="switchTab('overview', this)"><span class="lbl-desktop">Corpus Overview</span><span class="lbl-mobile">Overview</span></button>
-  <button class="tab" onclick="switchTab('explorer', this)"><span class="lbl-desktop">Trajectory Explorer &amp; Privacy Review</span><span class="lbl-mobile">Trajectories</span></button>
-  <button class="tab" onclick="switchTab('builder', this)"><span class="lbl-desktop">Dataset Builder (SFT / DPO / GRPO / RL)</span><span class="lbl-mobile">Builder</span></button>
-  <button class="tab" id="tabBtnLlm" onclick="switchTab('llm', this)"><span class="lbl-desktop">LLM Judge / Heuristic &amp; PII</span><span class="lbl-mobile">Scoring &amp; PII</span></button>
+  <button class="tab active" data-tab="overview" onclick="switchTab('overview', this)"><span class="lbl-desktop">Corpus Overview</span><span class="lbl-mobile">Overview</span></button>
+  <button class="tab" data-tab="explorer" onclick="switchTab('explorer', this)"><span class="lbl-desktop">Trajectory Explorer &amp; Privacy Review</span><span class="lbl-mobile">Trajectories</span></button>
+  <button class="tab" data-tab="builder" onclick="switchTab('builder', this)"><span class="lbl-desktop">Dataset Builder (SFT / DPO / GRPO / RL)</span><span class="lbl-mobile">Builder</span></button>
+  <button class="tab" id="tabBtnLlm" data-tab="llm" onclick="switchTab('llm', this)"><span class="lbl-desktop">LLM Judge / Heuristic &amp; PII</span><span class="lbl-mobile">Scoring &amp; PII</span></button>
+  <button class="tab tab-external" id="tabBtnExternal" data-tab="external" onclick="switchTab('external', this)"><span class="lbl-desktop">External Datasets <span class="ext-tab-pill">ISOLATED</span></span><span class="lbl-mobile">External</span></button>
 </div>
 
 <main>
@@ -3079,11 +3392,38 @@
         <label class="chk"><input type="checkbox" id="exExcludeDoomLoops" checked onchange="previewExportCount()" /> Exclude Doom-Loops &amp; Tool Thrashing</label>
         <label class="chk"><input type="checkbox" id="exExcludeFrustrated" checked onchange="previewExportCount()" /> Exclude Unresolved User Frustration</label>
         <label class="chk"><input type="checkbox" id="exExcludeQuarantined" checked onchange="previewExportCount()" /> Exclude Privacy-Quarantined Sessions (Recommended)</label>
+        <label class="chk"><input type="checkbox" id="exExcludeInfraErrors" checked /> Exclude Infra Errors (DPO) <span class="tip" tabindex="0" data-tip="Excludes sandbox/environment failures (ModuleNotFoundError, ImportError, command not found, ECONNREFUSED) from rejected preference pairs so DPO trains on real coding mistakes.">?</span></label>
+        <label class="chk"><input type="checkbox" id="exExcludeRepetitionLoops" /> Exclude Text Repetition Loops <span class="tip" tabindex="0" data-tip="Drops trajectories whose reasoning or visible output contains degenerate phrase or line repetition loops.">?</span></label>
         <label class="chk"><input type="checkbox" id="exDedupPrefixes" checked /> Deduplicate Forked / Resumed Prefixes <span class="tip" tabindex="0" data-tip="Drops shorter forked/resumed sessions whose turn history is an exact prefix of a longer completed trajectory so early turns aren't overweighted.">?</span></label>
         <label class="chk"><input type="checkbox" id="exIncludeSub" checked onchange="previewExportCount()" /> Include Subagent Runs</label>
         <label class="chk"><input type="checkbox" id="exVerifOnly" onchange="previewExportCount()" /> Verified Trajectories Only</label>
         <label class="chk"><input type="checkbox" id="exWriteParquet" /> Also Export Apache Parquet (<code>.parquet</code>) <span class="tip" tabindex="0" data-tip="Emits GZIP-compressed native Apache Parquet files (train.parquet / valid.parquet / test.parquet) alongside JSONL using a zero-dependency built-in writer — ready for veRL, Hugging Face datasets, TRL, DuckDB, and Polars. Auto-enabled for veRL.">?</span></label>
       </div>
+      <div class="form-grid" style="margin-bottom:14px">
+        <div class="field">
+          <label>Reasoning Fidelity <span class="tip" tabindex="0" data-tip="Filter exported rows by chain-of-thought fidelity: 'Any' keeps all reasoning traces; 'Full CoT Only' excludes summarized-thinking traces (e.g. Anthropic summarized thinking).">?</span></label>
+          <select id="exReasoningFidelity">
+            <option value="any" selected>Any Reasoning Fidelity (Default)</option>
+            <option value="full_cot_only">Full CoT Only (Exclude Summarized Thinking)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>13-Gram Decontamination Lockbox Path <span class="tip" tabindex="0" data-tip="Optional path (or comma-separated paths) to benchmark JSONL/text files. Any exported sample sharing a 13-word shingle with a lockbox file is dropped and counted in report.json.">?</span></label>
+          <input type="text" id="exDecontamLockbox" placeholder="Optional: e.g. ./benchmarks/swe_bench_verified.jsonl" />
+        </div>
+      </div>
+      <details class="guide-box" id="exBlendDetails" style="margin-bottom:14px">
+        <summary>Optional: Blend External Dataset(s) (Off by Default) <span class="ext-tab-pill" style="margin-left:6px">ISOLATED · OPT-IN</span></summary>
+        <div style="margin-top:10px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <span style="font-size:12px;color:var(--muted)">Your local archive stays 100% isolated by default. Explicitly check an imported external dataset below to blend capped, cleaned rows into this export (tagged with <code>corpus_origin</code>).</span>
+            <button type="button" onclick="loadExternalDatasetsForBuilder(true)" style="font-size:11.5px;padding:3px 9px">↻ Refresh External Datasets</button>
+          </div>
+          <div id="exBlendList">
+            <div style="font-size:12px;color:var(--muted)">No external datasets loaded yet. Import datasets in the <strong>External Datasets</strong> tab to enable optional blending.</div>
+          </div>
+        </div>
+      </details>
       <details class="guide-box" style="margin-bottom:14px">
         <summary>Advanced: NVIDIA NeMo Loss Masking, Reasoning History &amp; Data Hygiene Options</summary>
         <div class="form-grid" style="margin-top:10px">
@@ -3305,6 +3645,123 @@
       <div id="llmStatusBox" class="hidden" style="margin-top:14px"></div>
     </div>
   </section>
+
+  <!-- TAB 5: EXTERNAL DATASETS (STRICTLY ISOLATED FROM LOCAL ARCHIVE) -->
+  <section id="tab-external" class="hidden">
+    <div class="ext-isolated-bar">
+      <div class="ext-isolated-top">
+        <div style="min-width:0;flex:1 1 320px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="ext-isolated-pill">🛡 EXTERNAL · ISOLATED FROM LOCAL ARCHIVE</span>
+            <span id="extDatasetSourceMeta" class="mono" style="font-size:11.5px;color:var(--muted)"></span>
+          </div>
+          <div class="ext-isolated-sub">
+            External Hugging Face, Parquet, and JSONL datasets are stored in dedicated PostgreSQL tables (<code>external_datasets</code> / <code>external_records</code>) and are never mixed into your private local stats, backups, or LLM Judge queue.
+          </div>
+        </div>
+        <div class="ext-actions-row">
+          <button type="button" class="primary" id="extImportOpenBtn" onclick="openExtImportModal()">+ Import Dataset</button>
+          <button type="button" id="extExportOpenBtn" onclick="openExtExportModal()" style="border-color:var(--green);color:var(--green)" disabled>Export Cleaned</button>
+          <button type="button" id="extDeleteBtn" onclick="deleteActiveExternalDataset()" style="border-color:rgba(248,81,73,0.45);color:var(--red)" disabled>Delete Dataset</button>
+        </div>
+      </div>
+      <div class="ext-switcher-row">
+        <select id="extDatasetSelect" onchange="selectExternalDataset(this.value)" style="min-width:240px;max-width:360px">
+          <option value="">No external datasets imported yet</option>
+        </select>
+        <div id="extDatasetPills" class="ext-dataset-pills"></div>
+      </div>
+    </div>
+
+    <div id="extImportBanner" class="ext-import-banner hidden" role="status" aria-live="polite"></div>
+
+    <div id="extEmptyState" class="card" style="text-align:center;padding:34px 20px">
+      <div style="font-size:16px;font-weight:700;margin-bottom:6px">No External Datasets Imported Yet</div>
+      <div style="color:var(--muted);font-size:13px;max-width:620px;margin:0 auto 16px;line-height:1.5">
+        Import any Hugging Face dataset (e.g. <code>hf://aimar00/OpenFrontier-10K</code>) or local <code>.parquet</code> / <code>.jsonl</code> / <code>.jsonl.gz</code> corpus to audit PII, repetition loops, infra errors, reasoning fidelity, and 38 tech stacks in complete isolation from your private local coding-agent archive.
+      </div>
+      <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap">
+        <button type="button" class="primary" onclick="openExtImportModal('openfrontier')">⚡ Import OpenFrontier-10K (MIT · 13.8k)</button>
+        <button type="button" onclick="openExtImportModal()">+ Import Custom HF / Parquet / JSONL</button>
+      </div>
+    </div>
+
+    <div id="extDatasetWorkspace" class="hidden">
+      <div class="kpis" id="extKpiGrid"></div>
+
+      <div class="filters" id="extFiltersBar">
+        <div class="filters-primary">
+          <input type="search" id="extSearch" placeholder="Search external prompt, ID, domain, model..." style="min-width:220px" oninput="onExtSearchInput()" onkeydown="if(event.key==='Enter')loadExternalRecords(0)" />
+          <button type="button" onclick="resetExtFilters()" style="font-size:12px">Reset</button>
+        </div>
+        <div class="filters-secondary">
+          <select id="extFilterSubset" onchange="loadExternalRecords(0)">
+            <option value="all">All Subsets</option>
+          </select>
+          <select id="extFilterKind" onchange="loadExternalRecords(0)">
+            <option value="all">All Types (SFT/DPO/GRPO)</option>
+            <option value="sft">SFT</option>
+            <option value="dpo">DPO</option>
+            <option value="grpo">GRPO</option>
+          </select>
+          <select id="extFilterDomain" onchange="loadExternalRecords(0)">
+            <option value="all">All Domains</option>
+          </select>
+          <select id="extFilterModel" onchange="loadExternalRecords(0)">
+            <option value="all">All Teacher Models</option>
+          </select>
+          <select id="extFilterFidelity" onchange="loadExternalRecords(0)">
+            <option value="all">Any Reasoning Fidelity</option>
+            <option value="full_cot">Full CoT</option>
+            <option value="summarized">Summarized</option>
+            <option value="none">None</option>
+          </select>
+          <select id="extFilterPrivacy" onchange="loadExternalRecords(0)">
+            <option value="all">All Privacy</option>
+            <option value="clean">Clean</option>
+            <option value="scrubbed">Scrubbed</option>
+            <option value="quarantined">Quarantined</option>
+          </select>
+          <select id="extFilterHealth" onchange="loadExternalRecords(0)">
+            <option value="all">All Health</option>
+            <option value="clean_only">Clean Only (No Loops/Infra)</option>
+            <option value="only_loops">Only Repetition Loops</option>
+            <option value="only_infra">Only Infra Errors</option>
+          </select>
+          <button type="button" class="primary" onclick="loadExternalRecords(0)">Filter</button>
+        </div>
+      </div>
+
+      <div id="extTechPinBar" class="tech-pin-bar" aria-label="External Dataset Tech Stack Pins"></div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+          <div id="extRecordsSummary" style="color:var(--muted);font-size:12px">Select a dataset to browse records.</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button type="button" onclick="pageExternalRecords(-1)" id="extPrevBtn" disabled>Prev</button>
+            <button type="button" onclick="pageExternalRecords(1)" id="extNextBtn" disabled>Next</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table id="extRecordsTable">
+            <thead>
+              <tr>
+                <th>ID &amp; Prompt Preview</th>
+                <th>Subset / Type</th>
+                <th>Domain</th>
+                <th>Teacher Model</th>
+                <th>Fidelity</th>
+                <th>Tech Pins</th>
+                <th>Issues / Privacy</th>
+                <th>Tokens</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <!-- TRAJECTORY INSPECTOR DRAWER -->
@@ -3405,6 +3862,176 @@
       </div>
       <button type="button" class="primary" id="sslModalClosePrimaryBtn" onclick="closeSslModal()" style="padding:6px 16px">Done</button>
     </div>
+  </div>
+</div>
+
+<!-- EXTERNAL DATASET IMPORT MODAL -->
+<div id="extImportBackdrop" class="wn-backdrop hidden" onclick="if(event.target===this)closeExtImportModal()">
+  <div class="wn-modal" role="dialog" aria-modal="true" aria-labelledby="extImportModalTitle">
+    <div class="wn-head">
+      <div style="min-width:0">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span id="extImportModalTitle" style="font-weight:700;font-size:15.5px">Import External Dataset</span>
+          <span class="ext-isolated-pill" style="font-size:10px;padding:2px 8px">EXTERNAL · ISOLATED</span>
+        </div>
+        <div style="color:var(--muted);font-size:12px;margin-top:2px">Hugging Face Hub (<code>hf://owner/repo</code>) or local <code>.parquet</code> / <code>.jsonl</code> / <code>.jsonl.gz</code></div>
+      </div>
+      <button type="button" class="drawer-close-btn" onclick="closeExtImportModal()" aria-label="Close import modal" title="Close (Esc)">✕</button>
+    </div>
+    <div class="wn-body">
+      <button type="button" class="ext-preset-btn" onclick="fillExtImportPreset('openfrontier')">
+        <div>
+          <div style="font-weight:700;font-size:13px;color:var(--accent)">⚡ OpenFrontier-10K (MIT · 13.8k SFT/DPO/GRPO)</div>
+          <div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px">hf://aimar00/OpenFrontier-10K • default, preferences, rollouts</div>
+        </div>
+        <span class="badge ext-kind-sft">1-Click Fill</span>
+      </button>
+
+      <div class="form-grid" style="grid-template-columns:1fr;gap:12px">
+        <div class="field">
+          <label>Dataset Source (Hugging Face Repo or Local File Path)</label>
+          <input type="text" id="extImportSource" placeholder="hf://aimar00/OpenFrontier-10K or /path/to/dataset.parquet" />
+        </div>
+        <div class="field">
+          <label>Display Name (Optional)</label>
+          <input type="text" id="extImportName" placeholder="e.g. OpenFrontier-10K" />
+        </div>
+        <div style="display:grid;grid-template-columns:1.5fr 1fr;gap:10px">
+          <div class="field">
+            <label>Subsets Filter (Optional, comma-separated)</label>
+            <input type="text" id="extImportSubsets" placeholder="default,preferences,rollouts" />
+          </div>
+          <div class="field">
+            <label>Max Rows (0 = All)</label>
+            <input type="number" id="extImportMaxRows" value="0" min="0" />
+          </div>
+        </div>
+        <label class="chk">
+          <input type="checkbox" id="extImportScrubPii" checked />
+          <strong>Scrub PII &amp; Secrets on Import</strong> (runs SFT Privacy Firewall, loop detection, infra-error classification, and 38-stack tagging in parallel)
+        </label>
+      </div>
+      <div id="extImportModalErr" class="hidden" style="margin-top:10px;padding:8px 10px;border-radius:7px;border:1px solid rgba(248,81,73,0.5);background:rgba(248,81,73,0.1);color:var(--red);font-size:12px"></div>
+    </div>
+    <div class="wn-foot">
+      <span style="font-size:11.5px;color:var(--muted)">Never touches your local <code>sessions</code> table.</span>
+      <div style="display:flex;gap:8px">
+        <button type="button" onclick="closeExtImportModal()">Cancel</button>
+        <button type="button" class="primary" id="extImportSubmitBtn" onclick="submitExternalImport()">Start Isolated Import</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- EXTERNAL DATASET STANDALONE EXPORT MODAL -->
+<div id="extExportBackdrop" class="wn-backdrop hidden" onclick="if(event.target===this)closeExtExportModal()">
+  <div class="wn-modal" style="max-width:700px" role="dialog" aria-modal="true" aria-labelledby="extExportModalTitle">
+    <div class="wn-head">
+      <div style="min-width:0">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span id="extExportModalTitle" style="font-weight:700;font-size:15.5px">Export Cleaned External Dataset</span>
+          <span class="ext-isolated-pill" style="font-size:10px;padding:2px 8px">STANDALONE · ISOLATED</span>
+        </div>
+        <div id="extExportModalSub" style="color:var(--muted);font-size:12px;margin-top:2px">Refines and exports only the selected external dataset into any of 17 training formats + Parquet</div>
+      </div>
+      <button type="button" class="drawer-close-btn" onclick="closeExtExportModal()" aria-label="Close external export modal" title="Close (Esc)">✕</button>
+    </div>
+    <div class="wn-body">
+      <div class="form-grid" style="grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:12px">
+        <div class="field">
+          <label>Export Folder Name (under ./exports/)</label>
+          <input type="text" id="extExpName" placeholder="e.g. openfrontier-10k-clean" />
+        </div>
+        <div class="field">
+          <label>Dataset Format (All 17 Formats)</label>
+          <select id="extExpFormat">
+            <optgroup label="Cross-Platform (TRL / Unsloth / MLX-LM-LoRA)">
+              <option value="sft" selected>SFT — Multi-Turn Chat &amp; Tool-Calls</option>
+              <option value="preference">Preference Pairs — DPO / ORPO / CPO / DSLA</option>
+              <option value="grpo">Verifiable Policy RL — GRPO / GSPO / Dr.GRPO / DAPO</option>
+              <option value="online_rl">Online Judge RL — Online DPO / XPO / PPO / RLHF</option>
+            </optgroup>
+            <optgroup label="NVIDIA NeMo Ecosystem">
+              <option value="nemo_rl_preference">NeMo RL PreferenceDataset — Multi-Turn DPO / RM</option>
+              <option value="nemo_gym_pivot">NeMo Gym PivotRL — Single-Step Tool-Use GRPO</option>
+              <option value="nemo_gym_turn_sim">NeMo Gym Turn Simulation — Whole-Turn Agent RL</option>
+              <option value="atif">ATIF v1.7 — Standard Trajectory Interchange</option>
+              <option value="megatron_packed">NeMo RL / Megatron-Bridge — Offline-Packed SFT</option>
+              <option value="tool_eval">NeMo Automodel Tool Eval — Tool-Call Benchmark</option>
+              <option value="polar_trace">ProRL-Agent-Server (Polar) — Rollout Traces</option>
+              <option value="nemo_energon">NeMo RL Energon — Multimodal Manifest</option>
+              <option value="nemo_steerlm">NVIDIA NeMo-Aligner / SteerLM — Conditioned SFT</option>
+            </optgroup>
+            <optgroup label="Other CUDA / DGX Specialized Formats">
+              <option value="kto">KTO — Unpaired Binary Feedback</option>
+              <option value="verl">veRL / OpenRLHF / SkyRL — Multi-GPU RLVR</option>
+              <option value="llama_factory">LLaMA-Factory — Native ShareGPT + dataset_info.json</option>
+              <option value="prm">Process Reward Model (PRM) — Step-Level Labels</option>
+            </optgroup>
+          </select>
+        </div>
+        <div class="field">
+          <label>Valid / Test Split Ratio</label>
+          <select id="extExpValidRatio">
+            <option value="0.05|0" selected>95 / 5 / 0 (train/valid)</option>
+            <option value="0.05|0.05">90 / 5 / 5 (+ test.jsonl)</option>
+            <option value="0.10|0">90 / 10 / 0 (train/valid)</option>
+            <option value="0|0">100 / 0 / 0 (train only)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Thinking / Reasoning Policy</label>
+          <select id="extExpReasoning">
+            <option value="inline" selected>inline (&lt;think&gt;...&lt;/think&gt;)</option>
+            <option value="field">field (reasoning_content)</option>
+            <option value="drop">drop (remove thinking)</option>
+          </select>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:12px">
+        <label>13-Gram Decontamination Lockbox Path (Optional)</label>
+        <input type="text" id="extExpDecontamLockbox" placeholder="Optional: comma-separated benchmark JSONL/text file paths" />
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:14px;margin-bottom:12px">
+        <label class="chk"><input type="checkbox" id="extExpWriteParquet" checked /> Write Parquet (<code>.parquet</code>)</label>
+        <label class="chk"><input type="checkbox" id="extExpExcludeLoops" checked /> Exclude Repetition Loops</label>
+        <label class="chk"><input type="checkbox" id="extExpExcludeInfra" checked /> Exclude Infra Errors</label>
+        <label class="chk"><input type="checkbox" id="extExpExcludeQuarantined" checked /> Exclude Quarantined PII</label>
+        <label class="chk"><input type="checkbox" id="extExpFullCotOnly" /> Full CoT Only (Drop Summarized Thinking)</label>
+        <label class="chk"><input type="checkbox" id="extExpApplyFilters" checked /> Apply Active Explorer Filters</label>
+      </div>
+      <div id="extExportResultBox" class="hidden" style="margin-top:10px"></div>
+    </div>
+    <div class="wn-foot">
+      <span style="font-size:11.5px;color:var(--muted)">Runs zero-leak PII verification before writing splits.</span>
+      <div style="display:flex;gap:8px">
+        <button type="button" onclick="closeExtExportModal()">Close</button>
+        <button type="button" class="primary" id="extExportSubmitBtn" onclick="triggerExternalExport()">Export Cleaned Dataset</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ADAPTIVE EXTERNAL RECORD INSPECTOR DRAWER -->
+<div id="extDrawerBackdrop" class="modal-backdrop hidden" onclick="if(event.target===this)closeExternalRecordDrawer()">
+  <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="extDrawerTitle">
+    <div class="drawer-head">
+      <div class="drawer-head-top">
+        <div style="min-width:0;flex:1 1 0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="ext-isolated-pill" style="font-size:10px;padding:1px 7px">EXTERNAL</span>
+            <span id="extDrawerTitle" style="font-weight:700;font-size:15px;word-break:break-word">External Record</span>
+          </div>
+          <div id="extDrawerMeta" style="color:var(--muted);font-size:12px;margin-top:3px"></div>
+        </div>
+        <button type="button" class="drawer-close-btn" onclick="closeExternalRecordDrawer()" aria-label="Close external record inspector" title="Close (Esc)">✕</button>
+      </div>
+      <div class="drawer-controls">
+        <span id="extDrawerBadges" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1 1 auto"></span>
+        <button type="button" id="extDrawerRawToggleBtn" onclick="toggleExtDrawerRawMode()">Raw JSON</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="extDrawerBody"></div>
   </div>
 </div>
 
@@ -4597,9 +5224,11 @@ function ensureSessionsPointerGuard() {
 
 function switchTab(name, btn, skipLoad) {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-  if (btn && btn.classList) btn.classList.add('active');
-  ['overview', 'explorer', 'builder', 'llm'].forEach(t => {
-    document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
+  const targetBtn = btn || document.querySelector(`.tab[data-tab="${name}"]`);
+  if (targetBtn && targetBtn.classList) targetBtn.classList.add('active');
+  ['overview', 'explorer', 'builder', 'llm', 'external'].forEach(t => {
+    const el = document.getElementById('tab-' + t);
+    if (el && el.classList) el.classList.toggle('hidden', t !== name);
   });
   if ((name === 'overview' || name === 'builder') && _statsRollupPendingRender && statsCache) {
     _statsRollupPendingRender = false;
@@ -4611,8 +5240,15 @@ function switchTab(name, btn, skipLoad) {
     renderExplorerTechPinBar();
     if (!skipLoad) loadSessions(0);
   }
-  if (name === 'builder') previewExportCount();
+  if (name === 'builder') {
+    previewExportCount();
+    loadExternalDatasetsForBuilder(false);
+  }
   if (name === 'llm') loadLlmConfig(true);
+  if (name === 'external') {
+    loadExternalDatasets(true);
+    checkActiveExternalImports();
+  }
 }
 
 async function loadStats() {
@@ -5501,6 +6137,21 @@ document.addEventListener('keydown', e => {
     const ei = document.getElementById('exportInspectorBackdrop');
     if (ei && !ei.classList.contains('hidden')) {
       closeExportInspector();
+      return;
+    }
+    const extImp = document.getElementById('extImportBackdrop');
+    if (extImp && !extImp.classList.contains('hidden')) {
+      closeExtImportModal();
+      return;
+    }
+    const extExp = document.getElementById('extExportBackdrop');
+    if (extExp && !extExp.classList.contains('hidden')) {
+      closeExtExportModal();
+      return;
+    }
+    const extDrw = document.getElementById('extDrawerBackdrop');
+    if (extDrw && !extDrw.classList.contains('hidden')) {
+      closeExternalRecordDrawer();
       return;
     }
     if (activeSessionId) closeDrawer();
@@ -8716,12 +9367,16 @@ async function runExport() {
   try {
     const [valRatioStr, testRatioStr] = (document.getElementById('exValidRatio').value || '0.05|0').split('|');
     const customSysPrompt = (document.getElementById('exSystemPrompt').value || '').trim();
+    const lockboxRaw = (document.getElementById('exDecontamLockbox') ? document.getElementById('exDecontamLockbox').value : '').trim();
+    const lockboxPaths = lockboxRaw ? lockboxRaw.split(/[\n,]+/).map(s => s.trim()).filter(Boolean) : [];
+    const blendPayload = collectExternalBlendPayload();
     const payload = {
       name: document.getElementById('exName').value.trim(),
       dataset_format: document.getElementById('exFormat').value,
       filters: getBuilderFilters(),
       reasoning_mode: document.getElementById('exReasoning').value,
       reasoning_history_mode: (document.getElementById('exReasoningHistory') || {}).value || 'all',
+      reasoning_fidelity_filter: (document.getElementById('exReasoningFidelity') || {}).value || 'any',
       tool_mode: document.getElementById('exToolMode').value,
       tool_args_format: (document.getElementById('exToolArgsFormat') || {}).value || 'json_string',
       system_prompt_mode: (document.getElementById('exSystemPromptMode') || {}).value || 'portable',
@@ -8730,6 +9385,9 @@ async function runExport() {
       drop_last_user_placeholders: Boolean((document.getElementById('exDropLastUserPlaceholders') || {}).checked),
       drop_flattened_tool_history: Boolean((document.getElementById('exDropFlattenedToolHistory') || {}).checked),
       deduplicate_near_duplicates: Boolean((document.getElementById('exDedupNearDups') || {}).checked),
+      exclude_infra_errors: document.getElementById('exExcludeInfraErrors') ? document.getElementById('exExcludeInfraErrors').checked : true,
+      exclude_repetition_loops: Boolean((document.getElementById('exExcludeRepetitionLoops') || {}).checked),
+      decontam_lockbox_paths: lockboxPaths,
       max_rows_per_session: Number((document.getElementById('exMaxRowsPerSession') || {}).value || 0),
       split_strategy: document.getElementById('exSplitStrategy').value,
       deduplicate_prefixes: document.getElementById('exDedupPrefixes').checked,
@@ -8741,6 +9399,9 @@ async function runExport() {
       valid_ratio: Number(valRatioStr || 0),
       test_ratio: Number(testRatioStr || 0),
     };
+    if (blendPayload.length > 0) {
+      payload.external_blend = blendPayload;
+    }
     const r = await fetch('/api/export', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
@@ -10672,6 +11333,1105 @@ async function triggerFullPrivacyRescan(btn) {
     btn.disabled = false;
     btn.textContent = orig;
   }
+}
+
+// =========================================================================
+// EXTERNAL DATASETS — ISOLATED EXPLORER, IMPORTER, ADAPTIVE INSPECTOR & BLEND
+// =========================================================================
+let extDatasetsCache = [];
+let extDatasetsLoadedOnce = false;
+let extActiveDatasetId = '';
+let extActiveTechTag = '';
+let extCurrentOffset = 0;
+const EXT_PAGE_LIMIT = 50;
+let extCurrentTotal = 0;
+let extCurrentRecords = [];
+let extSearchTimer = null;
+let extImportPollTimer = null;
+let extActiveImportJobId = '';
+let extActiveDrawerRecord = null;
+let extDrawerRawMode = false;
+let extDpoMobileActiveTab = 'chosen';
+
+function normalizeExtDatasetsList(data) {
+  if (Array.isArray(data)) return data;
+  if (data && Array.isArray(data.datasets)) return data.datasets;
+  return [];
+}
+
+function getActiveExtDataset() {
+  return extDatasetsCache.find(d => String(d.id) === String(extActiveDatasetId)) || null;
+}
+
+function formatExtKindBadge(kind) {
+  const k = String(kind || 'sft').toLowerCase();
+  const cls = k === 'dpo' ? 'ext-kind-dpo' : (k === 'grpo' ? 'ext-kind-grpo' : (k === 'mixed' ? 'ext-kind-mixed' : 'ext-kind-sft'));
+  return `<span class="badge ${cls}">${esc(k.toUpperCase())}</span>`;
+}
+
+function formatExtFidelityBadge(fid) {
+  const f = String(fid || 'none').toLowerCase();
+  if (f === 'full_cot') return '<span class="badge ext-fid-full">Full CoT</span>';
+  if (f === 'summarized') return '<span class="badge ext-fid-sum">Summarized</span>';
+  return '<span class="badge ext-fid-none">None</span>';
+}
+
+function formatExtPrivacyBadge(status, quarantined) {
+  const st = String(status || 'clean').toLowerCase();
+  if (quarantined || st === 'quarantined') return '<span class="badge b-quarantined">Quarantined</span>';
+  if (st === 'scrubbed') return '<span class="badge b-scrubbed">Scrubbed</span>';
+  return '<span class="badge b-clean">Clean</span>';
+}
+
+function splitExtThink(rawText, explicitReasoning) {
+  const text = String(rawText == null ? '' : rawText);
+  const exp = String(explicitReasoning == null ? '' : explicitReasoning).trim();
+  const thinkMatches = [];
+  const stripped = text.replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner) => {
+    const clean = String(inner || '').trim();
+    if (clean) thinkMatches.push(clean);
+    return '';
+  }).trim();
+  const combinedReasoning = [exp, ...thinkMatches].filter(Boolean).join('\n\n');
+  return { reasoning: combinedReasoning, answer: stripped };
+}
+
+function renderExtThinkBlock(reasoning, fidelity, label) {
+  const r = String(reasoning || '').trim();
+  if (!r) return '';
+  const oneLine = r.replace(/\s+/g, ' ').slice(0, 110);
+  const fidBadge = fidelity ? ` ${formatExtFidelityBadge(fidelity)}` : '';
+  const heading = label || 'Thinking';
+  return `<details class="fmt-think">` +
+    `<summary>` +
+      `<span>💭 ${esc(heading)} (${fmtNum(r.length)} chars)</span>` +
+      `${fidBadge}` +
+      `<span class="fmt-think-preview">— ${escHtml(oneLine)}${r.length > 110 ? '…' : ''}</span>` +
+    `</summary>` +
+    `<div class="fmt-think-body">${renderFormattedMarkdown(r)}</div>` +
+  `</details>`;
+}
+
+function extractExtMessagesList(val) {
+  if (Array.isArray(val)) return val;
+  if (val && typeof val === 'object') {
+    if (Array.isArray(val.messages)) return val.messages;
+    if (val.role || val.content != null || val.reasoning_content != null) return [val];
+  }
+  if (typeof val === 'string' && val.trim()) {
+    return [{ role: 'assistant', content: val }];
+  }
+  return [];
+}
+
+function extractExtPromptAndResponse(msgs) {
+  const list = extractExtMessagesList(msgs);
+  const prompts = [];
+  const responses = [];
+  list.forEach(m => {
+    const role = String((m && m.role) || '').toLowerCase();
+    if (role === 'user' || role === 'system') prompts.push(m);
+    else responses.push(m);
+  });
+  return { prompts, responses, all: list };
+}
+
+function renderExtMessageListHtml(msgs, fidelity) {
+  const list = extractExtMessagesList(msgs);
+  if (!list.length) {
+    return '<div class="mono" style="font-size:12px;color:var(--muted)">(empty)</div>';
+  }
+  return list.map(m => {
+    const role = String((m && m.role) || 'assistant').toLowerCase();
+    const { reasoning, answer } = splitExtThink(m && m.content, m && m.reasoning_content);
+    const toolCalls = Array.isArray(m && m.tool_calls) ? m.tool_calls : [];
+    let html = '';
+    if (reasoning) {
+      html += renderExtThinkBlock(reasoning, fidelity, 'Reasoning');
+    }
+    if (answer) {
+      html += `<div class="fmt-md-root">${renderFormattedMarkdown(answer)}</div>`;
+    }
+    if (toolCalls.length) {
+      html += toolCalls.map(tc => renderFormattedToolCall(tc)).join('');
+    }
+    if (!html) {
+      html = '<div class="mono" style="font-size:11.5px;color:var(--muted)">(empty message)</div>';
+    }
+    if (list.length > 1) {
+      const roleCls = role === 'user' ? 'b-codex' : (role === 'system' ? 'b-sig-muted' : 'b-claude');
+      return `<div style="margin-bottom:10px"><div style="margin-bottom:4px"><span class="badge ${roleCls}">${esc(role)}</span></div>${html}</div>`;
+    }
+    return html;
+  }).join('');
+}
+
+async function loadExternalDatasets(autoSelect) {
+  try {
+    const r = await fetch('/api/external/datasets');
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    extDatasetsCache = normalizeExtDatasetsList(d);
+    extDatasetsLoadedOnce = true;
+  } catch (err) {
+    extDatasetsCache = [];
+    const pills = document.getElementById('extDatasetPills');
+    if (pills) pills.innerHTML = `<span style="color:var(--red);font-size:12px">Failed to load external datasets: ${esc(err.message)}</span>`;
+  }
+
+  renderExternalDatasetSwitcher();
+  renderBuilderBlendList();
+
+  if (extDatasetsCache.length === 0) {
+    extActiveDatasetId = '';
+    const emptyEl = document.getElementById('extEmptyState');
+    const wsEl = document.getElementById('extDatasetWorkspace');
+    if (emptyEl) emptyEl.classList.remove('hidden');
+    if (wsEl) wsEl.classList.add('hidden');
+    return;
+  }
+
+  const emptyEl = document.getElementById('extEmptyState');
+  const wsEl = document.getElementById('extDatasetWorkspace');
+  if (emptyEl) emptyEl.classList.add('hidden');
+  if (wsEl) wsEl.classList.remove('hidden');
+
+  const exists = extDatasetsCache.some(d => String(d.id) === String(extActiveDatasetId));
+  if (!exists && autoSelect !== false) {
+    extActiveDatasetId = String(extDatasetsCache[0].id);
+  }
+  const sel = document.getElementById('extDatasetSelect');
+  if (sel) sel.value = extActiveDatasetId;
+  renderExternalDatasetSwitcher();
+
+  const ds = getActiveExtDataset();
+  if (ds) {
+    renderExternalKpis(ds);
+    populateExternalFilterFacets(ds);
+    renderExternalTechPinBar(ds.tech_tags_json || {});
+    await loadExternalRecords(0);
+  }
+}
+
+function renderExternalDatasetSwitcher() {
+  const sel = document.getElementById('extDatasetSelect');
+  const pills = document.getElementById('extDatasetPills');
+  const metaEl = document.getElementById('extDatasetSourceMeta');
+  const expBtn = document.getElementById('extExportOpenBtn');
+  const delBtn = document.getElementById('extDeleteBtn');
+
+  if (sel) {
+    if (!extDatasetsCache.length) {
+      sel.innerHTML = '<option value="">No external datasets imported yet</option>';
+    } else {
+      sel.innerHTML = extDatasetsCache.map(d => {
+        const lic = d.license ? ` · ${d.license}` : '';
+        return `<option value="${esc(d.id)}"${String(d.id) === String(extActiveDatasetId) ? ' selected' : ''}>${esc(d.display_name || d.slug || d.id)} (${fmtNum(d.row_count)} rows${esc(lic)})</option>`;
+      }).join('');
+    }
+  }
+  if (pills) {
+    pills.innerHTML = extDatasetsCache.map(d => {
+      const isAct = String(d.id) === String(extActiveDatasetId);
+      const lic = d.license ? ` · ${esc(d.license)}` : '';
+      return `<button type="button" class="ext-ds-pill${isAct ? ' active' : ''}" onclick="selectExternalDataset('${escJsSingle(d.id)}')">` +
+        `<span style="font-weight:600">${esc(d.display_name || d.slug || d.id)}</span>` +
+        `${formatExtKindBadge(d.record_kind)}` +
+        `<span class="ext-ds-pill-meta">${fmtNum(d.row_count)} rows${lic}</span>` +
+      `</button>`;
+    }).join('');
+  }
+
+  const active = getActiveExtDataset();
+  if (expBtn) expBtn.disabled = !active;
+  if (delBtn) delBtn.disabled = !active;
+  if (metaEl) {
+    metaEl.textContent = active ? `${active.source_uri || ''}${active.license ? ' · License: ' + active.license : ''}` : '';
+  }
+}
+
+function selectExternalDataset(datasetId) {
+  if (!datasetId) return;
+  extActiveDatasetId = String(datasetId);
+  extActiveTechTag = '';
+  extCurrentOffset = 0;
+  resetExtFilterControlsOnly();
+  renderExternalDatasetSwitcher();
+  const ds = getActiveExtDataset();
+  if (ds) {
+    renderExternalKpis(ds);
+    populateExternalFilterFacets(ds);
+    renderExternalTechPinBar(ds.tech_tags_json || {});
+    loadExternalRecords(0);
+  }
+}
+
+function renderExternalKpis(ds) {
+  const grid = document.getElementById('extKpiGrid');
+  if (!grid || !ds) return;
+  const total = Number(ds.row_count || 0);
+  const sft = Number(ds.sft_count || 0);
+  const dpo = Number(ds.dpo_count || 0);
+  const grpo = Number(ds.grpo_count || 0);
+  const verified = Number(ds.verified_count || 0);
+  const scrubbed = Number(ds.scrubbed_count || 0);
+  const quarantined = Number(ds.quarantined_count || 0);
+  const loops = Number(ds.loop_count || 0);
+  const infra = Number(ds.infra_error_count || 0);
+  const fullCot = Number(ds.full_cot_count || 0);
+  const sumCot = Number(ds.summarized_cot_count || 0);
+  const tokens = Number(ds.total_tokens || 0);
+  const pct = (n) => total > 0 ? ((n / total) * 100).toFixed(1) + '%' : '0%';
+
+  grid.innerHTML = [
+    `<div class="kpi"><div class="kpi-label">Total Rows</div><div class="kpi-val">${fmtNum(total)}</div><div class="kpi-sub">SFT ${fmtNum(sft)} · DPO ${fmtNum(dpo)} · GRPO ${fmtNum(grpo)}</div></div>`,
+    `<div class="kpi"><div class="kpi-label">Verified</div><div class="kpi-val" style="color:var(--green)">${fmtNum(verified)}</div><div class="kpi-sub">${pct(verified)} verified passes</div></div>`,
+    `<div class="kpi"><div class="kpi-label">PII Audit</div><div class="kpi-val" style="color:${quarantined > 0 ? 'var(--yellow)' : 'var(--green)'}">${fmtNum(scrubbed + quarantined)}</div><div class="kpi-sub">${fmtNum(scrubbed)} scrubbed · ${fmtNum(quarantined)} quarantined</div></div>`,
+    `<div class="kpi"><div class="kpi-label">Repetition Loops</div><div class="kpi-val" style="color:${loops > 0 ? '#f0883e' : 'var(--green)'}">${fmtNum(loops)}</div><div class="kpi-sub">${pct(loops)} flagged loops</div></div>`,
+    `<div class="kpi"><div class="kpi-label">Infra Errors</div><div class="kpi-val" style="color:${infra > 0 ? 'var(--red)' : 'var(--green)'}">${fmtNum(infra)}</div><div class="kpi-sub">${pct(infra)} env / sandbox errors</div></div>`,
+    `<div class="kpi"><div class="kpi-label">Reasoning Fidelity</div><div class="kpi-val" style="color:var(--accent)">${fmtNum(fullCot)}</div><div class="kpi-sub">Full CoT · ${fmtNum(sumCot)} summarized</div></div>`,
+    `<div class="kpi"><div class="kpi-label">Total Tokens</div><div class="kpi-val">${fmtTokens(tokens)}</div><div class="kpi-sub">Estimated output tokens</div></div>`,
+  ].join('');
+}
+
+function populateExternalFilterFacets(ds, facets) {
+  const srcSubsets = (facets && Array.isArray(facets.subsets)) ? facets.subsets : (Array.isArray(ds && ds.subsets_json) ? ds.subsets_json : []);
+  const srcDomains = (facets && facets.domains) ? facets.domains : ((ds && ds.domains_json) || {});
+  const srcModels = (facets && facets.models) ? facets.models : ((ds && ds.models_json) || {});
+
+  const subSel = document.getElementById('extFilterSubset');
+  if (subSel) {
+    const cur = subSel.value || 'all';
+    subSel.innerHTML = '<option value="all">All Subsets</option>' +
+      srcSubsets.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
+    if ([...subSel.options].some(o => o.value === cur)) subSel.value = cur;
+  }
+
+  const domSel = document.getElementById('extFilterDomain');
+  if (domSel) {
+    const cur = domSel.value || 'all';
+    const entries = Object.entries(srcDomains).sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
+    domSel.innerHTML = '<option value="all">All Domains</option>' +
+      entries.map(([k, v]) => `<option value="${esc(k)}">${esc(k)} (${fmtNum(v)})</option>`).join('');
+    if ([...domSel.options].some(o => o.value === cur)) domSel.value = cur;
+  }
+
+  const modSel = document.getElementById('extFilterModel');
+  if (modSel) {
+    const cur = modSel.value || 'all';
+    const entries = Object.entries(srcModels).sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
+    modSel.innerHTML = '<option value="all">All Teacher Models</option>' +
+      entries.map(([k, v]) => `<option value="${esc(k)}">${esc(k)} (${fmtNum(v)})</option>`).join('');
+    if ([...modSel.options].some(o => o.value === cur)) modSel.value = cur;
+  }
+}
+
+function renderExternalTechPinBar(techCountsObj) {
+  const bar = document.getElementById('extTechPinBar');
+  if (!bar) return;
+  const entries = Object.entries(techCountsObj || {})
+    .filter(([k, v]) => k && Number(v || 0) > 0)
+    .sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
+  if (!entries.length) {
+    bar.innerHTML = '<span class="tech-pin-bar-lbl">38-Stack Tech Pins:</span><span style="font-size:11.5px;color:var(--muted)">No tech stacks detected in this dataset.</span>';
+    return;
+  }
+  const allActive = !extActiveTechTag;
+  const chips = [
+    `<button type="button" class="tech-pin-btn${allActive ? ' is-active' : ''}" onclick="toggleExtTechPin('')" style="--pin-c:#58a6ff;--pin-bg:rgba(88,166,255,0.14);--pin-b:rgba(88,166,255,0.38)">All Stacks</button>`,
+    ...entries.slice(0, 38).map(([slug, cnt]) => {
+      const m = getTechPinMeta(slug);
+      const isAct = extActiveTechTag === slug;
+      return `<button type="button" class="tech-pin-btn${isAct ? ' is-active' : ''}" onclick="toggleExtTechPin('${escJsSingle(slug)}')" style="--pin-c:${m.color};--pin-bg:${m.bg};--pin-b:${m.border}" title="Filter by ${esc(m.label)} (${fmtNum(cnt)} rows)">` +
+        `<span class="tech-pin-dot"></span><span>${esc(m.label)}</span><span class="tech-pin-cnt">${fmtNum(cnt)}</span>` +
+      `</button>`;
+    }),
+  ];
+  bar.innerHTML = `<span class="tech-pin-bar-lbl">Tech Pins:</span>${chips.join('')}`;
+}
+
+function toggleExtTechPin(slug) {
+  const norm = String(slug || '').trim();
+  extActiveTechTag = (extActiveTechTag === norm) ? '' : norm;
+  const ds = getActiveExtDataset();
+  renderExternalTechPinBar((ds && ds.tech_tags_json) || {});
+  loadExternalRecords(0);
+}
+
+function resetExtFilterControlsOnly() {
+  const ids = {
+    extSearch: '',
+    extFilterSubset: 'all',
+    extFilterKind: 'all',
+    extFilterDomain: 'all',
+    extFilterModel: 'all',
+    extFilterFidelity: 'all',
+    extFilterPrivacy: 'all',
+    extFilterHealth: 'all',
+  };
+  Object.entries(ids).forEach(([id, val]) => {
+    const el = document.getElementById(id);
+    if (el) el.value = val;
+  });
+}
+
+function resetExtFilters() {
+  extActiveTechTag = '';
+  resetExtFilterControlsOnly();
+  const ds = getActiveExtDataset();
+  renderExternalTechPinBar((ds && ds.tech_tags_json) || {});
+  loadExternalRecords(0);
+}
+
+function onExtSearchInput() {
+  if (extSearchTimer) clearTimeout(extSearchTimer);
+  extSearchTimer = setTimeout(() => {
+    extSearchTimer = null;
+    loadExternalRecords(0);
+  }, 240);
+}
+
+function getActiveExternalFilterParams() {
+  const p = {};
+  const subset = (document.getElementById('extFilterSubset') || {}).value || 'all';
+  const kind = (document.getElementById('extFilterKind') || {}).value || 'all';
+  const domain = (document.getElementById('extFilterDomain') || {}).value || 'all';
+  const model = (document.getElementById('extFilterModel') || {}).value || 'all';
+  const fidelity = (document.getElementById('extFilterFidelity') || {}).value || 'all';
+  const privacy = (document.getElementById('extFilterPrivacy') || {}).value || 'all';
+  const health = (document.getElementById('extFilterHealth') || {}).value || 'all';
+  const search = ((document.getElementById('extSearch') || {}).value || '').trim();
+
+  if (subset !== 'all') p.subset = subset;
+  if (kind !== 'all') p.record_kind = kind;
+  if (domain !== 'all') p.domain = domain;
+  if (model !== 'all') p.model = model;
+  if (fidelity !== 'all') p.reasoning_fidelity = fidelity;
+  if (privacy !== 'all') p.privacy_status = privacy;
+  if (extActiveTechTag) p.tech_tag = extActiveTechTag;
+  if (search) p.search = search;
+  if (health === 'clean_only') {
+    p.exclude_loops = '1';
+    p.exclude_infra_errors = '1';
+  } else if (health === 'only_loops') {
+    p.only_loops = '1';
+  } else if (health === 'only_infra') {
+    p.only_infra_errors = '1';
+  }
+  return p;
+}
+
+async function loadExternalRecords(offset) {
+  if (!extActiveDatasetId) return;
+  extCurrentOffset = Math.max(0, Number(offset || 0));
+  const qs = new URLSearchParams({
+    dataset_id: extActiveDatasetId,
+    limit: String(EXT_PAGE_LIMIT),
+    offset: String(extCurrentOffset),
+    ...getActiveExternalFilterParams(),
+  });
+  const sumEl = document.getElementById('extRecordsSummary');
+  if (sumEl) sumEl.textContent = 'Loading external records…';
+  try {
+    const r = await fetch('/api/external/records?' + qs.toString());
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    extCurrentTotal = Number(d.total || 0);
+    extCurrentRecords = Array.isArray(d.records) ? d.records : [];
+    if (d.facets) {
+      populateExternalFilterFacets(getActiveExtDataset(), d.facets);
+      if (d.facets.tech_tags) renderExternalTechPinBar(d.facets.tech_tags);
+    }
+    renderExternalRecordsTable(extCurrentRecords, extCurrentTotal, extCurrentOffset);
+  } catch (err) {
+    const tbody = document.querySelector('#extRecordsTable tbody');
+    if (tbody) tbody.innerHTML = `<tr><td colspan="8" style="color:var(--red)">Failed to load external records: ${esc(err.message)}</td></tr>`;
+    if (sumEl) sumEl.textContent = 'Error loading external records';
+  }
+}
+
+function renderExternalRecordsTable(records, total, offset) {
+  const tbody = document.querySelector('#extRecordsTable tbody');
+  const sumEl = document.getElementById('extRecordsSummary');
+  const prevBtn = document.getElementById('extPrevBtn');
+  const nextBtn = document.getElementById('extNextBtn');
+  const list = Array.isArray(records) ? records : [];
+  const off = Number(offset || 0);
+  const tot = Number(total != null ? total : list.length);
+
+  if (sumEl) {
+    const start = tot > 0 ? off + 1 : 0;
+    const end = Math.min(off + list.length, tot);
+    sumEl.innerHTML = `Showing <strong>${fmtNum(start)}–${fmtNum(end)}</strong> of <strong>${fmtNum(tot)}</strong> isolated external records` +
+      (extActiveTechTag ? ` • stack: <code>${esc(getTechPinMeta(extActiveTechTag).label)}</code>` : '');
+  }
+  if (prevBtn) prevBtn.disabled = off <= 0;
+  if (nextBtn) nextBtn.disabled = (off + EXT_PAGE_LIMIT) >= tot;
+
+  if (!tbody) return;
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:16px">No external records match the current filters.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = list.map(rec => {
+    const idLabel = rec.external_id || rec.id || '';
+    const titlePreview = (rec.title || '').trim() || '(no prompt preview)';
+    const tags = Array.isArray(rec.tech_tags) ? rec.tech_tags : [];
+    const shownTags = tags.slice(0, 3);
+    const extraCount = Math.max(0, tags.length - shownTags.length);
+    const tagsHtml = shownTags.map(t => {
+      const m = getTechPinMeta(t);
+      return `<span class="tech-pin-mini" style="--pin-c:${m.color};--pin-bg:${m.bg};--pin-b:${m.border}">${esc(m.label)}</span>`;
+    }).join('') + (extraCount > 0 ? `<span class="tech-pin-more">+${extraCount}</span>` : '');
+
+    const issues = [formatExtPrivacyBadge(rec.privacy_status, rec.privacy_quarantine)];
+    if (rec.has_repetition_loop) issues.push('<span class="badge ext-issue-loop" title="Repetition loop detected">Loop</span>');
+    if (rec.is_infra_error) issues.push(`<span class="badge ext-issue-infra" title="${esc(rec.infra_error_kind || 'Infrastructure/sandbox error')}">Infra Err</span>`);
+    if (rec.verified) issues.push('<span class="badge b-sig-ok" title="Verified pass">✓</span>');
+
+    const modelHtml = rec.record_kind === 'dpo' && rec.rejected_model
+      ? `<div class="mono" style="font-size:11.5px">${esc(rec.chosen_model || rec.model || '—')}</div><div class="mono" style="font-size:10.5px;color:var(--muted)">vs ${esc(rec.rejected_model)}</div>`
+      : `<span class="mono" style="font-size:11.5px">${esc(rec.model || '—')}</span>`;
+
+    return `<tr class="clickable" onclick="openExternalRecordDrawer('${escJsSingle(rec.id)}')">` +
+      `<td style="max-width:340px">` +
+        `<div class="mono" style="font-size:10.5px;color:var(--muted)">${esc(idLabel)}</div>` +
+        `<div style="font-weight:600;line-height:1.35;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical">${esc(titlePreview)}</div>` +
+      `</td>` +
+      `<td><div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">${formatExtKindBadge(rec.record_kind)}<span class="mono" style="font-size:11px;color:var(--muted)">${esc(rec.subset || 'default')}</span></div></td>` +
+      `<td class="mono" style="font-size:11.5px">${esc(rec.domain || '—')}</td>` +
+      `<td>${modelHtml}</td>` +
+      `<td>${formatExtFidelityBadge(rec.reasoning_fidelity)}</td>` +
+      `<td><div class="row-tech-pins">${tagsHtml || '<span style="color:var(--muted);font-size:11px">—</span>'}</div></td>` +
+      `<td><div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">${issues.join('')}</div></td>` +
+      `<td class="mono" style="font-size:11.5px;white-space:nowrap">${fmtTokens(rec.output_tokens || 0)}</td>` +
+    `</tr>`;
+  }).join('');
+}
+
+function pageExternalRecords(delta) {
+  const nextOff = Math.max(0, extCurrentOffset + (Number(delta || 0) * EXT_PAGE_LIMIT));
+  if (nextOff < extCurrentTotal || nextOff === 0) {
+    loadExternalRecords(nextOff);
+  }
+}
+
+async function openExternalRecordDrawer(recordId) {
+  if (!recordId) return;
+  const bd = document.getElementById('extDrawerBackdrop');
+  const titleEl = document.getElementById('extDrawerTitle');
+  const metaEl = document.getElementById('extDrawerMeta');
+  const badgesEl = document.getElementById('extDrawerBadges');
+  const bodyEl = document.getElementById('extDrawerBody');
+  const rawBtn = document.getElementById('extDrawerRawToggleBtn');
+
+  extDrawerRawMode = false;
+  extDpoMobileActiveTab = 'chosen';
+  if (rawBtn) rawBtn.textContent = 'Raw JSON';
+  if (bd) bd.classList.remove('hidden');
+  if (titleEl) titleEl.textContent = String(recordId);
+  if (metaEl) metaEl.textContent = 'Loading external record…';
+  if (badgesEl) badgesEl.innerHTML = '';
+  if (bodyEl) bodyEl.innerHTML = '<div style="padding:18px;color:var(--muted)"><span class="spin-ring"></span>Fetching isolated external record…</div>';
+
+  try {
+    const r = await fetch('/api/external/record?id=' + encodeURIComponent(recordId));
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    const rec = (d && d.record && typeof d.record === 'object') ? d.record : d;
+    extActiveDrawerRecord = rec;
+    renderExternalDrawerHeader(rec);
+    if (bodyEl) bodyEl.innerHTML = renderExternalDrawerBody(rec, false);
+  } catch (err) {
+    if (bodyEl) bodyEl.innerHTML = `<div style="padding:16px;color:var(--red)">Failed to load record: ${esc(err.message)}</div>`;
+  }
+}
+
+function closeExternalRecordDrawer() {
+  const bd = document.getElementById('extDrawerBackdrop');
+  if (bd) bd.classList.add('hidden');
+  extActiveDrawerRecord = null;
+}
+
+function toggleExtDrawerRawMode() {
+  if (!extActiveDrawerRecord) return;
+  extDrawerRawMode = !extDrawerRawMode;
+  const rawBtn = document.getElementById('extDrawerRawToggleBtn');
+  if (rawBtn) rawBtn.textContent = extDrawerRawMode ? 'Formatted View' : 'Raw JSON';
+  const bodyEl = document.getElementById('extDrawerBody');
+  if (bodyEl) bodyEl.innerHTML = renderExternalDrawerBody(extActiveDrawerRecord, extDrawerRawMode);
+}
+
+function switchExtDpoMobileTab(side) {
+  extDpoMobileActiveTab = side === 'rejected' ? 'rejected' : 'chosen';
+  const bodyEl = document.getElementById('extDrawerBody');
+  if (!bodyEl) return;
+  const cBtn = bodyEl.querySelector('[data-dpo-tab="chosen"]');
+  const rBtn = bodyEl.querySelector('[data-dpo-tab="rejected"]');
+  const cCol = bodyEl.querySelector('[data-dpo-col="chosen"]');
+  const rCol = bodyEl.querySelector('[data-dpo-col="rejected"]');
+  if (cBtn && cBtn.classList) cBtn.classList.toggle('active', extDpoMobileActiveTab === 'chosen');
+  if (rBtn && rBtn.classList) rBtn.classList.toggle('active', extDpoMobileActiveTab === 'rejected');
+  if (cCol && cCol.classList) cCol.classList.toggle('ext-mobile-hidden', extDpoMobileActiveTab !== 'chosen');
+  if (rCol && rCol.classList) rCol.classList.toggle('ext-mobile-hidden', extDpoMobileActiveTab !== 'rejected');
+}
+
+function renderExternalDrawerHeader(rec) {
+  const titleEl = document.getElementById('extDrawerTitle');
+  const metaEl = document.getElementById('extDrawerMeta');
+  const badgesEl = document.getElementById('extDrawerBadges');
+  if (titleEl) titleEl.textContent = rec.external_id || rec.id || 'External Record';
+  if (metaEl) {
+    const parts = [];
+    if (rec.source) parts.push(`source: ${rec.source}`);
+    if (rec.subset) parts.push(`subset: ${rec.subset}`);
+    if (rec.domain) parts.push(`domain: ${rec.domain}`);
+    const chosenM = rec.chosen_model || rec.model;
+    if (chosenM) parts.push(`model: ${chosenM}${rec.rejected_model ? ' vs ' + rec.rejected_model : ''}`);
+    if (rec.difficulty) parts.push(`difficulty: ${rec.difficulty}`);
+    if (rec.output_tokens) parts.push(`${fmtTokens(rec.output_tokens)} tok`);
+    metaEl.textContent = parts.join(' • ');
+  }
+  if (badgesEl) {
+    const b = [formatExtKindBadge(rec.record_kind), formatExtFidelityBadge(rec.reasoning_fidelity), formatExtPrivacyBadge(rec.privacy_status, rec.privacy_quarantine)];
+    if (rec.verified) b.push('<span class="badge b-sig-ok">✓ Verified</span>');
+    if (rec.has_repetition_loop) b.push('<span class="badge ext-issue-loop">⚠ Repetition Loop</span>');
+    if (rec.is_infra_error) b.push(`<span class="badge ext-issue-infra">⚠ Infra Error${rec.infra_error_kind ? ': ' + esc(rec.infra_error_kind) : ''}</span>`);
+    badgesEl.innerHTML = b.join('');
+  }
+}
+
+function renderExternalPrivacyAuditHtml(rec) {
+  const audit = (rec && rec.privacy_audit && typeof rec.privacy_audit === 'object') ? rec.privacy_audit : {};
+  const entries = Object.entries(audit).filter(([_k, v]) => {
+    if (typeof v === 'number') return v > 0;
+    if (Array.isArray(v)) return v.length > 0;
+    if (typeof v === 'boolean') return v;
+    return Boolean(v);
+  });
+  const tags = Array.isArray(rec && rec.tech_tags) ? rec.tech_tags : [];
+  const pinsHtml = tags.map(t => {
+    const m = getTechPinMeta(t);
+    return `<span class="tech-pin-mini" style="--pin-c:${m.color};--pin-bg:${m.bg};--pin-b:${m.border}">${esc(m.label)}</span>`;
+  }).join('');
+  const auditPills = entries.map(([k, v]) => {
+    const valStr = Array.isArray(v) ? String(v.length) : (typeof v === 'object' ? JSON.stringify(v) : String(v));
+    return `<span class="fmt-kv-pill"><span class="fmt-kv-k">${esc(k)}:</span><span class="fmt-kv-v">${esc(valStr)}</span></span>`;
+  }).join('');
+
+  return `<div class="ext-audit-strip">` +
+    `${formatExtPrivacyBadge(rec.privacy_status, rec.privacy_quarantine)}` +
+    `${auditPills || '<span style="font-size:11.5px;color:var(--muted)">No PII redactions recorded</span>'}` +
+    `${pinsHtml ? `<span style="margin-left:auto;display:inline-flex;gap:5px;flex-wrap:wrap">${pinsHtml}</span>` : ''}` +
+  `</div>`;
+}
+
+function renderExternalDrawerBody(record, rawMode) {
+  const rec = record || {};
+  if (rawMode) {
+    return `${renderExternalPrivacyAuditHtml(rec)}<pre class="mono" style="white-space:pre-wrap;word-break:break-word;font-size:11.5px">${esc(JSON.stringify(rec, null, 2))}</pre>`;
+  }
+
+  const kind = String(rec.record_kind || 'sft').toLowerCase();
+  const auditHtml = renderExternalPrivacyAuditHtml(rec);
+
+  if (kind === 'dpo') {
+    const chosenMsgs = extractExtMessagesList(rec.chosen);
+    const rejectedMsgs = extractExtMessagesList(rec.rejected);
+    const baseMsgs = extractExtMessagesList(rec.messages);
+    const promptMsgs = baseMsgs.filter(m => ['user', 'system'].includes(String((m && m.role) || '').toLowerCase()));
+    const fallbackPrompt = promptMsgs.length
+      ? promptMsgs
+      : chosenMsgs.filter(m => ['user', 'system'].includes(String((m && m.role) || '').toLowerCase()));
+    const chosenResp = chosenMsgs.filter(m => !['user', 'system'].includes(String((m && m.role) || '').toLowerCase()));
+    const rejectedResp = rejectedMsgs.filter(m => !['user', 'system'].includes(String((m && m.role) || '').toLowerCase()));
+    const chosenModel = rec.chosen_model || rec.model || ((rec.metadata || {}).chosen_model) || 'chosen';
+    const rejectedModel = rec.rejected_model || ((rec.metadata || {}).rejected_model) || 'rejected';
+    const promptHtml = fallbackPrompt.length
+      ? renderExtMessageListHtml(fallbackPrompt, 'none')
+      : ((rec.prompt || rec.title) ? `<div class="fmt-md-root">${renderFormattedMarkdown(rec.prompt || rec.title)}</div>` : '<span style="color:var(--muted)">(no prompt)</span>');
+
+    return auditHtml +
+      `<div class="ext-prompt-card">` +
+        `<div class="ext-section-hdr"><span>Prompt</span><span class="mono">${esc(rec.domain || '')}</span></div>` +
+        `${promptHtml}` +
+      `</div>` +
+      `<div class="ext-dpo-tabs">` +
+        `<button type="button" class="ext-dpo-tab-btn is-chosen${extDpoMobileActiveTab === 'chosen' ? ' active' : ''}" data-dpo-tab="chosen" onclick="switchExtDpoMobileTab('chosen')">✓ Chosen (${esc(chosenModel)})</button>` +
+        `<button type="button" class="ext-dpo-tab-btn is-rejected${extDpoMobileActiveTab === 'rejected' ? ' active' : ''}" data-dpo-tab="rejected" onclick="switchExtDpoMobileTab('rejected')">✕ Rejected (${esc(rejectedModel)})</button>` +
+      `</div>` +
+      `<div class="ext-dpo-grid">` +
+        `<div class="ext-dpo-col is-chosen${extDpoMobileActiveTab !== 'chosen' ? ' ext-mobile-hidden' : ''}" data-dpo-col="chosen">` +
+          `<div class="ext-section-hdr">` +
+            `<span style="color:var(--green)">✓ Chosen</span>` +
+            `<span style="display:inline-flex;gap:5px;flex-wrap:wrap;align-items:center">` +
+              `<span class="badge b-clean">${esc(chosenModel)}</span>` +
+              `${formatExtFidelityBadge(rec.reasoning_fidelity)}` +
+            `</span>` +
+          `</div>` +
+          `${renderExtMessageListHtml(chosenResp.length ? chosenResp : chosenMsgs, rec.reasoning_fidelity)}` +
+        `</div>` +
+        `<div class="ext-dpo-col is-rejected${extDpoMobileActiveTab !== 'rejected' ? ' ext-mobile-hidden' : ''}" data-dpo-col="rejected">` +
+          `<div class="ext-section-hdr">` +
+            `<span style="color:var(--red)">✕ Rejected</span>` +
+            `<span style="display:inline-flex;gap:5px;flex-wrap:wrap;align-items:center">` +
+              `<span class="badge b-quarantined">${esc(rejectedModel)}</span>` +
+              `${rec.rejected_reason ? `<span class="badge b-rescued" title="Rejected reason">${esc(rec.rejected_reason)}</span>` : ''}` +
+              `${rec.is_infra_error ? `<span class="badge ext-issue-infra">Infra Error${rec.infra_error_kind ? ': ' + esc(rec.infra_error_kind) : ''}</span>` : ''}` +
+              `${rec.has_repetition_loop ? `<span class="badge ext-issue-loop">Repetition Loop</span>` : ''}` +
+            `</span>` +
+          `</div>` +
+          `${renderExtMessageListHtml(rejectedResp.length ? rejectedResp : rejectedMsgs, rec.reasoning_fidelity)}` +
+        `</div>` +
+      `</div>`;
+  }
+
+  if (kind === 'grpo') {
+    const rawGroup = Array.isArray(rec.group_rollouts) && rec.group_rollouts.length ? rec.group_rollouts : [rec];
+    const sorted = [...rawGroup].sort((a, b) => {
+      const ra = a.reward != null ? Number(a.reward) : -999;
+      const rb = b.reward != null ? Number(b.reward) : -999;
+      return rb - ra;
+    });
+    const maxAbsAdv = Math.max(0.1, ...sorted.map(x => Math.abs(Number(x.advantage || 0))));
+    const firstMsgs = extractExtPromptAndResponse(rec.messages);
+    const promptHtml = firstMsgs.prompts.length
+      ? renderExtMessageListHtml(firstMsgs.prompts, 'none')
+      : ((rec.prompt || rec.title) ? `<div class="fmt-md-root">${renderFormattedMarkdown(rec.prompt || rec.title)}</div>` : '<span style="color:var(--muted)">(no prompt)</span>');
+
+    const rolloutCards = sorted.map((ro, idx) => {
+      const rew = ro.reward != null ? Number(ro.reward) : null;
+      const rewStr = rew == null ? '—' : (rew > 0 ? `+${rew.toFixed(1)}` : rew.toFixed(1));
+      const rewCls = rew == null ? 'ext-reward-zero' : (rew > 0 ? 'ext-reward-pos' : (rew < 0 ? 'ext-reward-neg' : 'ext-reward-zero'));
+      const adv = ro.advantage != null ? Number(ro.advantage) : null;
+      const advPct = adv != null ? Math.min(50, Math.round((Math.abs(adv) / maxAbsAdv) * 50)) : 0;
+      const advHtml = adv != null
+        ? `<span class="ext-adv-wrap" title="Within-group normalized advantage">` +
+            `<span>adv ${adv >= 0 ? '+' : ''}${adv.toFixed(2)}</span>` +
+            `<span class="ext-adv-track"><span class="ext-adv-mid"></span><span class="ext-adv-bar ${adv >= 0 ? 'pos' : 'neg'}" style="width:${advPct}%"></span></span>` +
+          `</span>`
+        : '';
+      const isActive = String(ro.id || '') === String(rec.id || '');
+      const roParts = extractExtPromptAndResponse(ro.messages);
+      const compMsgs = roParts.responses.length
+        ? roParts.responses
+        : (ro.completion != null ? [{ role: 'assistant', content: ro.completion, reasoning_content: ro.reasoning_content }] : roParts.all);
+      const openAttr = (isActive || idx === 0) ? ' open' : '';
+
+      return `<div class="ext-grpo-card${isActive ? ' is-active-row' : ''}">` +
+        `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">` +
+          `<div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">` +
+            `<span class="mono" style="font-weight:700;font-size:12px">#${idx + 1} ${esc(ro.external_id || ro.id || '')}</span>` +
+            `<span class="badge ${rewCls}">reward ${esc(rewStr)}</span>` +
+            `${ro.passed === true ? '<span class="badge b-sig-ok">Pass</span>' : (ro.passed === false ? '<span class="badge b-sig-err">Fail</span>' : '')}` +
+            `${ro.has_repetition_loop ? '<span class="badge ext-issue-loop">Loop</span>' : ''}` +
+            `${ro.is_infra_error ? '<span class="badge ext-issue-infra">Infra Err</span>' : ''}` +
+          `</div>` +
+          `<div style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap">` +
+            `${advHtml}` +
+            `<span class="mono" style="font-size:11px;color:var(--muted)">${fmtTokens(ro.output_tokens || 0)} tok</span>` +
+          `</div>` +
+        `</div>` +
+        `<details${openAttr}>` +
+          `<summary style="cursor:pointer;font-size:12px;color:var(--accent);margin-bottom:6px">Completion &amp; Reasoning (${esc(ro.model || rec.model || 'rollout')})</summary>` +
+          `<div style="margin-top:8px">${renderExtMessageListHtml(compMsgs, ro.reasoning_fidelity || rec.reasoning_fidelity)}</div>` +
+        `</details>` +
+      `</div>`;
+    }).join('');
+
+    return auditHtml +
+      `<div class="ext-prompt-card">` +
+        `<div class="ext-section-hdr"><span>GRPO Prompt</span><span class="mono">group_id: ${esc(rec.group_id || '—')} • ${sorted.length} rollout(s)</span></div>` +
+        `${promptHtml}` +
+      `</div>` +
+      `<div class="ext-grpo-list">${rolloutCards}</div>`;
+  }
+
+  // Default: SFT record
+  const { prompts, responses, all } = extractExtPromptAndResponse(rec.messages);
+  const promptHtml = prompts.length
+    ? renderExtMessageListHtml(prompts, 'none')
+    : (rec.title ? `<div class="fmt-md-root">${renderFormattedMarkdown(rec.title)}</div>` : '');
+  const respHtml = responses.length
+    ? renderExtMessageListHtml(responses, rec.reasoning_fidelity)
+    : (all.length ? renderExtMessageListHtml(all, rec.reasoning_fidelity) : '<div style="color:var(--muted)">(no assistant response)</div>');
+
+  return auditHtml +
+    (promptHtml
+      ? `<div class="ext-prompt-card"><div class="ext-section-hdr"><span>User Prompt</span><span class="mono">${esc(rec.domain || '')}</span></div>${promptHtml}</div>`
+      : '') +
+    `<div class="ext-prompt-card" style="border-top:2px solid var(--accent)">` +
+      `<div class="ext-section-hdr"><span>Assistant Solution</span><span style="display:inline-flex;gap:6px;align-items:center"><span class="mono">${esc(rec.model || '')}</span>${formatExtFidelityBadge(rec.reasoning_fidelity)}</span></div>` +
+      `${respHtml}` +
+    `</div>`;
+}
+
+// --- External Import Modal & Live Progress Polling ---
+function openExtImportModal(preset) {
+  const bd = document.getElementById('extImportBackdrop');
+  const errEl = document.getElementById('extImportModalErr');
+  if (errEl) { errEl.classList.add('hidden'); errEl.textContent = ''; }
+  if (preset) fillExtImportPreset(preset);
+  if (bd) bd.classList.remove('hidden');
+}
+
+function closeExtImportModal() {
+  const bd = document.getElementById('extImportBackdrop');
+  if (bd) bd.classList.add('hidden');
+}
+
+function fillExtImportPreset(presetName) {
+  if (presetName === 'openfrontier') {
+    const src = document.getElementById('extImportSource');
+    const nm = document.getElementById('extImportName');
+    const subs = document.getElementById('extImportSubsets');
+    const maxR = document.getElementById('extImportMaxRows');
+    const scrub = document.getElementById('extImportScrubPii');
+    if (src) src.value = 'hf://aimar00/OpenFrontier-10K';
+    if (nm) nm.value = 'OpenFrontier-10K';
+    if (subs) subs.value = 'default,preferences,rollouts';
+    if (maxR) maxR.value = '0';
+    if (scrub) scrub.checked = true;
+  }
+}
+
+async function submitExternalImport() {
+  const source = ((document.getElementById('extImportSource') || {}).value || '').trim();
+  const displayName = ((document.getElementById('extImportName') || {}).value || '').trim();
+  const subsetsRaw = ((document.getElementById('extImportSubsets') || {}).value || '').trim();
+  const maxRows = Number((document.getElementById('extImportMaxRows') || {}).value || 0);
+  const scrubPii = document.getElementById('extImportScrubPii') ? document.getElementById('extImportScrubPii').checked : true;
+  const errEl = document.getElementById('extImportModalErr');
+  const btn = document.getElementById('extImportSubmitBtn');
+
+  if (!source) {
+    if (errEl) {
+      errEl.textContent = 'Please enter a Hugging Face repo (hf://owner/repo) or local file path.';
+      errEl.classList.remove('hidden');
+    }
+    return;
+  }
+  if (errEl) errEl.classList.add('hidden');
+  if (btn) { btn.disabled = true; btn.textContent = 'Starting…'; }
+
+  const subsets = subsetsRaw ? subsetsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const payload = {
+    source,
+    display_name: displayName || undefined,
+    subsets: subsets.length ? subsets : undefined,
+    max_rows: maxRows > 0 ? maxRows : undefined,
+    scrub_pii: scrubPii,
+  };
+
+  try {
+    const r = await fetch('/api/external/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    closeExtImportModal();
+    const job = d.job || d;
+    const jobId = job.job_id || job.id || d.job_id || '';
+    renderExternalImportBanner(job);
+    if (jobId) {
+      extActiveImportJobId = String(jobId);
+      pollExternalImportJob(extActiveImportJobId);
+    } else {
+      loadExternalDatasets(true);
+    }
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = 'Import failed: ' + err.message;
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Start Isolated Import'; }
+  }
+}
+
+async function checkActiveExternalImports() {
+  try {
+    const r = await fetch('/api/external/imports');
+    if (!r.ok) return;
+    const d = await r.json();
+    const jobs = Array.isArray(d) ? d : (Array.isArray(d.jobs) ? d.jobs : (Array.isArray(d.imports) ? d.imports : []));
+    const active = jobs.find(j => {
+      const st = String((j && j.status) || '').toLowerCase();
+      return st === 'running' || st === 'queued' || st === 'pending' || st === 'importing';
+    });
+    if (active) {
+      const jid = String(active.job_id || active.id || '');
+      renderExternalImportBanner(active);
+      if (jid && jid !== extActiveImportJobId) {
+        extActiveImportJobId = jid;
+        pollExternalImportJob(jid);
+      }
+    }
+  } catch (_e) {}
+}
+
+function pollExternalImportJob(jobId) {
+  if (extImportPollTimer) {
+    clearTimeout(extImportPollTimer);
+    extImportPollTimer = null;
+  }
+  if (!jobId) return;
+  const tick = async () => {
+    try {
+      const r = await fetch('/api/external/import/' + encodeURIComponent(jobId));
+      if (!r.ok) return;
+      const d = await r.json();
+      const job = (d && d.job && typeof d.job === 'object') ? d.job : d;
+      renderExternalImportBanner(job);
+      const st = String(job.status || '').toLowerCase();
+      if (st === 'completed' || st === 'done' || st === 'succeeded') {
+        extActiveImportJobId = '';
+        if (job.dataset_id) extActiveDatasetId = String(job.dataset_id);
+        await loadExternalDatasets(true);
+        return;
+      }
+      if (st === 'failed' || st === 'error') {
+        extActiveImportJobId = '';
+        return;
+      }
+      extImportPollTimer = setTimeout(tick, 1200);
+    } catch (_e) {
+      extImportPollTimer = setTimeout(tick, 2500);
+    }
+  };
+  extImportPollTimer = setTimeout(tick, 600);
+}
+
+function renderExternalImportBanner(job) {
+  const banner = document.getElementById('extImportBanner');
+  if (!banner || !job) return;
+  const st = String(job.status || 'running').toLowerCase();
+  const isDone = st === 'completed' || st === 'done' || st === 'succeeded';
+  const isErr = st === 'failed' || st === 'error';
+  const proc = Number(job.rows_processed || 0);
+  const tot = Number(job.rows_total || 0);
+  const pct = isDone ? 100 : (tot > 0 ? Math.min(99, Math.round((proc / tot) * 100)) : 12);
+  const phase = job.phase || job.status || 'importing';
+  const src = job.source || job.source_uri || job.display_name || '';
+
+  banner.classList.remove('hidden', 'is-done', 'is-err');
+  if (isDone) banner.classList.add('is-done');
+  if (isErr) banner.classList.add('is-err');
+
+  banner.innerHTML =
+    `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">` +
+      `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">` +
+        `${(!isDone && !isErr) ? '<span class="spin-ring"></span>' : ''}` +
+        `<strong>${isDone ? '✓ Import Complete' : (isErr ? '✕ Import Failed' : 'Importing External Dataset')}</strong>` +
+        `<span class="badge ${isDone ? 'b-clean' : (isErr ? 'b-quarantined' : 'b-opencode')}">${esc(phase)}</span>` +
+        `<span class="mono" style="font-size:11.5px;color:var(--muted)">${esc(src)}</span>` +
+      `</div>` +
+      `<div style="display:flex;align-items:center;gap:10px">` +
+        `<span class="mono" style="font-size:12px">${fmtNum(proc)}${tot > 0 ? ' / ' + fmtNum(tot) : ''} rows${tot > 0 ? ` (${pct}%)` : ''}</span>` +
+        `${(isDone || isErr) ? `<button type="button" onclick="document.getElementById('extImportBanner').classList.add('hidden')" style="padding:2px 8px;font-size:11px">Dismiss</button>` : ''}` +
+      `</div>` +
+    `</div>` +
+    `${job.error ? `<div style="color:var(--red);font-size:12px;margin-top:6px">${esc(job.error)}</div>` : ''}` +
+    `<div class="ext-prog-track"><div class="ext-prog-fill" style="width:${pct}%"></div></div>`;
+}
+
+async function deleteActiveExternalDataset() {
+  const ds = getActiveExtDataset();
+  if (!ds) return;
+  const label = ds.display_name || ds.slug || ds.id;
+  if (typeof confirm === 'function' && !confirm(`Delete isolated external dataset "${label}" (${fmtNum(ds.row_count)} rows)?\n\nThis never touches your local sessions archive.`)) {
+    return;
+  }
+  const btn = document.getElementById('extDeleteBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Deleting…'; }
+  try {
+    const r = await fetch('/api/external/datasets/' + encodeURIComponent(ds.id), { method: 'DELETE' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    showMiniToast(`Deleted external dataset "${label}"`);
+    extActiveDatasetId = '';
+    await loadExternalDatasets(true);
+  } catch (err) {
+    alert('Failed to delete external dataset: ' + err.message);
+  } finally {
+    if (btn) { btn.textContent = 'Delete Dataset'; btn.disabled = !getActiveExtDataset(); }
+  }
+}
+
+// --- Standalone External Export Modal ---
+function openExtExportModal() {
+  const ds = getActiveExtDataset();
+  if (!ds) return;
+  const bd = document.getElementById('extExportBackdrop');
+  const sub = document.getElementById('extExportModalSub');
+  const nm = document.getElementById('extExpName');
+  const resBox = document.getElementById('extExportResultBox');
+  if (sub) sub.textContent = `Source: ${ds.display_name || ds.slug || ds.id} (${fmtNum(ds.row_count)} isolated rows)`;
+  if (nm) nm.value = `${(ds.slug || ds.id || 'external').replace(/[^a-zA-Z0-9_-]+/g, '-')}-cleaned`;
+  if (resBox) { resBox.classList.add('hidden'); resBox.innerHTML = ''; }
+  if (bd) bd.classList.remove('hidden');
+}
+
+function closeExtExportModal() {
+  const bd = document.getElementById('extExportBackdrop');
+  if (bd) bd.classList.add('hidden');
+}
+
+async function triggerExternalExport() {
+  const ds = getActiveExtDataset();
+  if (!ds) return;
+  const btn = document.getElementById('extExportSubmitBtn');
+  const resBox = document.getElementById('extExportResultBox');
+  const [valRatioStr, testRatioStr] = ((document.getElementById('extExpValidRatio') || {}).value || '0.05|0').split('|');
+  const lockboxRaw = ((document.getElementById('extExpDecontamLockbox') || {}).value || '').trim();
+  const lockboxPaths = lockboxRaw ? lockboxRaw.split(/[\n,]+/).map(s => s.trim()).filter(Boolean) : [];
+  const applyExplorer = Boolean((document.getElementById('extExpApplyFilters') || {}).checked);
+  const activeFilters = applyExplorer ? getActiveExternalFilterParams() : {};
+  const excludeLoops = document.getElementById('extExpExcludeLoops') ? document.getElementById('extExpExcludeLoops').checked : true;
+  const excludeInfra = document.getElementById('extExpExcludeInfra') ? document.getElementById('extExpExcludeInfra').checked : true;
+  const excludeQuarantined = document.getElementById('extExpExcludeQuarantined') ? document.getElementById('extExpExcludeQuarantined').checked : true;
+  const fullCotOnly = Boolean((document.getElementById('extExpFullCotOnly') || {}).checked);
+
+  const filtersPayload = {
+    ...activeFilters,
+    exclude_loops: excludeLoops,
+    exclude_infra_errors: excludeInfra,
+    exclude_quarantined: excludeQuarantined,
+  };
+  if (fullCotOnly) filtersPayload.reasoning_fidelity = 'full_cot';
+
+  const payload = {
+    dataset_id: ds.id,
+    name: ((document.getElementById('extExpName') || {}).value || '').trim() || `${ds.slug || ds.id}-cleaned`,
+    dataset_format: (document.getElementById('extExpFormat') || {}).value || 'sft',
+    reasoning_mode: (document.getElementById('extExpReasoning') || {}).value || 'inline',
+    reasoning_fidelity_filter: fullCotOnly ? 'full_cot_only' : 'any',
+    write_parquet: document.getElementById('extExpWriteParquet') ? document.getElementById('extExpWriteParquet').checked : true,
+    exclude_repetition_loops: excludeLoops,
+    exclude_infra_errors: excludeInfra,
+    exclude_quarantined: excludeQuarantined,
+    decontam_lockbox_paths: lockboxPaths,
+    valid_ratio: Number(valRatioStr || 0),
+    test_ratio: Number(testRatioStr || 0),
+    filters: filtersPayload,
+  };
+
+  if (btn) { btn.disabled = true; btn.textContent = 'Exporting…'; }
+  try {
+    const r = await fetch('/api/external/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    const rep = d.report || d;
+    const run = d.export_run || {};
+    const files = rep.files || {};
+    const runId = run.id || d.export_run_id || null;
+    const links = [];
+    if (runId) {
+      links.push(`<a href="/api/exports/${runId}/download?file=train" style="color:var(--accent)">train.jsonl</a>`);
+      if (files.valid || Number(rep.valid_records || 0) > 0) links.push(`<a href="/api/exports/${runId}/download?file=valid" style="color:var(--accent)">valid.jsonl</a>`);
+      if (files.test || Number(rep.test_records || 0) > 0) links.push(`<a href="/api/exports/${runId}/download?file=test" style="color:var(--accent)">test.jsonl</a>`);
+      if (files.train_parquet) links.push(`<a href="/api/exports/${runId}/download?file=train_parquet" style="color:var(--green)">train.parquet</a>`);
+      if (files.valid_parquet) links.push(`<a href="/api/exports/${runId}/download?file=valid_parquet" style="color:var(--green)">valid.parquet</a>`);
+      links.push(`<a href="/api/exports/${runId}/download?file=report" style="color:var(--muted)">report.json</a>`);
+    }
+    if (resBox) {
+      resBox.classList.remove('hidden');
+      resBox.innerHTML = `<div style="padding:10px 12px;border-radius:8px;border:1px solid #238636;background:#0d1520">` +
+        `<div style="font-weight:700;color:var(--green);margin-bottom:6px">✓ Exported [${esc(rep.dataset_format || payload.dataset_format)}] ${fmtNum(rep.train_records || 0)} train + ${fmtNum(rep.valid_records || 0)} valid${rep.test_records ? ' + ' + fmtNum(rep.test_records) + ' test' : ''} records` +
+        `${rep.decontaminated_dropped ? ` (${fmtNum(rep.decontaminated_dropped)} decontaminated)` : ''}</div>` +
+        `${links.length ? `<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:12px">Download: ${links.join('')}</div>` : `<div class="mono" style="font-size:11.5px;color:var(--muted)">Output: ./exports/${esc(payload.name)}/</div>`}` +
+      `</div>`;
+    }
+    loadStats().catch(() => {});
+  } catch (err) {
+    if (resBox) {
+      resBox.classList.remove('hidden');
+      resBox.innerHTML = `<div style="padding:9px 11px;border-radius:8px;border:1px solid rgba(248,81,73,0.5);background:rgba(248,81,73,0.1);color:var(--red);font-size:12px">Export failed: ${esc(err.message)}</div>`;
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Export Cleaned Dataset'; }
+  }
+}
+
+// --- Dataset Builder Opt-In External Blending (Strictly Off by Default) ---
+async function loadExternalDatasetsForBuilder(force) {
+  if (!force && extDatasetsLoadedOnce) {
+    renderBuilderBlendList();
+    return;
+  }
+  try {
+    const r = await fetch('/api/external/datasets');
+    if (!r.ok) return;
+    const d = await r.json();
+    extDatasetsCache = normalizeExtDatasetsList(d);
+    extDatasetsLoadedOnce = true;
+    renderBuilderBlendList();
+  } catch (_e) {}
+}
+
+function renderBuilderBlendList() {
+  const host = document.getElementById('exBlendList');
+  if (!host) return;
+  if (!extDatasetsCache.length) {
+    host.innerHTML = '<div style="font-size:12px;color:var(--muted)">No imported external datasets found. Import one in the <strong>External Datasets</strong> tab to enable opt-in blending.</div>';
+    return;
+  }
+  host.innerHTML = extDatasetsCache.map(ds => {
+    const subsets = Array.isArray(ds.subsets_json) ? ds.subsets_json : [];
+    const subsetOpts = ['<option value="all">All Subsets</option>', ...subsets.map(s => `<option value="${esc(s)}">${esc(s)}</option>`)].join('');
+    const lic = ds.license ? ` · ${esc(ds.license)}` : '';
+    return `<div class="ext-blend-row" data-dataset-id="${esc(ds.id)}">` +
+      `<label class="chk" style="min-width:0">` +
+        `<input type="checkbox" class="ext-blend-chk" data-dataset-id="${esc(ds.id)}" />` +
+        `<span style="min-width:0"><strong>${esc(ds.display_name || ds.slug || ds.id)}</strong> <span class="mono" style="font-size:11px;color:var(--muted)">(${fmtNum(ds.row_count)} rows${lic})</span></span>` +
+      `</label>` +
+      `<div style="display:flex;align-items:center;gap:6px">` +
+        `<span style="font-size:11px;color:var(--muted);white-space:nowrap">Max rows:</span>` +
+        `<input type="number" class="ext-blend-max" value="1000" min="0" placeholder="1000" style="width:92px" />` +
+      `</div>` +
+      `<select class="ext-blend-subset">${subsetOpts}</select>` +
+      `<label class="chk" style="white-space:nowrap;font-size:12px"><input type="checkbox" class="ext-blend-clean" checked /> Clean Only (No Loops/Infra)</label>` +
+    `</div>`;
+  }).join('');
+}
+
+function collectExternalBlendPayload() {
+  if (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') return [];
+  const rows = [...document.querySelectorAll('.ext-blend-row')];
+  const out = [];
+  for (const row of rows) {
+    if (!row || typeof row.querySelector !== 'function') continue;
+    const chk = row.querySelector('.ext-blend-chk');
+    if (!chk || !chk.checked) continue;
+    const datasetId = String((chk.dataset && chk.dataset.datasetId) || (row.dataset && row.dataset.datasetId) || '').trim();
+    if (!datasetId) continue;
+    const maxEl = row.querySelector('.ext-blend-max');
+    const subEl = row.querySelector('.ext-blend-subset');
+    const cleanEl = row.querySelector('.ext-blend-clean');
+    const maxVal = maxEl && maxEl.value !== '' ? Number(maxEl.value) : 0;
+    const subsetVal = subEl && subEl.value && subEl.value !== 'all' ? String(subEl.value).trim() : null;
+    const cleanOnly = cleanEl ? Boolean(cleanEl.checked) : true;
+    const entry = {
+      dataset_id: datasetId,
+      max_rows: Number.isFinite(maxVal) && maxVal > 0 ? Math.floor(maxVal) : null,
+      filters: {
+        subset: subsetVal,
+        exclude_loops: cleanOnly,
+        exclude_infra_errors: cleanOnly,
+        exclude_quarantined: true,
+      },
+    };
+    if (subsetVal) entry.subset = subsetVal;
+    out.push(entry);
+  }
+  return out;
 }
 </script>
 </body>

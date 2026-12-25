@@ -157,6 +157,84 @@ CREATE TABLE IF NOT EXISTS export_runs (
     output_dir TEXT NOT NULL,
     report JSONB NOT NULL DEFAULT '{}'::jsonb
 );
+
+-- =========================================================================
+-- Strictly Isolated External Datasets Compartment (zero overlap with sessions)
+-- =========================================================================
+
+CREATE TABLE IF NOT EXISTS external_datasets (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    source_uri TEXT NOT NULL,
+    license TEXT NOT NULL DEFAULT '',
+    record_kind TEXT NOT NULL DEFAULT 'mixed',
+    row_count INTEGER NOT NULL DEFAULT 0,
+    sft_count INTEGER NOT NULL DEFAULT 0,
+    dpo_count INTEGER NOT NULL DEFAULT 0,
+    grpo_count INTEGER NOT NULL DEFAULT 0,
+    verified_count INTEGER NOT NULL DEFAULT 0,
+    scrubbed_count INTEGER NOT NULL DEFAULT 0,
+    quarantined_count INTEGER NOT NULL DEFAULT 0,
+    loop_count INTEGER NOT NULL DEFAULT 0,
+    infra_error_count INTEGER NOT NULL DEFAULT 0,
+    full_cot_count INTEGER NOT NULL DEFAULT 0,
+    summarized_cot_count INTEGER NOT NULL DEFAULT 0,
+    total_tokens BIGINT NOT NULL DEFAULT 0,
+    subsets_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    domains_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    models_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    tech_tags_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    audit_report_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS external_records (
+    id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL REFERENCES external_datasets(id) ON DELETE CASCADE,
+    external_id TEXT NOT NULL,
+    subset TEXT NOT NULL DEFAULT 'default',
+    record_kind TEXT NOT NULL DEFAULT 'sft',
+    domain TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    rejected_model TEXT NOT NULL DEFAULT '',
+    difficulty TEXT NOT NULL DEFAULT '',
+    verified BOOLEAN NOT NULL DEFAULT FALSE,
+    reasoning_fidelity TEXT NOT NULL DEFAULT 'none',
+    title TEXT NOT NULL DEFAULT '',
+    messages JSONB NOT NULL DEFAULT '[]'::jsonb,
+    chosen JSONB NOT NULL DEFAULT '[]'::jsonb,
+    rejected JSONB NOT NULL DEFAULT '[]'::jsonb,
+    rejected_reason TEXT NOT NULL DEFAULT '',
+    is_infra_error BOOLEAN NOT NULL DEFAULT FALSE,
+    infra_error_kind TEXT NOT NULL DEFAULT '',
+    group_id TEXT NOT NULL DEFAULT '',
+    passed BOOLEAN,
+    reward DOUBLE PRECISION,
+    advantage DOUBLE PRECISION,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    privacy_status TEXT NOT NULL DEFAULT 'clean',
+    privacy_quarantine BOOLEAN NOT NULL DEFAULT FALSE,
+    privacy_audit JSONB NOT NULL DEFAULT '{}'::jsonb,
+    has_repetition_loop BOOLEAN NOT NULL DEFAULT FALSE,
+    tech_tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+    signals JSONB NOT NULL DEFAULT '{}'::jsonb,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    search_text TEXT NOT NULL DEFAULT '',
+    imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ext_records_dataset_filter
+    ON external_records (dataset_id, subset, record_kind, domain, privacy_status);
+CREATE INDEX IF NOT EXISTS idx_ext_records_group
+    ON external_records (dataset_id, group_id) WHERE group_id <> '';
+CREATE INDEX IF NOT EXISTS idx_ext_records_tech_tags_gin
+    ON external_records USING GIN (tech_tags);
+CREATE INDEX IF NOT EXISTS idx_ext_records_fts
+    ON external_records
+    USING GIN (to_tsvector('english', coalesce(title, '') || ' ' || coalesce(domain, '') || ' ' || coalesce(source, '') || ' ' || coalesce(model, '') || ' ' || left(coalesce(search_text, ''), 4000)));
 "#;
 
 pub const LOCAL_STUDENT_MODEL_PATTERNS: &[&str] = &[

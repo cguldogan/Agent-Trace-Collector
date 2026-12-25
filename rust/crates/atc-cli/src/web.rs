@@ -15,6 +15,7 @@
 //! - Bearer-authenticated gzip/plain `/api/ingest` & `/api/ingest/atif`
 //! - Opt-in token-first capture proxy (`/api/proxy/status`, `/proxy/v1/*`)
 
+use crate::import::{external_record_to_export_rows, ImportJobRegistry, ImportRequest};
 use crate::proxy::{
     handle_proxy_models, handle_proxy_post, parse_atif_payload, proxy_status_json, ProxyConfig,
     ProxyState,
@@ -25,13 +26,15 @@ use crate::tls::{
     split_host_and_port, DualProtocolListener, IsTlsConnection, TlsConfigState,
 };
 use atc_core::exporters::{
-    export_sft_dataset, prepare_portable_record, ExportConfig, SUPPORTED_DATASET_FORMATS,
+    export_sft_dataset, prepare_portable_record, ExportConfig, DEFAULT_PARQUET_ROW_GROUP_SIZE,
+    SUPPORTED_DATASET_FORMATS,
 };
 use atc_core::parsers::{
     fast_msgs_chars, finalize_session, FinalizeInput, OrderedCounter, ParseConfig,
 };
 use atc_db::{
-    normalize_llm_tech_list, normalize_tech_tag, PostgresTraceStore, SessionFilters, JUDGE_SYSTEM,
+    normalize_llm_tech_list, normalize_tech_tag, ExternalRecordFilters, PostgresTraceStore,
+    SessionFilters, JUDGE_SYSTEM,
 };
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, RawQuery, Request, State};
@@ -120,6 +123,7 @@ pub struct AppState {
     pub store: PostgresTraceStore,
     pub tls: TlsConfigState,
     pub proxy: Arc<ProxyState>,
+    pub import_jobs: Arc<ImportJobRegistry>,
     pub app_dir: PathBuf,
     pub exports_dir: PathBuf,
     pub ingest_token: String,
@@ -153,11 +157,13 @@ impl AppState {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let proxy = Arc::new(ProxyState::new(proxy_config, store.clone()));
+        let import_jobs = Arc::new(ImportJobRegistry::new());
 
         Self {
             store,
             tls,
             proxy,
+            import_jobs,
             app_dir,
             exports_dir,
             ingest_token,
@@ -415,6 +421,36 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/exports/{id}/preview", get(handle_preview_export))
         .route("/api/exports/{id}/download", get(handle_download_export))
+        // Strictly isolated external datasets explorer, importer & refinery
+        .route(
+            "/api/external/datasets",
+            get(handle_list_external_datasets).delete(handle_delete_external_dataset),
+        )
+        .route(
+            "/api/external/datasets/delete",
+            post(handle_post_delete_external_dataset),
+        )
+        .route(
+            "/api/external/datasets/{id}",
+            delete(handle_delete_external_dataset_by_path),
+        )
+        .route(
+            "/api/external/datasets/{id}/records",
+            get(handle_list_external_records_by_path),
+        )
+        .route(
+            "/api/external/datasets/{id}/export",
+            post(handle_post_external_export_by_path),
+        )
+        .route("/api/external/import", post(handle_post_external_import))
+        .route("/api/external/imports", get(handle_list_external_imports))
+        .route(
+            "/api/external/import/{job_id}",
+            get(handle_get_external_import_job),
+        )
+        .route("/api/external/records", get(handle_list_external_records))
+        .route("/api/external/record", get(handle_get_external_record))
+        .route("/api/external/export", post(handle_post_external_export))
         // External ingestion
         .route("/api/ingest", post(handle_post_ingest))
         .route("/api/ingest/atif", post(handle_post_ingest_atif))
@@ -2596,6 +2632,24 @@ async fn handle_post_export(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let exclude_infra_errors = parse_bool_val(body.get("exclude_infra_errors"), true);
+    let exclude_repetition_loops = parse_bool_val(body.get("exclude_repetition_loops"), false);
+    let raw_rff = body
+        .get("reasoning_fidelity_filter")
+        .and_then(Value::as_str)
+        .unwrap_or("any");
+    let reasoning_fidelity_filter = if matches!(raw_rff, "any" | "full_cot_only") {
+        raw_rff.to_string()
+    } else {
+        "any".to_string()
+    };
+    let decontam_lockbox_paths = parse_string_list_val(body.get("decontam_lockbox_paths"));
+    let parquet_row_group_size = body
+        .get("parquet_row_group_size")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_PARQUET_ROW_GROUP_SIZE);
 
     let ts_slug = Utc::now().format("%Y%m%d-%H%M%S").to_string();
     let default_name = format!("{dataset_format}-{ts_slug}");
@@ -2618,7 +2672,7 @@ async fn handle_post_export(
 
     let filters_val = Value::Object(filters_map.clone());
     let parsed_filters = SessionFilters::from_json(&filters_val);
-    let rows = match state
+    let mut rows = match state
         .store
         .fetch_sessions_for_export(&parsed_filters, 50_000)
         .await
@@ -2627,10 +2681,11 @@ async fn handle_post_export(
         Err(err) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
 
-    let negative_rows = if matches!(
+    let need_negative_rows = matches!(
         dataset_format.as_str(),
         "preference" | "kto" | "nemo_rl_preference"
-    ) {
+    );
+    let mut negative_rows = if need_negative_rows {
         let mut neg_map = filters_map.clone();
         neg_map.insert("min_score".to_string(), json!(1));
         neg_map.insert("max_score".to_string(), json!(2));
@@ -2649,6 +2704,54 @@ async fn handle_post_export(
     } else {
         Vec::new()
     };
+
+    // STRICTLY OPT-IN external corpus blending: ZERO external rows are queried or touched
+    // unless `external_blend` is a non-empty array.
+    let mut external_blend_rows = 0usize;
+    let blend_specs: Vec<Value> = body
+        .get("external_blend")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !blend_specs.is_empty() {
+        for spec in &blend_specs {
+            let Some(ds_id) = spec
+                .get("dataset_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let mut ext_filters = ExternalRecordFilters::from_json(spec);
+            if spec.get("exclude_quarantined").is_none() {
+                ext_filters.exclude_quarantined = true;
+            }
+            let max_rows = spec
+                .get("max_rows")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let ext_rows = match state
+                .store
+                .fetch_external_records_for_export(ds_id, &ext_filters, max_rows)
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, err),
+            };
+            for rec in &ext_rows {
+                if let Some((pos_row, neg_opt)) =
+                    external_record_to_export_rows(rec, need_negative_rows)
+                {
+                    rows.push(pos_row);
+                    external_blend_rows += 1;
+                    if let Some(neg_row) = neg_opt {
+                        negative_rows.push(neg_row);
+                    }
+                }
+            }
+        }
+    }
 
     let export_cfg = ExportConfig {
         reasoning_mode: reasoning_mode.clone(),
@@ -2681,6 +2784,11 @@ async fn handle_post_export(
         host_user: None,
         host_home: None,
         salt: env::var("REDACT_SALT").ok().filter(|s| !s.is_empty()),
+        exclude_infra_errors,
+        exclude_repetition_loops,
+        reasoning_fidelity_filter: reasoning_fidelity_filter.clone(),
+        decontam_lockbox_paths: decontam_lockbox_paths.clone(),
+        parquet_row_group_size,
     };
 
     let out_dir_clone = out_dir.clone();
@@ -2704,7 +2812,12 @@ async fn handle_post_export(
         }
     };
 
-    let report_val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    let mut report_val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    if external_blend_rows > 0 {
+        if let Some(obj) = report_val.as_object_mut() {
+            obj.insert("external_blend_rows".to_string(), json!(external_blend_rows));
+        }
+    }
     let options_val = json!({
         "dataset_format": dataset_format,
         "reasoning_mode": reasoning_mode,
@@ -2728,6 +2841,12 @@ async fn handle_post_export(
         "valid_ratio": valid_ratio,
         "test_ratio": test_ratio,
         "seed": seed,
+        "exclude_infra_errors": exclude_infra_errors,
+        "exclude_repetition_loops": exclude_repetition_loops,
+        "reasoning_fidelity_filter": reasoning_fidelity_filter,
+        "decontam_lockbox_paths": decontam_lockbox_paths,
+        "parquet_row_group_size": parquet_row_group_size,
+        "external_blend_rows": external_blend_rows,
     });
 
     let out_dir_str = out_dir.to_string_lossy().to_string();
@@ -3184,6 +3303,631 @@ async fn handle_delete_export_run(
     let qs = parse_query_map(raw_q.as_deref());
     let delete_files = parse_bool_str(first_q(&qs, "delete_files"), true);
     delete_export_run_inner(&state, run_id, delete_files).await
+}
+
+// ---------------------------------------------------------------------------
+// Strictly Isolated External Datasets REST API (`/api/external/*`)
+// ---------------------------------------------------------------------------
+
+fn parse_string_list_val(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn query_to_external_filters(qs: &HashMap<String, Vec<String>>) -> ExternalRecordFilters {
+    let mut tech_tags: Vec<String> = Vec::new();
+    if let Some(vals) = qs.get("tech_tags") {
+        for v in vals {
+            for part in v.split(',') {
+                let t = part.trim();
+                if !t.is_empty() {
+                    tech_tags.push(t.to_string());
+                }
+            }
+        }
+    }
+    ExternalRecordFilters {
+        subset: first_q(qs, "subset").map(str::to_string),
+        record_kind: first_q(qs, "record_kind").map(str::to_string),
+        domain: first_q(qs, "domain").map(str::to_string),
+        model: first_q(qs, "model").map(str::to_string),
+        tech_tag: first_q(qs, "tech_tag").map(str::to_string),
+        tech_tags,
+        privacy_status: first_q(qs, "privacy_status").map(str::to_string),
+        exclude_quarantined: parse_bool_str(first_q(qs, "exclude_quarantined"), false),
+        verified_only: parse_bool_str(first_q(qs, "verified_only"), false),
+        reasoning_fidelity: first_q(qs, "reasoning_fidelity").map(str::to_string),
+        exclude_loops: parse_bool_str(first_q(qs, "exclude_loops"), false),
+        only_loops: parse_bool_str(first_q(qs, "only_loops"), false),
+        exclude_infra_errors: parse_bool_str(first_q(qs, "exclude_infra_errors"), false),
+        only_infra_errors: parse_bool_str(first_q(qs, "only_infra_errors"), false),
+        group_id: first_q(qs, "group_id").map(str::to_string),
+        search: first_q(qs, "search")
+            .or_else(|| first_q(qs, "q"))
+            .map(str::to_string),
+        limit: first_q(qs, "limit").and_then(|s| s.parse::<i64>().ok()),
+        offset: first_q(qs, "offset").and_then(|s| s.parse::<i64>().ok()),
+    }
+}
+
+async fn handle_list_external_datasets(State(state): State<Arc<AppState>>) -> Response {
+    match state.store.list_external_datasets().await {
+        Ok(datasets) => json_resp(StatusCode::OK, json!({"datasets": datasets})),
+        Err(err) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+async fn handle_post_external_import(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let body = match parse_json_body(&headers, raw_body, state.max_post_body_bytes) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let source = body
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if source.is_empty() {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "missing required 'source' field (e.g. hf://owner/repo or local path)"}),
+        );
+    }
+
+    let display_name = body
+        .get("name")
+        .or_else(|| body.get("display_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let subsets = parse_string_list_val(body.get("subsets"));
+    let max_rows = body
+        .get("max_rows")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let scrub_pii = if let Some(no_scrub) = body.get("no_scrub") {
+        !parse_bool_val(Some(no_scrub), false)
+    } else {
+        parse_bool_val(body.get("scrub_pii"), true)
+    };
+    let dataset_id = body
+        .get("dataset_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let req = ImportRequest {
+        source: source.clone(),
+        display_name,
+        subsets,
+        max_rows,
+        scrub_pii,
+        dataset_id,
+    };
+
+    let job = state
+        .import_jobs
+        .start_import_job(state.store.clone(), state.http_client.clone(), req);
+
+    json_resp(
+        StatusCode::ACCEPTED,
+        json!({
+            "ok": true,
+            "job_id": job.job_id,
+            "status": job.status,
+            "source": job.source,
+            "job": job,
+        }),
+    )
+}
+
+async fn handle_list_external_imports(State(state): State<Arc<AppState>>) -> Response {
+    let jobs = state.import_jobs.list_jobs();
+    json_resp(StatusCode::OK, json!({"jobs": jobs}))
+}
+
+async fn handle_get_external_import_job(
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    match state.import_jobs.get_job(&job_id) {
+        Some(job) => json_resp(StatusCode::OK, serde_json::to_value(job).unwrap_or_else(|_| json!({}))),
+        None => json_resp(
+            StatusCode::NOT_FOUND,
+            json!({"error": format!("import job not found: {job_id}")}),
+        ),
+    }
+}
+
+async fn list_external_records_inner(
+    state: &AppState,
+    dataset_id: &str,
+    qs: &HashMap<String, Vec<String>>,
+) -> Response {
+    if dataset_id.trim().is_empty() {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "missing required 'dataset_id' query parameter"}),
+        );
+    }
+    let filters = query_to_external_filters(qs);
+    match state.store.list_external_records(dataset_id.trim(), &filters).await {
+        Ok(payload) => json_resp(StatusCode::OK, payload),
+        Err(err) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+async fn handle_list_external_records(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_q): RawQuery,
+) -> Response {
+    let qs = parse_query_map(raw_q.as_deref());
+    let dataset_id = first_q(&qs, "dataset_id").unwrap_or("");
+    list_external_records_inner(&state, dataset_id, &qs).await
+}
+
+async fn handle_list_external_records_by_path(
+    State(state): State<Arc<AppState>>,
+    AxumPath(dataset_id): AxumPath<String>,
+    RawQuery(raw_q): RawQuery,
+) -> Response {
+    let qs = parse_query_map(raw_q.as_deref());
+    list_external_records_inner(&state, &dataset_id, &qs).await
+}
+
+async fn handle_get_external_record(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_q): RawQuery,
+) -> Response {
+    let qs = parse_query_map(raw_q.as_deref());
+    let record_id = first_q(&qs, "id").unwrap_or("").trim();
+    if record_id.is_empty() {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "missing required 'id' query parameter"}),
+        );
+    }
+    match state.store.get_external_record(record_id).await {
+        Ok(Some(record)) => json_resp(StatusCode::OK, json!({"record": record})),
+        Ok(None) => json_resp(
+            StatusCode::NOT_FOUND,
+            json!({"error": format!("external record not found: {record_id}")}),
+        ),
+        Err(err) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+async fn delete_external_dataset_inner(state: &AppState, dataset_id: &str) -> Response {
+    let id = dataset_id.trim();
+    if id.is_empty() {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "missing required 'id' parameter"}),
+        );
+    }
+    match state.store.delete_external_dataset(id).await {
+        Ok(deleted) => json_resp(StatusCode::OK, json!({"ok": true, "deleted": deleted, "id": id})),
+        Err(err) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+async fn handle_delete_external_dataset(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_q): RawQuery,
+) -> Response {
+    let qs = parse_query_map(raw_q.as_deref());
+    let id = first_q(&qs, "id").unwrap_or("");
+    delete_external_dataset_inner(&state, id).await
+}
+
+async fn handle_delete_external_dataset_by_path(
+    State(state): State<Arc<AppState>>,
+    AxumPath(dataset_id): AxumPath<String>,
+) -> Response {
+    delete_external_dataset_inner(&state, &dataset_id).await
+}
+
+async fn handle_post_delete_external_dataset(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let body = match parse_json_body(&headers, raw_body, state.max_post_body_bytes) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let id = body
+        .get("id")
+        .or_else(|| body.get("dataset_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    delete_external_dataset_inner(&state, id).await
+}
+
+async fn handle_external_export_inner(
+    state: &AppState,
+    dataset_id_override: Option<String>,
+    body: Value,
+) -> Response {
+    let dataset_id = dataset_id_override
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            body.get("dataset_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    if dataset_id.is_empty() {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "missing required 'dataset_id'"}),
+        );
+    }
+
+    let filters_obj = body
+        .get("filters")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| body.clone());
+    let mut ext_filters = ExternalRecordFilters::from_json(&filters_obj);
+    // Default to excluding quarantined rows unless caller explicitly opts in
+    let explicit_quarantine = filters_obj
+        .get("exclude_quarantined")
+        .or_else(|| body.get("exclude_quarantined"));
+    if explicit_quarantine.is_none() {
+        ext_filters.exclude_quarantined = true;
+    }
+
+    let max_rows = body
+        .get("max_rows")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+
+    let raw_fmt = body
+        .get("dataset_format")
+        .and_then(Value::as_str)
+        .unwrap_or("sft");
+    let dataset_format = if SUPPORTED_DATASET_FORMATS.contains(&raw_fmt) {
+        raw_fmt.to_string()
+    } else {
+        "sft".to_string()
+    };
+    let raw_reasoning = body
+        .get("reasoning_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("field");
+    let reasoning_mode = if matches!(raw_reasoning, "drop" | "inline" | "field") {
+        raw_reasoning.to_string()
+    } else {
+        "field".to_string()
+    };
+    let raw_tm = body
+        .get("tool_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("native");
+    let tool_mode = if matches!(raw_tm, "native" | "unified") {
+        raw_tm.to_string()
+    } else {
+        "native".to_string()
+    };
+    let raw_ss = body
+        .get("split_strategy")
+        .and_then(Value::as_str)
+        .unwrap_or("deterministic_hash");
+    let split_strategy = if matches!(raw_ss, "repo_grouped" | "random" | "deterministic_hash") {
+        raw_ss.to_string()
+    } else {
+        "deterministic_hash".to_string()
+    };
+    let deduplicate_prefixes = parse_bool_val(body.get("deduplicate_prefixes"), true);
+    let deduplicate_near_duplicates =
+        parse_bool_val(body.get("deduplicate_near_duplicates"), false);
+    let split_long_sessions = parse_bool_val(body.get("split_long_sessions"), true);
+    let strip_harness_scaffolding = parse_bool_val(body.get("strip_harness_scaffolding"), false);
+    let raw_rhm = body
+        .get("reasoning_history_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("all");
+    let reasoning_history_mode = if matches!(raw_rhm, "all" | "last_turn_only") {
+        raw_rhm.to_string()
+    } else {
+        "all".to_string()
+    };
+    let raw_taf = body
+        .get("tool_args_format")
+        .and_then(Value::as_str)
+        .unwrap_or("json_string");
+    let tool_args_format = if matches!(raw_taf, "json_string" | "object") {
+        raw_taf.to_string()
+    } else {
+        "json_string".to_string()
+    };
+    let raw_spm = body
+        .get("system_prompt_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("portable");
+    let system_prompt_mode = if matches!(raw_spm, "portable" | "preserve") {
+        raw_spm.to_string()
+    } else {
+        "portable".to_string()
+    };
+    let emit_loss_mask = parse_bool_val(body.get("emit_loss_mask"), false);
+    let mask_errored_turns = parse_bool_val(body.get("mask_errored_turns"), true);
+    let drop_absent_inputs = parse_bool_val(body.get("drop_absent_inputs"), false);
+    let drop_last_user_placeholders =
+        parse_bool_val(body.get("drop_last_user_placeholders"), false);
+    let drop_flattened_tool_history =
+        parse_bool_val(body.get("drop_flattened_tool_history"), false);
+    let max_rows_per_session = body
+        .get("max_rows_per_session")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let write_parquet = body
+        .get("write_parquet")
+        .filter(|v| !v.is_null())
+        .map(|v| parse_bool_val(Some(v), false));
+    let student_context = body
+        .get("student_context")
+        .and_then(Value::as_u64)
+        .unwrap_or(32768) as usize;
+    let valid_ratio = body
+        .get("valid_ratio")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.05);
+    let test_ratio = body
+        .get("test_ratio")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let seed = body.get("seed").and_then(Value::as_u64).unwrap_or(42);
+    let system_prompt = body
+        .get("system_prompt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let exclude_infra_errors = parse_bool_val(body.get("exclude_infra_errors"), true);
+    let exclude_repetition_loops = parse_bool_val(
+        body.get("exclude_repetition_loops")
+            .or_else(|| body.get("exclude_loops")),
+        false,
+    );
+    let raw_rff = body
+        .get("reasoning_fidelity_filter")
+        .and_then(Value::as_str)
+        .unwrap_or("any");
+    let reasoning_fidelity_filter = if matches!(raw_rff, "any" | "full_cot_only") {
+        raw_rff.to_string()
+    } else {
+        "any".to_string()
+    };
+    let decontam_lockbox_paths = parse_string_list_val(body.get("decontam_lockbox_paths"));
+    let parquet_row_group_size = body
+        .get("parquet_row_group_size")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_PARQUET_ROW_GROUP_SIZE);
+    let trust_pre_scrubbed = parse_bool_val(body.get("trust_pre_scrubbed"), false);
+
+    let ts_slug = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let default_name = format!("ext-{dataset_id}-{dataset_format}-{ts_slug}");
+    let raw_name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_name);
+    let safe_name = SAFE_NAME_RE
+        .replace_all(raw_name, "-")
+        .trim_matches('-')
+        .to_string();
+    let safe_name = if safe_name.is_empty() {
+        default_name
+    } else {
+        safe_name
+    };
+    let out_dir = state.exports_dir.join(&safe_name);
+
+    // Fetch strictly from `external_records` (NEVER touches `sessions`).
+    let ext_records = match state
+        .store
+        .fetch_external_records_for_export(&dataset_id, &ext_filters, max_rows)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+
+    let need_negative_rows = matches!(
+        dataset_format.as_str(),
+        "preference" | "kto" | "nemo_rl_preference"
+    );
+    let mut rows: Vec<Value> = Vec::with_capacity(ext_records.len());
+    let mut negative_rows: Vec<Value> = Vec::new();
+    for rec in &ext_records {
+        if let Some((pos, neg_opt)) = external_record_to_export_rows(rec, need_negative_rows) {
+            rows.push(pos);
+            if let Some(neg) = neg_opt {
+                negative_rows.push(neg);
+            }
+        }
+    }
+
+    let export_cfg = ExportConfig {
+        reasoning_mode: reasoning_mode.clone(),
+        student_context,
+        valid_ratio,
+        seed,
+        system_prompt,
+        tool_mode: tool_mode.clone(),
+        split_strategy: split_strategy.clone(),
+        deduplicate_prefixes,
+        dataset_format: dataset_format.clone(),
+        test_ratio,
+        split_long_sessions,
+        trust_pre_scrubbed,
+        strip_harness_scaffolding,
+        write_parquet,
+        reasoning_history_mode: reasoning_history_mode.clone(),
+        tool_args_format: tool_args_format.clone(),
+        system_prompt_mode: system_prompt_mode.clone(),
+        emit_loss_mask,
+        mask_errored_turns,
+        drop_absent_inputs,
+        drop_last_user_placeholders,
+        drop_flattened_tool_history,
+        deduplicate_near_duplicates,
+        max_rows_per_session,
+        include_media: false,
+        media_root: None,
+        fast_preview: false,
+        host_user: None,
+        host_home: None,
+        salt: env::var("REDACT_SALT").ok().filter(|s| !s.is_empty()),
+        exclude_infra_errors,
+        exclude_repetition_loops,
+        reasoning_fidelity_filter: reasoning_fidelity_filter.clone(),
+        decontam_lockbox_paths: decontam_lockbox_paths.clone(),
+        parquet_row_group_size,
+    };
+
+    let out_dir_clone = out_dir.clone();
+    let report = match tokio::task::spawn_blocking(move || {
+        export_sft_dataset(&rows, &negative_rows, &out_dir_clone, &export_cfg)
+    })
+    .await
+    {
+        Ok(Ok(rep)) => rep,
+        Ok(Err(err)) => {
+            return json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": format!("external export failed: {err}")}),
+            );
+        }
+        Err(err) => {
+            return json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": format!("external export task panicked: {err}")}),
+            );
+        }
+    };
+
+    crate::worker::trim_process_heap();
+
+    let report_val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    let mut recorded_filters = serde_json::to_value(&ext_filters)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    recorded_filters.insert(
+        "external_dataset_id".to_string(),
+        Value::String(dataset_id.clone()),
+    );
+    recorded_filters.insert(
+        "corpus_origin".to_string(),
+        Value::String("external".to_string()),
+    );
+    if let Some(m) = max_rows {
+        recorded_filters.insert("max_rows".to_string(), json!(m));
+    }
+
+    let options_val = json!({
+        "corpus_origin": "external",
+        "external_dataset_id": dataset_id,
+        "dataset_format": dataset_format,
+        "reasoning_mode": reasoning_mode,
+        "reasoning_history_mode": reasoning_history_mode,
+        "tool_mode": tool_mode,
+        "tool_args_format": tool_args_format,
+        "system_prompt_mode": system_prompt_mode,
+        "emit_loss_mask": emit_loss_mask,
+        "mask_errored_turns": mask_errored_turns,
+        "drop_absent_inputs": drop_absent_inputs,
+        "drop_last_user_placeholders": drop_last_user_placeholders,
+        "drop_flattened_tool_history": drop_flattened_tool_history,
+        "deduplicate_near_duplicates": deduplicate_near_duplicates,
+        "max_rows_per_session": max_rows_per_session,
+        "split_strategy": split_strategy,
+        "deduplicate_prefixes": deduplicate_prefixes,
+        "split_long_sessions": split_long_sessions,
+        "strip_harness_scaffolding": strip_harness_scaffolding,
+        "write_parquet": report.parquet_exported,
+        "student_context": student_context,
+        "valid_ratio": valid_ratio,
+        "test_ratio": test_ratio,
+        "seed": seed,
+        "exclude_infra_errors": exclude_infra_errors,
+        "exclude_repetition_loops": exclude_repetition_loops,
+        "reasoning_fidelity_filter": reasoning_fidelity_filter,
+        "decontam_lockbox_paths": decontam_lockbox_paths,
+        "parquet_row_group_size": parquet_row_group_size,
+    });
+
+    let out_dir_str = out_dir.to_string_lossy().to_string();
+    let run_row = match state
+        .store
+        .record_export_run(
+            &safe_name,
+            &Value::Object(recorded_filters),
+            &options_val,
+            &report_val,
+            &out_dir_str,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    state.invalidate_export_disk_cache(Some(&out_dir_str));
+
+    json_resp(
+        StatusCode::OK,
+        json!({"ok": true, "export_run": run_row, "report": report_val}),
+    )
+}
+
+async fn handle_post_external_export(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let body = match parse_json_body(&headers, raw_body, state.max_post_body_bytes) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    handle_external_export_inner(&state, None, body).await
+}
+
+async fn handle_post_external_export_by_path(
+    State(state): State<Arc<AppState>>,
+    AxumPath(dataset_id): AxumPath<String>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let body = match parse_json_body(&headers, raw_body, state.max_post_body_bytes) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    handle_external_export_inner(&state, Some(dataset_id), body).await
 }
 
 // ---------------------------------------------------------------------------
@@ -4584,6 +5328,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. External dataset routes smoke tests (validation, job registry, 400/404/202)
+        let ext_imports = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/external/imports")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_imports.status(), StatusCode::OK);
+        let imp_bytes = to_bytes(ext_imports.into_body(), 1024 * 1024).await.unwrap();
+        let imp_json: Value = serde_json::from_slice(&imp_bytes).unwrap();
+        assert_eq!(imp_json["jobs"], json!([]));
+
+        let ext_job_404 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/external/import/nonexistent-job-id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_job_404.status(), StatusCode::NOT_FOUND);
+
+        let ext_imp_400 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/external/import")
+                    .body(Body::from(r#"{}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_imp_400.status(), StatusCode::BAD_REQUEST);
+
+        let ext_imp_202 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/external/import")
+                    .body(Body::from(r#"{"source":"/nonexistent/path.parquet"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_imp_202.status(), StatusCode::ACCEPTED);
+        let imp202_bytes = to_bytes(ext_imp_202.into_body(), 1024 * 1024).await.unwrap();
+        let imp202_json: Value = serde_json::from_slice(&imp202_bytes).unwrap();
+        assert_eq!(imp202_json["ok"], true);
+        let jid = imp202_json["job_id"].as_str().unwrap().to_string();
+
+        let ext_job_ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/external/import/{jid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_job_ok.status(), StatusCode::OK);
+
+        let ext_recs_400 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/external/records")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_recs_400.status(), StatusCode::BAD_REQUEST);
+
+        let ext_rec_400 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/external/record")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_rec_400.status(), StatusCode::BAD_REQUEST);
+
+        let ext_del_400 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/external/datasets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_del_400.status(), StatusCode::BAD_REQUEST);
+
+        let ext_exp_400 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/external/export")
+                    .body(Body::from(r#"{}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_exp_400.status(), StatusCode::BAD_REQUEST);
 
         let _ = fs::remove_dir_all(&tmp);
     }

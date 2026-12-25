@@ -3,14 +3,18 @@
 //!
 //! Faithful high-performance Rust port of `src/sft_pipeline.py`.
 
-use crate::curation::detect_user_corrections;
+use crate::curation::{
+    classify_infra_error, detect_reasoning_fidelity, detect_text_repetition_loop,
+    detect_text_repetition_loop_for_reasoning, detect_user_corrections, split_inline_think,
+};
+use crate::exporters::decontam::{NgramDecontaminator, DEFAULT_DECONTAM_NGRAM};
 use crate::exporters::nemo::{
     build_atif_v1_7_record, build_nemo_energon_record, build_polar_trace_records,
     extract_nemo_gym_pivot_records, extract_nemo_gym_turn_sim_records,
     extract_nemo_rl_preference_records, extract_tool_eval_samples, pack_records_for_megatron_sft,
     write_nemo_config_sidecars,
 };
-use crate::exporters::parquet::write_records_to_parquet;
+use crate::exporters::parquet::{write_records_to_parquet, DEFAULT_PARQUET_ROW_GROUP_SIZE};
 use crate::parsers::to_py_json_string;
 use crate::privacy::{verify_zero_leaks, SessionPrivacyFirewall};
 
@@ -194,6 +198,12 @@ fn default_tool_args_format() -> String {
 fn default_system_prompt_mode() -> String {
     "portable".to_string()
 }
+fn default_reasoning_fidelity_filter() -> String {
+    "any".to_string()
+}
+fn default_parquet_row_group_size() -> usize {
+    DEFAULT_PARQUET_ROW_GROUP_SIZE
+}
 
 /// Complete export configuration matching Python `export_sft_dataset()` and HTTP API payloads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +252,16 @@ pub struct ExportConfig {
     pub host_user: Option<String>,
     pub host_home: Option<String>,
     pub salt: Option<String>,
+    #[serde(default = "default_true")]
+    pub exclude_infra_errors: bool,
+    #[serde(default)]
+    pub exclude_repetition_loops: bool,
+    #[serde(default = "default_reasoning_fidelity_filter")]
+    pub reasoning_fidelity_filter: String,
+    #[serde(default)]
+    pub decontam_lockbox_paths: Vec<String>,
+    #[serde(default = "default_parquet_row_group_size")]
+    pub parquet_row_group_size: usize,
 }
 
 impl Default for ExportConfig {
@@ -277,6 +297,11 @@ impl Default for ExportConfig {
             host_user: None,
             host_home: None,
             salt: None,
+            exclude_infra_errors: true,
+            exclude_repetition_loops: false,
+            reasoning_fidelity_filter: default_reasoning_fidelity_filter(),
+            decontam_lockbox_paths: Vec::new(),
+            parquet_row_group_size: default_parquet_row_group_size(),
         }
     }
 }
@@ -349,6 +374,7 @@ pub struct ExportReport {
     pub holdout_leak_check: HoldoutLeakCheck,
     pub deduplicate_prefixes: bool,
     pub prefix_duplicates_dropped: usize,
+    pub decontaminated_dropped: usize,
     pub split_long_sessions: bool,
     pub strip_harness_scaffolding: bool,
     pub parquet_exported: bool,
@@ -2315,6 +2341,92 @@ pub fn prepare_portable_record(
     if let Some(ref mut firewall) = fw {
         firewall.scrub_messages_in_place(&mut messages);
     }
+
+    // Assess repetition-loop and reasoning-fidelity metadata BEFORE `apply_reasoning_mode`
+    // strips or rewrites `<think>` / `reasoning_content` blocks.
+    let pre_model_str = session_row
+        .get("primary_model")
+        .and_then(|v| v.as_str())
+        .or_else(|| session_row.get("model").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+
+    let mut has_repetition_loop = session_row
+        .get("has_repetition_loop")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || session_row
+            .get("judge")
+            .and_then(|j| j.get("signals"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some("repetition_loop")))
+        || session_row
+            .get("signals")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some("repetition_loop")));
+
+    let pre_set_fidelity = session_row
+        .get("reasoning_fidelity")
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "full_cot" | "summarized" | "none"));
+
+    let mut saw_full_cot = false;
+    let mut saw_summarized = false;
+    for m in &messages {
+        if m.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let content_s = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let rc_s = m
+            .get("reasoning_content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !has_repetition_loop
+            && (detect_text_repetition_loop(content_s).detected
+                || detect_text_repetition_loop_for_reasoning(rc_s).detected)
+        {
+            has_repetition_loop = true;
+        }
+        if pre_set_fidelity.is_none() {
+            if !rc_s.trim().is_empty() {
+                match detect_reasoning_fidelity(pre_model_str, rc_s) {
+                    "summarized" => saw_summarized = true,
+                    "full_cot" => saw_full_cot = true,
+                    _ => {}
+                }
+            }
+            if let (Some(inline_r), _) = split_inline_think(content_s) {
+                match detect_reasoning_fidelity(pre_model_str, &inline_r) {
+                    "summarized" => saw_summarized = true,
+                    "full_cot" => saw_full_cot = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let reasoning_fidelity: &'static str = if let Some(preset) = pre_set_fidelity {
+        match preset {
+            "full_cot" => "full_cot",
+            "summarized" => "summarized",
+            _ => "none",
+        }
+    } else if saw_summarized {
+        "summarized"
+    } else if saw_full_cot {
+        "full_cot"
+    } else {
+        "none"
+    };
+
+    if config.exclude_repetition_loops && has_repetition_loop {
+        inc_stat(&mut stats, "repetition_loops_dropped", 1);
+        return (None, vec!["repetition_loop".to_string()]);
+    }
+    if config.reasoning_fidelity_filter == "full_cot_only" && reasoning_fidelity != "full_cot" {
+        inc_stat(&mut stats, "reasoning_fidelity_filtered", 1);
+        return (None, vec![format!("reasoning_fidelity:{reasoning_fidelity}")]);
+    }
+
     messages = apply_reasoning_mode(
         &messages,
         &config.reasoning_mode,
@@ -2538,6 +2650,8 @@ pub fn prepare_portable_record(
             "tool_error_count": tool_error_count,
             "tool_outcomes": Value::Object(outcomes_val),
             "has_verification": session_row.get("has_verification").and_then(|v| v.as_bool()).unwrap_or(false),
+            "reasoning_fidelity": reasoning_fidelity,
+            "has_repetition_loop": has_repetition_loop,
             "hygiene_flags": hygiene_issues,
             "total_tool_tokens": total_tool_tokens,
             "token_estimate": {
@@ -4175,10 +4289,84 @@ pub fn build_grpo_record(
         .unwrap_or("agent")
         .to_string();
 
+    // Group ID: preserve explicit group_id or derive deterministically from normalized prompt
+    let norm_prompt = WS_COLLAPSE_RE
+        .replace_all(&prompt_str.to_lowercase(), " ")
+        .trim()
+        .to_string();
+    let group_id = session_row
+        .get("group_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("grp_{}", &sha256_hex(&norm_prompt)[..12]));
+
+    // 3-valued RLVR/GRPO reward: -0.5 (loop/error), 0.0 (fail), 1.0 (pass)
+    let reward: f64 = if let Some(explicit_r) = session_row.get("reward").and_then(|v| v.as_f64()) {
+        explicit_r
+    } else {
+        let has_loop = session_row
+            .get("has_repetition_loop")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || meta
+                .get("has_repetition_loop")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let outcome = meta
+            .get("labels")
+            .and_then(|l| l.get("outcome"))
+            .and_then(|v| v.as_str())
+            .or_else(|| session_row.get("outcome").and_then(|v| v.as_str()))
+            .unwrap_or("unknown");
+        let q_score = meta
+            .get("labels")
+            .and_then(|l| l.get("quality_score"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(3);
+        let has_verif = meta
+            .get("has_verification")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || session_row
+                .get("verified")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let tool_errs = meta
+            .get("tool_error_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let tool_ok = meta
+            .get("tool_success_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        if has_loop
+            || outcome == "error"
+            || (q_score <= 1 && !has_verif)
+            || (tool_errs > tool_ok && !matches!(outcome, "success" | "completed"))
+        {
+            -0.5
+        } else if has_verif || (matches!(outcome, "success" | "completed") && q_score >= 3) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+
+    let explicit_advantage = session_row.get("advantage").and_then(|v| v.as_f64());
+    let advantage = explicit_advantage.unwrap_or(0.0);
+    if explicit_advantage.is_some() {
+        meta.insert("advantage_source".to_string(), Value::String("explicit".to_string()));
+    }
+
     let out = json!({
+        "group_id": group_id,
         "system": sys_str,
         "prompt": prompt_str,
         "answer": answer_str,
+        "reward": reward,
+        "advantage": advantage,
         "type": task_type,
         "datasource": format!("agent_trace_collector/{agent}"),
         "tools": sft_rec.get("tools").cloned().unwrap_or_else(|| json!([])),
@@ -4194,6 +4382,59 @@ pub fn build_grpo_record(
         }
     }
     (Some(out), Vec::new())
+}
+
+/// Computes within-group standardized GRPO advantages `advantage_i = (r_i - mean) / std`
+/// across all records sharing the same `group_id`. Groups of size 1 or zero variance
+/// receive `0.0`. Records with an explicit `metadata.advantage_source == "explicit"`
+/// preserve their provided advantage.
+pub fn compute_grpo_group_advantages(records: &mut [Value]) {
+    let mut by_group: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        if let Some(gid) = rec
+            .get("group_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            by_group.entry(gid.to_string()).or_default().push(idx);
+        }
+    }
+    for indices in by_group.values() {
+        if indices.len() <= 1 {
+            continue;
+        }
+        let rewards: Vec<f64> = indices
+            .iter()
+            .map(|&i| {
+                records[i]
+                    .get("reward")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let n = rewards.len() as f64;
+        let mean = rewards.iter().sum::<f64>() / n;
+        let var = rewards.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / n;
+        let std = var.sqrt();
+        for (&idx, &r) in indices.iter().zip(rewards.iter()) {
+            let is_explicit = records[idx]
+                .get("metadata")
+                .and_then(|m| m.get("advantage_source"))
+                .and_then(|v| v.as_str())
+                == Some("explicit");
+            if is_explicit {
+                continue;
+            }
+            let adv = if std > 1e-9 {
+                (((r - mean) / std) * 10_000.0).round() / 10_000.0
+            } else {
+                0.0
+            };
+            if let Some(obj) = records[idx].as_object_mut() {
+                obj.insert("advantage".to_string(), json!(adv));
+            }
+        }
+    }
 }
 
 pub fn build_online_rl_record(
@@ -4341,6 +4582,25 @@ pub fn extract_preference_pairs(
             if !step_failed {
                 continue;
             }
+            if config.exclude_infra_errors {
+                let row_reason = row.get("rejected_reason").and_then(|v| v.as_str());
+                let is_infra = row
+                    .get("is_infra_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || tcs.iter().any(|tc| {
+                        let cid = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let out_s = tool_content_by_id
+                            .get(cid)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        classify_infra_error(out_s, row_reason).is_some()
+                    });
+                if is_infra {
+                    inc_stat(&mut stats, "preference_infra_errors_skipped", 1);
+                    continue;
+                }
+            }
 
             let mut good_msg: Option<&Value> = None;
             let search_end = (pos + 5).min(assistant_indices.len());
@@ -4481,6 +4741,17 @@ pub fn extract_preference_pairs(
         }
 
         // 1b. user_correction
+        if config.exclude_infra_errors
+            && (row
+                .get("is_infra_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || classify_infra_error("", row.get("rejected_reason").and_then(|v| v.as_str()))
+                    .is_some())
+        {
+            inc_stat(&mut stats, "preference_infra_errors_skipped", 1);
+            continue;
+        }
         let mut corr_turns: Vec<Value> = row
             .get("judge")
             .and_then(|j| j.get("_signals_detail"))
@@ -4620,6 +4891,20 @@ pub fn extract_preference_pairs(
         neg_cfg.tool_args_format = "json_string".to_string();
 
         for neg_row in negative_rows {
+            if config.exclude_infra_errors
+                && (neg_row
+                    .get("is_infra_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || classify_infra_error(
+                        "",
+                        neg_row.get("rejected_reason").and_then(|v| v.as_str()),
+                    )
+                    .is_some())
+            {
+                inc_stat(&mut stats, "preference_infra_errors_skipped", 1);
+                continue;
+            }
             let neg_score = neg_row
                 .get("effective_score")
                 .and_then(|v| v.as_i64())
@@ -4636,6 +4921,20 @@ pub fn extract_preference_pairs(
                 .and_then(|v| v.as_array())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            if config.exclude_infra_errors {
+                let neg_has_infra_tool_err = n_msgs.iter().any(|m| {
+                    m.get("role").and_then(|v| v.as_str()) == Some("tool")
+                        && classify_infra_error(
+                            m.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                            None,
+                        )
+                        .is_some()
+                });
+                if neg_has_infra_tool_err {
+                    inc_stat(&mut stats, "preference_infra_errors_skipped", 1);
+                    continue;
+                }
+            }
             let n_prompt = extract_primary_user_prompt(n_msgs, 12000);
             let norm_key = take_chars(
                 WS_COLLAPSE_RE.replace_all(&n_prompt.to_lowercase(), " ").trim(),
@@ -6411,6 +6710,12 @@ pub fn export_sft_dataset(
     if !matches!(cfg.system_prompt_mode.as_str(), "portable" | "preserve") {
         cfg.system_prompt_mode = "portable".to_string();
     }
+    if !matches!(cfg.reasoning_fidelity_filter.as_str(), "any" | "full_cot_only") {
+        cfg.reasoning_fidelity_filter = "any".to_string();
+    }
+    if cfg.parquet_row_group_size == 0 {
+        cfg.parquet_row_group_size = DEFAULT_PARQUET_ROW_GROUP_SIZE;
+    }
     let effective_write_parquet = match cfg.write_parquet {
         Some(v) => v,
         None => cfg.dataset_format == "verl",
@@ -6573,7 +6878,7 @@ pub fn export_sft_dataset(
             rejected.extend(pref_rej);
         }
         "grpo" => {
-            let mut seen_prompts: HashSet<String> = HashSet::new();
+            let mut seen_keys: HashSet<String> = HashSet::new();
             for (rec, row) in &sft_with_rows {
                 let (g_opt, g_errs) =
                     build_grpo_record(rec, row, true, host_user.as_deref());
@@ -6590,7 +6895,21 @@ pub fn export_sft_dataset(
                     .unwrap_or("")
                     .to_lowercase();
                 let pkey = take_chars(WS_COLLAPSE_RE.replace_all(&p_low, " ").trim(), 260);
-                if !seen_prompts.insert(pkey) {
+                // When explicit rollout group metadata (`group_id` or `reward`) is supplied,
+                // preserve distinct rollouts within the same prompt group for GRPO advantage normalization.
+                let has_explicit_rollout = row
+                    .get("group_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || row.get("reward").and_then(|v| v.as_f64()).is_some();
+                let dedup_key = if has_explicit_rollout {
+                    let ans = g_rec.get("answer").and_then(|v| v.as_str()).unwrap_or("");
+                    let gid = g_rec.get("group_id").and_then(|v| v.as_str()).unwrap_or("");
+                    format!("{gid}|{}|{}", pkey, sha256_hex(ans))
+                } else {
+                    pkey
+                };
+                if !seen_keys.insert(dedup_key) {
                     *stats
                         .entry("duplicate_prompts_dropped".to_string())
                         .or_insert(0) += 1;
@@ -6598,6 +6917,7 @@ pub fn export_sft_dataset(
                 }
                 prepared.push(g_rec);
             }
+            compute_grpo_group_advantages(&mut prepared);
         }
         "online_rl" => {
             let mut seen_prompts: HashSet<String> = HashSet::new();
@@ -6723,6 +7043,7 @@ pub fn export_sft_dataset(
                 Some(&mut stats),
                 true,
                 host_user.as_deref(),
+                cfg.exclude_infra_errors,
             );
             prepared = nrp_rows;
             rejected.extend(nrp_rej);
@@ -6878,6 +7199,45 @@ pub fn export_sft_dataset(
     prepared = verified_prepared;
     row_by_conv.clear();
 
+    // Optional 13-gram benchmark decontamination gate
+    let mut decontaminated_dropped: usize = 0;
+    if !cfg.decontam_lockbox_paths.is_empty() && !prepared.is_empty() {
+        let mut decontam = NgramDecontaminator::new(DEFAULT_DECONTAM_NGRAM);
+        for lockbox in &cfg.decontam_lockbox_paths {
+            let trimmed = lockbox.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            decontam
+                .load_jsonl_or_txt_file(Path::new(trimmed))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
+        if !decontam.is_empty() {
+            let mut clean_prepared: Vec<Value> = Vec::with_capacity(prepared.len());
+            for rec in prepared {
+                if decontam.is_record_contaminated(&rec) {
+                    decontaminated_dropped += 1;
+                    let cid = rec_meta(&rec)
+                        .and_then(|m| m.get("conversation_id"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    rejected.push(json!({
+                        "id": cid,
+                        "errors": ["benchmark_contaminated_13gram"],
+                    }));
+                } else {
+                    clean_prepared.push(rec);
+                }
+            }
+            if decontaminated_dropped > 0 {
+                *stats
+                    .entry("decontaminated_dropped".to_string())
+                    .or_insert(0) += decontaminated_dropped;
+            }
+            prepared = clean_prepared;
+        }
+    }
+
     if cfg.max_rows_per_session > 0 && !prepared.is_empty() {
         prepared = cap_rows_per_session(prepared, cfg.max_rows_per_session, Some(&mut stats));
     }
@@ -6980,11 +7340,12 @@ pub fn export_sft_dataset(
                 ("split".to_string(), split.to_string()),
             ]
         };
+        let rg_size = cfg.parquet_row_group_size.max(1);
         if !train_records.is_empty() {
             write_records_to_parquet(
                 &train_records,
                 &train_parquet_path,
-                512,
+                rg_size,
                 "gzip",
                 Some(&make_kv("train")),
             )?;
@@ -6994,7 +7355,7 @@ pub fn export_sft_dataset(
             write_records_to_parquet(
                 &valid_records,
                 &valid_parquet_path,
-                512,
+                rg_size,
                 "gzip",
                 Some(&make_kv("valid")),
             )?;
@@ -7004,7 +7365,7 @@ pub fn export_sft_dataset(
             write_records_to_parquet(
                 &test_records,
                 &test_parquet_path,
-                512,
+                rg_size,
                 "gzip",
                 Some(&make_kv("test")),
             )?;
@@ -7193,6 +7554,7 @@ pub fn export_sft_dataset(
         holdout_leak_check,
         deduplicate_prefixes: cfg.deduplicate_prefixes,
         prefix_duplicates_dropped: dedup_dropped,
+        decontaminated_dropped,
         split_long_sessions: cfg.split_long_sessions,
         strip_harness_scaffolding: cfg.strip_harness_scaffolding,
         parquet_exported: parquet_written,
