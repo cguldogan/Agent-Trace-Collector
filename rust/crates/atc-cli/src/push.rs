@@ -10,8 +10,8 @@
 
 use crate::worker::{
     default_trace_roots, discover_file_agent_entries, get_sqlite_signature, parse_config_from_env,
-    parse_file_agent_path, parse_sqlite_agent_db, resolve_home_dir, ALL_AGENTS, FILE_AGENTS,
-    SQLITE_AGENTS,
+    parse_file_agent_path, parse_sqlite_agent_db, resolve_agent_roots, resolve_home_dir,
+    ALL_AGENTS, FILE_AGENTS, SQLITE_AGENTS,
 };
 use atc_core::parsers::opencode::SqliteIncrementalFilter;
 use atc_core::parsers::NormalizedSession;
@@ -91,9 +91,13 @@ pub struct PushArgs {
     #[arg(long)]
     pub kilo_dir: Option<PathBuf>,
 
-    /// Override Antigravity brain directory
+    /// Override Antigravity CLI brain directory
     #[arg(long)]
     pub antigravity_dir: Option<PathBuf>,
+
+    /// Override Antigravity Desktop brain directory
+    #[arg(long)]
+    pub antigravity_desktop_dir: Option<PathBuf>,
 
     /// Override OMP directory
     #[arg(long)]
@@ -425,16 +429,36 @@ pub async fn run_push_with_stats(args: PushArgs) -> Result<PushStats, String> {
         let Some(root_dir) = roots.get(agent_name) else {
             continue;
         };
-        if !root_dir.is_dir() {
+        let mut agent_roots = resolve_agent_roots(agent_name, root_dir);
+        if agent_name == "antigravity" {
+            if let Some(ref d) = args.antigravity_desktop_dir {
+                if !agent_roots.contains(d) {
+                    agent_roots.push(d.clone());
+                }
+            }
+        }
+        let mut entries: Vec<(String, i64, i64)> = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        for rdir in agent_roots {
+            if !rdir.is_dir() {
+                continue;
+            }
+            let root_clone = rdir.clone();
+            let ag_owned = agent_name.to_string();
+            let part = tokio::task::spawn_blocking(move || {
+                discover_file_agent_entries(&ag_owned, &root_clone)
+            })
+            .await
+            .map_err(|e| format!("discovery error for {agent_name}: {e}"))?;
+            for item in part {
+                if seen_paths.insert(item.0.clone()) {
+                    entries.push(item);
+                }
+            }
+        }
+        if entries.is_empty() {
             continue;
         }
-
-        let root_clone = root_dir.clone();
-        let ag_owned = agent_name.to_string();
-        let entries =
-            tokio::task::spawn_blocking(move || discover_file_agent_entries(&ag_owned, &root_clone))
-                .await
-                .map_err(|e| format!("discovery error for {agent_name}: {e}"))?;
 
         for (path, mtime_ns, size_b) in entries {
             let sig = [mtime_ns, size_b];
@@ -750,6 +774,7 @@ mod tests {
             opencode_dir: None,
             kilo_dir: None,
             antigravity_dir: None,
+            antigravity_desktop_dir: None,
             omp_dir: None,
             copilot_dir: None,
         };

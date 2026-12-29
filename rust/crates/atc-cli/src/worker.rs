@@ -140,6 +140,41 @@ pub fn default_trace_roots() -> HashMap<String, PathBuf> {
     roots
 }
 
+/// Resolve all root directories for a file-based agent (supporting PATH-style multi-root lists
+/// and automatically including Antigravity Desktop `~/.gemini/antigravity/brain` alongside CLI).
+pub fn resolve_agent_roots(agent: &str, primary: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_spec = |spec: &std::ffi::OsStr| {
+        for p in env::split_paths(spec) {
+            if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+    };
+
+    push_spec(primary.as_os_str());
+
+    if agent == "antigravity" {
+        if let Ok(raw) = env::var("ANTIGRAVITY_DESKTOP_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                push_spec(std::ffi::OsStr::new(trimmed));
+            }
+        } else {
+            let desktop_default = resolve_home_dir()
+                .join(".gemini")
+                .join("antigravity")
+                .join("brain");
+            if desktop_default.is_dir() && seen.insert(desktop_default.clone()) {
+                out.push(desktop_default);
+            }
+        }
+    }
+
+    out
+}
+
 /// Build [`ParseConfig`] from process environment matching `src/parsers/__init__.py`.
 pub fn parse_config_from_env() -> ParseConfig {
     let home = resolve_home_dir();
@@ -519,10 +554,14 @@ pub async fn run_scan_cycle(
 
     // 1. File-based agents (claude-code, codex, omp, antigravity, copilot-cli)
     for &agent_name in FILE_AGENTS {
-        let Some(root_dir) = roots.get(agent_name) else {
+        let Some(primary_root) = roots.get(agent_name) else {
             continue;
         };
-        if !root_dir.is_dir() {
+        let agent_roots: Vec<PathBuf> = resolve_agent_roots(agent_name, primary_root)
+            .into_iter()
+            .filter(|r| r.is_dir())
+            .collect();
+        if agent_roots.is_empty() {
             continue;
         }
 
@@ -542,36 +581,66 @@ pub async fn run_scan_cycle(
             .await
             .map_err(|e| format!("load_source_signatures({agent_name}) failed: {e}"))?;
 
-        let root_clone = root_dir.clone();
-        let ag_owned = agent_name.to_string();
-        let discovered_entries =
-            tokio::task::spawn_blocking(move || discover_file_agent_entries(&ag_owned, &root_clone))
-                .await
-                .map_err(|e| format!("discovery join error for {agent_name}: {e}"))?;
+        let mut discovered_entries: Vec<(String, i64, i64)> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut safe_seen_keys: HashSet<String> = HashSet::new();
+        let mut any_root_tombstone_safe = false;
 
-        let seen_keys: HashSet<String> = discovered_entries
-            .iter()
-            .map(|(p, _, _)| p.clone())
-            .collect();
+        for root_dir in &agent_roots {
+            let root_clone = root_dir.clone();
+            let ag_owned = agent_name.to_string();
+            let root_entries = tokio::task::spawn_blocking(move || {
+                discover_file_agent_entries(&ag_owned, &root_clone)
+            })
+            .await
+            .map_err(|e| format!("discovery join error for {agent_name}: {e}"))?;
+
+            let root_prefix = format!("{}/", root_dir.to_string_lossy().trim_end_matches('/'));
+            let root_active_known: Vec<&String> = known_sigs
+                .iter()
+                .filter(|(k, v)| v.status == "active" && k.starts_with(&root_prefix))
+                .map(|(k, _)| k)
+                .collect();
+
+            if should_tombstone_missing(root_entries.len(), root_active_known.len()) {
+                any_root_tombstone_safe = true;
+            } else {
+                warn!(
+                    "{agent_name}: mount {} returned 0 files while {} active sources exist; skipping tombstone sweep for this mount",
+                    root_dir.display(),
+                    root_active_known.len()
+                );
+                for k in root_active_known {
+                    safe_seen_keys.insert(k.clone());
+                }
+            }
+
+            for (path, mtime_ns, size_b) in root_entries {
+                if seen_keys.insert(path.clone()) {
+                    safe_seen_keys.insert(path.clone());
+                    discovered_entries.push((path, mtime_ns, size_b));
+                }
+            }
+        }
+
         let active_known = known_sigs
             .values()
             .filter(|v| v.status == "active")
             .count();
 
-        if should_tombstone_missing(seen_keys.len(), active_known) {
+        if any_root_tombstone_safe && should_tombstone_missing(safe_seen_keys.len(), active_known) {
             if !dry_run {
                 match store
-                    .mark_missing_sources_deleted(agent_name, &seen_keys)
+                    .mark_missing_sources_deleted(agent_name, &safe_seen_keys)
                     .await
                 {
                     Ok(rescued) => total_files_rescued += rescued,
                     Err(e) => warn!("{agent_name}: mark_missing_sources_deleted failed: {e}"),
                 }
             }
-        } else {
+        } else if !any_root_tombstone_safe {
             warn!(
-                "{agent_name}: mount {} returned 0 files while {active_known} active sources exist; skipping tombstone sweep",
-                root_dir.display()
+                "{agent_name}: all configured mounts returned 0 files while {active_known} active sources exist; skipping tombstone sweep"
             );
         }
 
@@ -2935,6 +3004,12 @@ mod tests {
             .unwrap();
         let (_, _, sz) = get_sqlite_signature(&tmp.join("oc"), "opencode.db").expect("sig");
         assert_eq!(sz, 150);
+
+        // Multi-root splitting deduplicates and preserves order
+        let multi = env::join_paths([tmp.join("agy"), tmp.join("agy_desktop"), tmp.join("agy")])
+            .expect("join_paths");
+        let resolved = resolve_agent_roots("claude-code", Path::new(&multi));
+        assert_eq!(resolved, vec![tmp.join("agy"), tmp.join("agy_desktop")]);
 
         let _ = fs::remove_dir_all(&tmp);
     }

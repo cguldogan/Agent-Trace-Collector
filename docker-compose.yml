@@ -68,6 +68,7 @@ services:
       OPENCODE_DIR: /traces/opencode
       OMP_DIR: /traces/omp
       ANTIGRAVITY_DIR: /traces/antigravity
+      ANTIGRAVITY_DESKTOP_DIR: /traces/antigravity-desktop
       COPILOT_DIR: /traces/copilot
       KILO_DIR: /traces/kilo
       CORPUS_RESULTS_FILE: /traces/corpus_meta/corpus-results.jsonl
@@ -78,6 +79,7 @@ services:
       - ${HOME}/.local/share/opencode:/traces/opencode:ro
       - ${HOME}/.omp:/traces/omp:ro
       - ${HOME}/.gemini/antigravity-cli/brain:/traces/antigravity:ro
+      - ${HOME}/.gemini/antigravity/brain:/traces/antigravity-desktop:ro
       - ${HOME}/.copilot:/traces/copilot:ro
       - ${XDG_DATA_HOME:-${HOME}/.local/share}/kilo:/traces/kilo:ro
       - ${CORPUS_RESULTS_DIR:-./exports}:/traces/corpus_meta:ro

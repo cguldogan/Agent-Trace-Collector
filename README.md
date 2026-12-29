@@ -34,7 +34,7 @@ If you are an AI coding agent asked to install or start **Agent Trace Collector*
 2. **Pre-Create User-Owned Host Trace Directories (Critical on Linux):**
    - Run as the normal user **before** `docker compose up` so `dockerd` never creates `root`-owned folders in `$HOME`:
      ```bash
-     mkdir -p ~/.claude/projects ~/.codex ~/.local/share/opencode ~/.local/share/kilo ~/.omp ~/.gemini/antigravity-cli/brain ~/.copilot
+     mkdir -p ~/.claude/projects ~/.codex ~/.local/share/opencode ~/.local/share/kilo ~/.omp ~/.gemini/antigravity-cli/brain ~/.gemini/antigravity/brain ~/.copilot
      ```
 3. **Clone & Bootstrap `.env` Non-Interactively (Secrets + Auto-Detect Local LLM vs Heuristic Mode):**
    ```bash
@@ -103,7 +103,7 @@ git clone https://github.com/cguldogan/Agent-Trace-Collector.git
 cd Agent-Trace-Collector
 
 # 1. Pre-create user-owned trace dirs & generate .env with random INGEST_TOKEN / salt
-mkdir -p ~/.claude/projects ~/.codex ~/.local/share/opencode ~/.local/share/kilo ~/.omp ~/.gemini/antigravity-cli/brain ~/.copilot
+mkdir -p ~/.claude/projects ~/.codex ~/.local/share/opencode ~/.local/share/kilo ~/.omp ~/.gemini/antigravity-cli/brain ~/.gemini/antigravity/brain ~/.copilot
 cp -n .env.example .env
 python3 -c '
 import pathlib, secrets

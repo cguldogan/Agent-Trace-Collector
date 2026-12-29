@@ -1,8 +1,20 @@
 {
-  "version": "2.1.2",
-  "released_at": "2026-12-25",
+  "version": "2.2.0",
+  "released_at": "2026-12-29",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "2.2.0",
+      "date": "2026-12-29",
+      "title": "Antigravity Desktop (`~/.gemini/antigravity/brain`) Support & Per-Mount Empty-Mount Guard",
+      "highlights": [
+        {
+          "tag": "Ingest",
+          "title": "Collect Both Antigravity CLI & Antigravity Desktop Transcripts Automatically",
+          "desc": "Mounts `~/.gemini/antigravity/brain` alongside `~/.gemini/antigravity-cli/brain` via `ANTIGRAVITY_DESKTOP_DIR` (and supports multi-root paths in `atc worker` and `atc push`), with per-mount VirtioFS empty-mount guards so a transient glitch on one mount can never falsely tombstone sessions on another."
+        }
+      ]
+    },
     {
       "version": "2.1.2",
       "date": "2026-12-25",
