@@ -1,10 +1,12 @@
-//! Oh-My-Pi / Pi (`~/.omp/agent/sessions/**/*.jsonl`) session parser.
+//! Oh-My-Pi (`~/.omp/agent/sessions/**/*.jsonl`), Pi (`~/.pi/agent/sessions/**/*.jsonl`),
+//! and OpenClaw (`~/.openclaw/agents/<agent>/sessions/*.jsonl`) DAG/tree JSONL parser.
 //!
-//! Faithful Rust port of `src/parsers/omp.py`.
+//! Faithful Rust port of `src/parsers/omp.py`, parameterized via `parse_pi_tree_file`
+//! to support OMP, Pi, and OpenClaw seamlessly.
 
 use crate::parsers::{
-    finalize_session, to_py_json_string, FinalizeInput, NormalizedSession, OrderedCounter,
-    ParseConfig,
+    finalize_session, parse_iso_ts, to_py_json_string, FinalizeInput, NormalizedSession,
+    OrderedCounter, ParseConfig,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -18,10 +20,26 @@ fn extract_omp_text(content: Option<&Value>) -> String {
         Some(Value::Array(arr)) => {
             let mut parts: Vec<String> = Vec::new();
             for b in arr {
-                if let Some(bo) = b.as_object() {
-                    if bo.get("type").and_then(|v| v.as_str()) == Some("text") {
+                if let Some(s) = b.as_str() {
+                    if !s.is_empty() {
+                        parts.push(s.to_string());
+                    }
+                } else if let Some(bo) = b.as_object() {
+                    let bt = bo.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if bt == "text" {
                         if let Some(t) = bo.get("text").and_then(|v| v.as_str()) {
                             parts.push(t.to_string());
+                        }
+                    } else if bt == "image" {
+                        let mime = bo
+                            .get("mimeType")
+                            .or_else(|| bo.get("mime"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if mime.is_empty() {
+                            parts.push("[IMAGE]".to_string());
+                        } else {
+                            parts.push(format!("[IMAGE: {mime}]"));
                         }
                     }
                 }
@@ -53,7 +71,24 @@ fn val_to_str(v: Option<&Value>) -> String {
     }
 }
 
-pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession> {
+fn update_ts_bounds(
+    ts_val: Option<&Value>,
+    min_ts: &mut Option<String>,
+    max_ts: &mut Option<String>,
+) {
+    let Some(iso) = parse_iso_ts(ts_val) else {
+        return;
+    };
+    if min_ts.as_deref().is_none_or(|m| iso.as_str() < m) {
+        *min_ts = Some(iso.clone());
+    }
+    if max_ts.as_deref().is_none_or(|m| iso.as_str() > m) {
+        *max_ts = Some(iso);
+    }
+}
+
+/// Parse an Oh-My-Pi / Pi / OpenClaw DAG-structured JSONL session file for the given `agent`.
+pub fn parse_pi_tree_file(path: &str, agent: &str, config: &ParseConfig) -> Vec<NormalizedSession> {
     let mut session_id = Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -104,17 +139,12 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
             continue;
         };
 
-        if let Some(ts) = obj_map
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+        update_ts_bounds(obj_map.get("timestamp"), &mut min_ts, &mut max_ts);
+        if let Some(msg_ts) = obj_map
+            .get("message")
+            .and_then(|m| m.get("timestamp"))
         {
-            if min_ts.as_deref().is_none_or(|m| ts < m) {
-                min_ts = Some(ts.to_string());
-            }
-            if max_ts.as_deref().is_none_or(|m| ts > m) {
-                max_ts = Some(ts.to_string());
-            }
+            update_ts_bounds(Some(msg_ts), &mut min_ts, &mut max_ts);
         }
 
         let etype = obj_map.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -148,7 +178,11 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
                     cwd = c.to_string();
                 }
                 if title.is_empty() {
-                    if let Some(t) = obj_map.get("title").and_then(|v| v.as_str()) {
+                    if let Some(t) = obj_map
+                        .get("title")
+                        .or_else(|| obj_map.get("name"))
+                        .and_then(|v| v.as_str())
+                    {
                         let tt = t.trim();
                         if !tt.is_empty() {
                             title = tt.to_string();
@@ -162,21 +196,30 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
                         let stem = Path::new(pt)
                             .file_stem()
                             .and_then(|s| s.to_str())
-                            .unwrap_or("");
-                        parent_session_id = Some(format!("omp:{stem}"));
+                            .unwrap_or(pt);
+                        parent_session_id = Some(format!("{agent}:{stem}"));
                     }
                 }
                 continue;
             }
-            "title" | "title_change" => {
-                if let Some(t) = obj_map.get("title").and_then(|v| v.as_str()) {
-                    title = t.trim().to_string();
+            "title" | "title_change" | "session_info" => {
+                if let Some(t) = obj_map
+                    .get("title")
+                    .or_else(|| obj_map.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    let tt = t.trim();
+                    if !tt.is_empty() {
+                        title = tt.to_string();
+                    }
                 }
                 continue;
             }
             "model_change" => {
                 if let Some(m) = obj_map
                     .get("model")
+                    .or_else(|| obj_map.get("modelId"))
+                    .or_else(|| obj_map.get("model_id"))
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                 {
@@ -192,6 +235,9 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
                 {
                     active_leaf_id = Some(al.to_string());
                 }
+                continue;
+            }
+            "thinking_level_change" => {
                 continue;
             }
             _ => {}
@@ -271,6 +317,7 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
             "assistant" => {
                 if let Some(m) = msg
                     .get("model")
+                    .or_else(|| msg.get("modelId"))
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                 {
@@ -330,7 +377,11 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
                             };
                             let bt = bo.get("type").and_then(|v| v.as_str()).unwrap_or("");
                             if bt == "thinking" {
-                                if let Some(t) = bo.get("thinking").and_then(|v| v.as_str()) {
+                                if let Some(t) = bo
+                                    .get("thinking")
+                                    .or_else(|| bo.get("text"))
+                                    .and_then(|v| v.as_str())
+                                {
                                     let tt = t.trim();
                                     if !tt.is_empty() {
                                         think_parts.push(tt.to_string());
@@ -343,7 +394,8 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
                                     }
                                 }
                             } else if matches!(bt, "toolCall" | "tool_use" | "function")
-                                || (bo.contains_key("name") && bo.contains_key("arguments"))
+                                || (bo.contains_key("name")
+                                    && (bo.contains_key("arguments") || bo.contains_key("input")))
                             {
                                 let cid = bo
                                     .get("id")
@@ -352,7 +404,9 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
                                     .map(|s| s.to_string())
                                     .unwrap_or_else(|| format!("call_{}", tool_calls.len()));
                                 let tname = val_to_str(bo.get("name"));
-                                let args = match bo.get("arguments") {
+                                let raw_args =
+                                    bo.get("arguments").or_else(|| bo.get("input"));
+                                let args = match raw_args {
                                     Some(Value::String(s)) => s.clone(),
                                     Some(v @ Value::Object(_)) => to_py_json_string(v),
                                     _ => "{}".to_string(),
@@ -389,15 +443,23 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
                     raw_messages.push(Value::Object(am));
                 }
             }
-            "toolResult" => {
-                let cid = val_to_str(msg.get("toolCallId"));
+            "toolResult" | "tool" => {
+                let cid = val_to_str(
+                    msg.get("toolCallId")
+                        .or_else(|| msg.get("tool_call_id")),
+                );
                 let txt = extract_omp_text(msg.get("content"));
+                let is_err = msg
+                    .get("isError")
+                    .or_else(|| msg.get("is_error"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if !cid.is_empty() {
                     raw_messages.push(json!({
                         "role": "tool",
                         "tool_call_id": cid,
                         "content": txt,
-                        "is_error": msg.get("isError").and_then(|v| v.as_bool()).unwrap_or(false),
+                        "is_error": is_err,
                     }));
                 }
             }
@@ -407,7 +469,7 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
 
     finalize_session(
         FinalizeInput {
-            agent: "omp",
+            agent,
             raw_session_id: &session_id,
             source_key: path,
             raw_messages,
@@ -429,4 +491,8 @@ pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession
     )
     .into_iter()
     .collect()
+}
+
+pub fn parse_omp_file(path: &str, config: &ParseConfig) -> Vec<NormalizedSession> {
+    parse_pi_tree_file(path, "omp", config)
 }

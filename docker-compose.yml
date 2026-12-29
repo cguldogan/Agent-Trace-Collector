@@ -71,6 +71,19 @@ services:
       ANTIGRAVITY_DESKTOP_DIR: /traces/antigravity-desktop
       COPILOT_DIR: /traces/copilot
       KILO_DIR: /traces/kilo
+      HERMES_DIR: /traces/hermes
+      ZCODE_DIR: /traces/zcode
+      CLINE_DIR: /traces/cline
+      CLINE_VSCODE_DIR: /traces/cline-vscode
+      PI_DIR: /traces/pi
+      GEMINI_CLI_DIR: /traces/gemini-cli
+      GOOSE_DIR: /traces/goose
+      CRUSH_DIR: /traces/crush
+      KIMI_DIR: /traces/kimi-code
+      QWEN_DIR: /traces/qwen-code
+      VIBE_DIR: /traces/mistral-vibe
+      OPENHANDS_DIR: /traces/openhands
+      OPENCLAW_DIR: /traces/openclaw
       CORPUS_RESULTS_FILE: /traces/corpus_meta/corpus-results.jsonl
       EXPORTS_DIR: /app/exports
     volumes:
@@ -82,6 +95,19 @@ services:
       - ${HOME}/.gemini/antigravity/brain:/traces/antigravity-desktop:ro
       - ${HOME}/.copilot:/traces/copilot:ro
       - ${XDG_DATA_HOME:-${HOME}/.local/share}/kilo:/traces/kilo:ro
+      - ${HOME}/.hermes:/traces/hermes:ro
+      - ${HOME}/.zcode:/traces/zcode:ro
+      - ${HOME}/.cline:/traces/cline:ro
+      - ${CLINE_VSCODE_TASKS_DIR:-${HOME}/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks}:/traces/cline-vscode:ro
+      - ${HOME}/.pi:/traces/pi:ro
+      - ${HOME}/.gemini/tmp:/traces/gemini-cli:ro
+      - ${XDG_DATA_HOME:-${HOME}/.local/share}/goose:/traces/goose:ro
+      - ${XDG_DATA_HOME:-${HOME}/.local/share}/crush:/traces/crush:ro
+      - ${HOME}/.kimi:/traces/kimi-code:ro
+      - ${HOME}/.qwen:/traces/qwen-code:ro
+      - ${HOME}/.vibe:/traces/mistral-vibe:ro
+      - ${HOME}/.openhands:/traces/openhands:ro
+      - ${HOME}/.openclaw:/traces/openclaw:ro
       - ${CORPUS_RESULTS_DIR:-./exports}:/traces/corpus_meta:ro
       - ./exports:/app/exports
     healthcheck:

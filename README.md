@@ -6,7 +6,7 @@
 [![Docs / Pages](https://img.shields.io/badge/Website-GitHub%20Pages-3fb950)](https://cguldogan.github.io/Agent-Trace-Collector/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Continuously archives coding-agent trajectories from **Claude Code**, **Codex**, **OpenCode**, **Kilo Code**, **Oh-My-Pi (`omp`)**, **Antigravity / Gemini CLI**, and **GitHub Copilot CLI** into **PostgreSQL 16 (`JSONB`)** via a single standalone **Pure Rust binary (`atc`)** (~5 MiB steady-state web RAM, ~39 MiB idle worker RAM, zero Python or OpenSSL runtime dependencies) — scrubbing PII/secrets *before* database storage using SIMD format-preserving surrogates, curating with an optional web-configurable **Local LLM Judge & Semantic PII Auto-Scrubber** *(or running 100% LLM-free in deterministic heuristic mode)*, and exporting validated datasets across **17 post-training formats + native Apache Parquet + 6 NVIDIA-NeMo YAML config sidecars** ready for **NVIDIA CUDA (NeMo / TRL / Unsloth / Axolotl / LLaMA-Factory / veRL)** and **Apple Silicon (`mlx_lm.lora`)**.
+Continuously archives coding-agent trajectories from **19 coding agents** (**Claude Code**, **Codex**, **OpenCode**, **Kilo Code**, **Oh-My-Pi (`omp`)**, **Pi**, **Antigravity CLI & Desktop**, **GitHub Copilot CLI**, **Hermes**, **ZCode**, **Cline**, **Gemini CLI**, **Goose**, **Crush**, **Kimi Code**, **Qwen Code**, **Mistral Vibe**, **OpenHands**, and **OpenClaw**) into **PostgreSQL 16 (`JSONB`)** via a single standalone **Pure Rust binary (`atc`)** (~5 MiB steady-state web RAM, ~39 MiB idle worker RAM, zero Python or OpenSSL runtime dependencies) — scrubbing PII/secrets *before* database storage using SIMD format-preserving surrogates, curating with an optional web-configurable **Local LLM Judge & Semantic PII Auto-Scrubber** *(or running 100% LLM-free in deterministic heuristic mode)*, and exporting validated datasets across **17 post-training formats + native Apache Parquet + 6 NVIDIA-NeMo YAML config sidecars** ready for **NVIDIA CUDA (NeMo / TRL / Unsloth / Axolotl / LLaMA-Factory / veRL)** and **Apple Silicon (`mlx_lm.lora`)**.
 
 ![Agent Trace Collector — Corpus Overview Dashboard](docs/assets/dashboard-overview.jpg)
 *Corpus Overview Dashboard — multi-agent trajectory archiving & CLI cleanup rescue, SFT-Safe Privacy Firewall scrubbing, 1–5★ quality distribution, clickable Tech Stack Pins, anti-pattern health checks, and API-equivalent spend & prompt-cache savings.*
@@ -34,7 +34,7 @@ If you are an AI coding agent asked to install or start **Agent Trace Collector*
 2. **Pre-Create User-Owned Host Trace Directories (Critical on Linux):**
    - Run as the normal user **before** `docker compose up` so `dockerd` never creates `root`-owned folders in `$HOME`:
      ```bash
-     mkdir -p ~/.claude/projects ~/.codex ~/.local/share/opencode ~/.local/share/kilo ~/.omp ~/.gemini/antigravity-cli/brain ~/.gemini/antigravity/brain ~/.copilot
+     mkdir -p ~/.claude/projects ~/.codex ~/.local/share/opencode ~/.local/share/kilo ~/.omp ~/.gemini/antigravity-cli/brain ~/.gemini/antigravity/brain ~/.copilot ~/.hermes ~/.zcode ~/.cline ~/.pi ~/.gemini/tmp ~/.local/share/goose ~/.local/share/crush ~/.kimi ~/.qwen ~/.vibe ~/.openhands ~/.openclaw
      ```
 3. **Clone & Bootstrap `.env` Non-Interactively (Secrets + Auto-Detect Local LLM vs Heuristic Mode):**
    ```bash
@@ -103,7 +103,7 @@ git clone https://github.com/cguldogan/Agent-Trace-Collector.git
 cd Agent-Trace-Collector
 
 # 1. Pre-create user-owned trace dirs & generate .env with random INGEST_TOKEN / salt
-mkdir -p ~/.claude/projects ~/.codex ~/.local/share/opencode ~/.local/share/kilo ~/.omp ~/.gemini/antigravity-cli/brain ~/.gemini/antigravity/brain ~/.copilot
+mkdir -p ~/.claude/projects ~/.codex ~/.local/share/opencode ~/.local/share/kilo ~/.omp ~/.gemini/antigravity-cli/brain ~/.gemini/antigravity/brain ~/.copilot ~/.hermes ~/.zcode ~/.cline ~/.pi ~/.gemini/tmp ~/.local/share/goose ~/.local/share/crush ~/.kimi ~/.qwen ~/.vibe ~/.openhands ~/.openclaw
 cp -n .env.example .env
 python3 -c '
 import pathlib, secrets

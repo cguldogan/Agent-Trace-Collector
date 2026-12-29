@@ -22,11 +22,23 @@ use crate::judge::{
 };
 use atc_core::parsers::antigravity::parse_antigravity_file;
 use atc_core::parsers::claude_code::parse_claude_file;
+use atc_core::parsers::cline::parse_cline_task_file;
 use atc_core::parsers::codex::parse_codex_file;
 use atc_core::parsers::copilot::parse_copilot_file;
+use atc_core::parsers::crush::{parse_crush_db, CRUSH_DB};
+use atc_core::parsers::gemini_cli::parse_gemini_cli_file;
+use atc_core::parsers::goose::{parse_goose_db, parse_goose_file, GOOSE_DB};
+use atc_core::parsers::hermes::{parse_hermes_db, parse_hermes_file, HERMES_DB};
 use atc_core::parsers::kilo::{parse_kilo_db, KILO_DB};
+use atc_core::parsers::kimi_code::parse_kimi_file;
+use atc_core::parsers::mistral_vibe::parse_vibe_file;
 use atc_core::parsers::omp::parse_omp_file;
+use atc_core::parsers::openclaw::parse_openclaw_file;
 use atc_core::parsers::opencode::{parse_opencode_db, SqliteIncrementalFilter};
+use atc_core::parsers::openhands::parse_openhands_path;
+use atc_core::parsers::pi::parse_pi_file;
+use atc_core::parsers::qwen_code::parse_qwen_file;
+use atc_core::parsers::zcode::{parse_zcode_db, ZCODE_DB};
 use atc_core::parsers::{scandir_files_with_stat, NormalizedSession, ParseConfig};
 use atc_db::{HeartbeatUpdate, ParamBuilder, PostgresTraceStore};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -55,13 +67,27 @@ pub const FILE_AGENTS: &[&str] = &[
     "claude-code",
     "codex",
     "omp",
+    "pi",
     "antigravity",
     "copilot-cli",
+    "hermes",
+    "cline",
+    "gemini-cli",
+    "goose",
+    "kimi-code",
+    "qwen-code",
+    "mistral-vibe",
+    "openhands",
+    "openclaw",
 ];
 
 pub const SQLITE_AGENTS: &[(&str, &str)] = &[
     ("opencode", "opencode.db"),
     ("kilo", KILO_DB),
+    ("hermes", HERMES_DB),
+    ("zcode", ZCODE_DB),
+    ("goose", GOOSE_DB),
+    ("crush", CRUSH_DB),
 ];
 
 pub const ALL_AGENTS: &[&str] = &[
@@ -72,6 +98,18 @@ pub const ALL_AGENTS: &[&str] = &[
     "antigravity",
     "omp",
     "copilot-cli",
+    "hermes",
+    "zcode",
+    "cline",
+    "pi",
+    "gemini-cli",
+    "goose",
+    "crush",
+    "kimi-code",
+    "qwen-code",
+    "mistral-vibe",
+    "openhands",
+    "openclaw",
 ];
 
 static BACKUP_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -137,11 +175,40 @@ pub fn default_trace_roots() -> HashMap<String, PathBuf> {
         env_or("COPILOT_DIR", home.join(".copilot")),
     );
     roots.insert("kilo".to_string(), env_or("KILO_DIR", xdg_data.join("kilo")));
+    // Tier 1 & Tier 2 leaderboard harnesses
+    roots.insert("hermes".to_string(), env_or("HERMES_DIR", home.join(".hermes")));
+    roots.insert("zcode".to_string(), env_or("ZCODE_DIR", home.join(".zcode")));
+    roots.insert("cline".to_string(), env_or("CLINE_DIR", home.join(".cline")));
+    roots.insert("pi".to_string(), env_or("PI_DIR", home.join(".pi")));
+    roots.insert(
+        "gemini-cli".to_string(),
+        env_or("GEMINI_CLI_DIR", home.join(".gemini").join("tmp")),
+    );
+    roots.insert(
+        "goose".to_string(),
+        env_or("GOOSE_DIR", xdg_data.join("goose")),
+    );
+    roots.insert(
+        "crush".to_string(),
+        env_or("CRUSH_DIR", xdg_data.join("crush")),
+    );
+    roots.insert("kimi-code".to_string(), env_or("KIMI_DIR", home.join(".kimi")));
+    roots.insert("qwen-code".to_string(), env_or("QWEN_DIR", home.join(".qwen")));
+    roots.insert("mistral-vibe".to_string(), env_or("VIBE_DIR", home.join(".vibe")));
+    roots.insert(
+        "openhands".to_string(),
+        env_or("OPENHANDS_DIR", home.join(".openhands")),
+    );
+    roots.insert(
+        "openclaw".to_string(),
+        env_or("OPENCLAW_DIR", home.join(".openclaw")),
+    );
     roots
 }
 
 /// Resolve all root directories for a file-based agent (supporting PATH-style multi-root lists
-/// and automatically including Antigravity Desktop `~/.gemini/antigravity/brain` alongside CLI).
+/// and automatically including Antigravity Desktop `~/.gemini/antigravity/brain` alongside CLI
+/// and VS Code Cline globalStorage alongside `~/.cline`).
 pub fn resolve_agent_roots(agent: &str, primary: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -168,6 +235,34 @@ pub fn resolve_agent_roots(agent: &str, primary: &Path) -> Vec<PathBuf> {
                 .join("brain");
             if desktop_default.is_dir() && seen.insert(desktop_default.clone()) {
                 out.push(desktop_default);
+            }
+        }
+    } else if agent == "cline" {
+        if let Ok(raw) = env::var("CLINE_VSCODE_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                push_spec(std::ffi::OsStr::new(trimmed));
+            }
+        } else {
+            let home = resolve_home_dir();
+            for cand in [
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Code")
+                    .join("User")
+                    .join("globalStorage")
+                    .join("saoudrizwan.claude-dev")
+                    .join("tasks"),
+                home.join(".config")
+                    .join("Code")
+                    .join("User")
+                    .join("globalStorage")
+                    .join("saoudrizwan.claude-dev")
+                    .join("tasks"),
+            ] {
+                if cand.is_dir() && seen.insert(cand.clone()) {
+                    out.push(cand);
+                }
             }
         }
     }
@@ -253,7 +348,7 @@ pub fn discover_file_agent_entries(agent: &str, root: &Path) -> Vec<(String, i64
             out.sort_by(|a, b| a.0.cmp(&b.0));
             out
         }
-        "omp" => {
+        "omp" | "pi" => {
             let sessions_dir = root.join("agent").join("sessions");
             let search_root = if sessions_dir.is_dir() {
                 sessions_dir
@@ -347,16 +442,207 @@ pub fn discover_file_agent_entries(agent: &str, root: &Path) -> Vec<(String, i64
             out.sort_by(|a, b| a.0.cmp(&b.0));
             out
         }
+        "hermes" => {
+            let sessions_dir = root.join("sessions");
+            let search_root = if sessions_dir.is_dir() {
+                sessions_dir
+            } else {
+                root.to_path_buf()
+            };
+            let mut out = Vec::new();
+            for suffix in [".json", ".jsonl"] {
+                for (p, m, s) in scandir_files_with_stat(&search_root, suffix, &["sessions.json"]) {
+                    let base = Path::new(&p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    if base.starts_with("request_dump_") {
+                        continue;
+                    }
+                    out.push((p, m as i64, s as i64));
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+        "cline" => {
+            let search_root = if root.join("data").join("tasks").is_dir() {
+                root.join("data").join("tasks")
+            } else if root.join("tasks").is_dir() {
+                root.join("tasks")
+            } else {
+                root.to_path_buf()
+            };
+            scandir_files_with_stat(&search_root, ".json", &[])
+                .into_iter()
+                .filter(|(p, _, _)| {
+                    Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        == Some("api_conversation_history.json")
+                })
+                .map(|(p, m, s)| (p, m as i64, s as i64))
+                .collect()
+        }
+        "gemini-cli" => {
+            let mut out = Vec::new();
+            for suffix in [".json", ".jsonl"] {
+                for (p, m, s) in scandir_files_with_stat(root, suffix, &[]) {
+                    let pb = Path::new(&p);
+                    let base = pb.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let in_chats = pb
+                        .parent()
+                        .and_then(|par| par.file_name())
+                        .and_then(|n| n.to_str())
+                        == Some("chats");
+                    if in_chats || base.starts_with("session-") {
+                        out.push((p, m as i64, s as i64));
+                    }
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+        "goose" => {
+            let sessions_dir = root.join("sessions");
+            let search_root = if sessions_dir.is_dir() {
+                sessions_dir
+            } else {
+                root.to_path_buf()
+            };
+            scandir_files_with_stat(&search_root, ".jsonl", &[])
+                .into_iter()
+                .map(|(p, m, s)| (p, m as i64, s as i64))
+                .collect()
+        }
+        "kimi-code" => {
+            let sessions_dir = root.join("sessions");
+            let search_root = if sessions_dir.is_dir() {
+                sessions_dir
+            } else {
+                root.to_path_buf()
+            };
+            let mut by_dir: HashMap<String, (String, i64, i64)> = HashMap::new();
+            for (p, m, s) in scandir_files_with_stat(&search_root, ".jsonl", &[]) {
+                let pb = Path::new(&p);
+                let base = pb.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if base != "context.jsonl" && base != "wire.jsonl" {
+                    continue;
+                }
+                let dir_key = pb
+                    .parent()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.clone());
+                let replace = match by_dir.get(&dir_key) {
+                    None => true,
+                    Some((prev_p, _, _)) => {
+                        base == "context.jsonl" && !prev_p.ends_with("context.jsonl")
+                    }
+                };
+                if replace {
+                    by_dir.insert(dir_key, (p, m as i64, s as i64));
+                }
+            }
+            let mut out: Vec<_> = by_dir.into_values().collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+        "qwen-code" => {
+            let proj_dir = root.join("projects");
+            let search_root = if proj_dir.is_dir() {
+                proj_dir
+            } else {
+                root.to_path_buf()
+            };
+            scandir_files_with_stat(&search_root, ".jsonl", &[])
+                .into_iter()
+                .map(|(p, m, s)| (p, m as i64, s as i64))
+                .collect()
+        }
+        "mistral-vibe" => {
+            let sess_dir = root.join("logs").join("session");
+            let search_root = if sess_dir.is_dir() {
+                sess_dir
+            } else {
+                root.to_path_buf()
+            };
+            scandir_files_with_stat(&search_root, ".jsonl", &[])
+                .into_iter()
+                .filter(|(p, _, _)| {
+                    Path::new(p).file_name().and_then(|n| n.to_str()) == Some("messages.jsonl")
+                })
+                .map(|(p, m, s)| (p, m as i64, s as i64))
+                .collect()
+        }
+        "openhands" => {
+            let conv_root = if root.join("conversations").is_dir() {
+                root.join("conversations")
+            } else {
+                root.to_path_buf()
+            };
+            let mut out = Vec::new();
+            let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+            if let Ok(rd) = fs::read_dir(&conv_root) {
+                for entry in rd.filter_map(|e| e.ok()) {
+                    let p = entry.path();
+                    if p.is_dir()
+                        && (p.join("base_state.json").is_file() || p.join("events").is_dir())
+                    {
+                        let mut max_m = 0i64;
+                        let mut total_s = 0i64;
+                        for (fp, m, s) in scandir_files_with_stat(&p, ".json", &[]) {
+                            let _ = fp;
+                            max_m = max_m.max(m as i64);
+                            total_s += s as i64;
+                        }
+                        if total_s > 0 {
+                            seen_dirs.insert(p.clone());
+                            out.push((p.to_string_lossy().into_owned(), max_m, total_s));
+                        }
+                    }
+                }
+            }
+            for suffix in [".jsonl", ".json"] {
+                for (p, m, s) in scandir_files_with_stat(&conv_root, suffix, &["base_state.json"]) {
+                    let pb = Path::new(&p);
+                    if seen_dirs.iter().any(|d| pb.starts_with(d)) {
+                        continue;
+                    }
+                    let base = pb.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if suffix == ".jsonl" || base == "trajectory.json" {
+                        out.push((p, m as i64, s as i64));
+                    }
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+        "openclaw" => {
+            let agents_dir = root.join("agents");
+            let search_root = if agents_dir.is_dir() {
+                agents_dir
+            } else {
+                root.to_path_buf()
+            };
+            scandir_files_with_stat(&search_root, ".jsonl", &["changes.jsonl"])
+                .into_iter()
+                .map(|(p, m, s)| (p, m as i64, s as i64))
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
 
-/// Return `(db_path, combined_mtime_ns, combined_size_bytes)` across `<db>` and `<db>-wal`.
+/// Resolve a SQLite database file inside `root` (checking standard nested subdirectories too)
+/// and return `(db_path, combined_mtime_ns, combined_size_bytes)` across `<db>` and `<db>-wal`.
 pub fn get_sqlite_signature(root: &Path, db_filename: &str) -> Option<(String, i64, i64)> {
-    let db_path = root.join(db_filename);
-    if !db_path.is_file() {
-        return None;
-    }
+    let candidates = [
+        root.join(db_filename),
+        root.join("db").join(db_filename),
+        root.join("cli").join("db").join(db_filename),
+        root.join("sessions").join(db_filename),
+    ];
+    let db_path = candidates.into_iter().find(|p| p.is_file())?;
     let db_str = db_path.to_string_lossy().into_owned();
     let mut mtime_ns = 0i64;
     let mut size_bytes = 0i64;
@@ -386,22 +672,61 @@ pub fn parse_file_agent_path(
         "claude-code" => parse_claude_file(path, config),
         "codex" => parse_codex_file(path, config),
         "omp" => parse_omp_file(path, config),
+        "pi" => parse_pi_file(path, config),
         "antigravity" => parse_antigravity_file(path, config),
         "copilot-cli" => parse_copilot_file(path, config),
+        "hermes" => parse_hermes_file(path, config),
+        "cline" => parse_cline_task_file(path, config),
+        "gemini-cli" => parse_gemini_cli_file(path, config),
+        "goose" => parse_goose_file(path, config),
+        "kimi-code" => parse_kimi_file(path, config),
+        "qwen-code" => parse_qwen_file(path, config),
+        "mistral-vibe" => parse_vibe_file(path, config),
+        "openhands" => parse_openhands_path(path, config),
+        "openclaw" => parse_openclaw_file(path, config),
         _ => Vec::new(),
     }
 }
 
-/// Parse an OpenCode or Kilo SQLite database synchronously (call inside `spawn_blocking`).
+/// Parse a SQLite-backed agent database synchronously (call inside `spawn_blocking`).
 pub fn parse_sqlite_agent_db(
     agent: &str,
     root: &str,
     filter: &SqliteIncrementalFilter,
     config: &ParseConfig,
 ) -> Vec<NormalizedSession> {
+    let root_p = Path::new(root);
     match agent {
         "opencode" => parse_opencode_db(root, "opencode.db", "opencode", filter, config),
         "kilo" => parse_kilo_db(root, filter, config),
+        "hermes" => {
+            if let Some((db_path, _, _)) = get_sqlite_signature(root_p, HERMES_DB) {
+                parse_hermes_db(&db_path, config, Some(filter))
+            } else {
+                Vec::new()
+            }
+        }
+        "zcode" => {
+            if let Some((db_path, _, _)) = get_sqlite_signature(root_p, ZCODE_DB) {
+                parse_zcode_db(&db_path, config, Some(filter))
+            } else {
+                Vec::new()
+            }
+        }
+        "goose" => {
+            if let Some((db_path, _, _)) = get_sqlite_signature(root_p, GOOSE_DB) {
+                parse_goose_db(&db_path, config, Some(filter))
+            } else {
+                Vec::new()
+            }
+        }
+        "crush" => {
+            if let Some((db_path, _, _)) = get_sqlite_signature(root_p, CRUSH_DB) {
+                parse_crush_db(&db_path, config, Some(filter))
+            } else {
+                Vec::new()
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -619,6 +944,18 @@ pub async fn run_scan_cycle(
                 if seen_keys.insert(path.clone()) {
                     safe_seen_keys.insert(path.clone());
                     discovered_entries.push((path, mtime_ns, size_b));
+                }
+            }
+        }
+
+        // Preserve active SQLite DB source keys for hybrid SQLite+file agents (e.g. hermes, goose)
+        // so file-agent tombstone sweeps never mark the companion SQLite DB as deleted.
+        for &(sq_agent, db_filename) in SQLITE_AGENTS {
+            if sq_agent == agent_name {
+                for r in &agent_roots {
+                    if let Some((db_path, _, _)) = get_sqlite_signature(r, db_filename) {
+                        safe_seen_keys.insert(db_path);
+                    }
                 }
             }
         }

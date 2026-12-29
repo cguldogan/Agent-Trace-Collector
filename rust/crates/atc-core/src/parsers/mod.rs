@@ -1,14 +1,28 @@
 //! Common session model, post-parse normalization, tool pairing, schema synthesis,
-//! and SFT-safe privacy firewall integration for all 7 coding-agent parsers.
+//! and SFT-safe privacy firewall integration for all 19 coding-agent parsers.
 
 pub mod antigravity;
 pub mod claude_code;
+pub mod cline;
 pub mod codex;
 pub mod copilot;
+pub mod crush;
+pub mod gemini_cli;
+pub mod goose;
+pub mod hermes;
 pub mod kilo;
+pub mod kimi_code;
+pub mod mistral_vibe;
 pub mod omp;
+pub mod openclaw;
 pub mod opencode;
+pub mod openhands;
+pub mod pi;
+pub mod qwen_code;
 pub mod tool_catalog;
+pub mod zcode;
+
+pub use opencode::SqliteIncrementalFilter;
 
 use crate::curation::derive_outcome_and_verdict;
 use crate::media::{extract_media_from_messages, MAX_MEDIA_BYTES_DEFAULT};
@@ -133,6 +147,119 @@ pub struct NormalizedSession {
     pub tech_tags: Option<Vec<String>>,
     pub messages: Vec<Value>,
     pub metadata: Map<String, Value>,
+}
+
+/// Guard that cleans up a temporary WAL snapshot directory when dropped.
+pub(crate) struct SqliteTempGuard(PathBuf);
+
+impl Drop for SqliteTempGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Open a SQLite database strictly read-only and WAL-safe (works on `:ro` Docker bind mounts).
+///
+/// If a non-empty `-wal` sidecar exists alongside `db_path`, snapshots the DB + `-wal` + optional
+/// `-shm` into an isolated temp directory so SQLite can replay WAL frames without writing to the
+/// source directory. Otherwise opens directly with `file:...?mode=ro&immutable=1`.
+/// Installs a SQLite authorizer restricting reads strictly to `readable_tables` and `PRAGMA table_info`.
+pub(crate) fn open_sqlite_readonly_safe(
+    db_path: &Path,
+    temp_prefix: &str,
+    readable_tables: &'static [&'static str],
+) -> Result<(rusqlite::Connection, Option<SqliteTempGuard>), rusqlite::Error> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use rusqlite::{Connection, OpenFlags};
+
+    let install_auth = |con: &Connection| {
+        con.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Select | AuthAction::Function { .. } => Authorization::Allow,
+            AuthAction::Read { table_name, .. } => {
+                if readable_tables.contains(&table_name) {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Pragma { pragma_name, .. } => {
+                if pragma_name.eq_ignore_ascii_case("table_info") {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            _ => Authorization::Deny,
+        }));
+    };
+
+    let db_str = db_path.to_string_lossy().into_owned();
+    let wal_path = PathBuf::from(format!("{db_str}-wal"));
+    let has_wal = wal_path.is_file() && fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0;
+    if has_wal {
+        let tmpdir = codex::make_unique_temp_dir(temp_prefix)
+            .map_err(|_| rusqlite::Error::InvalidPath(db_path.to_path_buf()))?;
+        let guard = SqliteTempGuard(tmpdir.clone());
+        let fname = db_path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("db.sqlite"));
+        let dst = tmpdir.join(fname);
+        let dst_str = dst.to_string_lossy().into_owned();
+        fs::copy(db_path, &dst).map_err(|_| rusqlite::Error::InvalidPath(dst.clone()))?;
+        fs::copy(&wal_path, format!("{dst_str}-wal"))
+            .map_err(|_| rusqlite::Error::InvalidPath(dst.clone()))?;
+        let shm_path = PathBuf::from(format!("{db_str}-shm"));
+        if shm_path.is_file() {
+            let _ = fs::copy(&shm_path, format!("{dst_str}-shm"));
+        }
+        let con = Connection::open(&dst)?;
+        install_auth(&con);
+        return Ok((con, Some(guard)));
+    }
+    let uri = format!(
+        "file:{}?mode=ro&immutable=1",
+        codex::sqlite_uri_encode_path(&db_str)
+    );
+    let con = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    install_auth(&con);
+    Ok((con, None))
+}
+
+pub(crate) fn sqlite_val_to_json(v: rusqlite::types::Value) -> Value {
+    match v {
+        rusqlite::types::Value::Null => Value::Null,
+        rusqlite::types::Value::Integer(i) => json!(i),
+        rusqlite::types::Value::Real(f) => json!(f),
+        rusqlite::types::Value::Text(s) => Value::String(s),
+        rusqlite::types::Value::Blob(b) => Value::String(String::from_utf8_lossy(&b).into_owned()),
+    }
+}
+
+pub(crate) fn sqlite_list_tables(con: &rusqlite::Connection) -> HashSet<String> {
+    let mut tables = HashSet::new();
+    if let Ok(mut stmt) = con.prepare("SELECT name FROM sqlite_master WHERE type='table'") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for r in rows.flatten() {
+                tables.insert(r);
+            }
+        }
+    }
+    tables
+}
+
+pub(crate) fn sqlite_table_columns(con: &rusqlite::Connection, table: &str) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    if let Ok(mut stmt) = con.prepare(&format!("PRAGMA table_info({table})")) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+            for r in rows.flatten() {
+                cols.insert(r);
+            }
+        }
+    }
+    cols
 }
 
 /// Python-compatible `json.dumps(..., ensure_ascii=False)` formatter (`", "` and `": "`).

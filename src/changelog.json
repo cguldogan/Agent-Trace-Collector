@@ -1,8 +1,30 @@
 {
-  "version": "2.2.0",
+  "version": "2.3.0",
   "released_at": "2026-12-29",
   "repo_url": "https://github.com/cguldogan/Agent-Trace-Collector",
   "releases": [
+    {
+      "version": "2.3.0",
+      "date": "2026-12-29",
+      "title": "19 Coding-Agent Harnesses Supported: Added 12 Tier 1 & Tier 2 Leaderboard Harnesses (Hermes, ZCode, Cline, Pi, Gemini CLI, Goose, Crush, Kimi, Qwen, Mistral Vibe, OpenHands, OpenClaw)",
+      "highlights": [
+        {
+          "tag": "Tier 1 Harnesses",
+          "title": "Hermes Agent, ZCode, Cline (VS Code + CLI) & Pi Native Rust Parsers",
+          "desc": "Adds WAL-safe read-only SQLite + file parsers for Hermes (`~/.hermes/state.db` + `sessions/`), ZCode (`~/.zcode/cli/db/db.sqlite`), Cline (VS Code globalStorage + `~/.cline` tasks with native + XML tool parsing), and Pi (`~/.pi/agent/sessions/`)."
+        },
+        {
+          "tag": "Tier 2 Harnesses",
+          "title": "Gemini CLI, Goose, Crush, Kimi Code, Qwen Code, Mistral Vibe, OpenHands & OpenClaw",
+          "desc": "Adds native Rust parsers, canonical OpenAI JSON Schema tool catalogs, Docker mounts, `atc push` flags, and hybrid SQLite+file tombstone safety across 8 more major `harness-hub/harness-leaderboard` coding agents."
+        },
+        {
+          "tag": "UI",
+          "title": "Full 19-Agent Dashboard Badges, Colors & Explorer/Builder Filters",
+          "desc": "Adds distinct accessible dark-mode badges, human-readable labels, XSS-safe fallback rendering, and Explorer / Dataset Builder filter options for all 19 supported harnesses."
+        }
+      ]
+    },
     {
       "version": "2.2.0",
       "date": "2026-12-29",

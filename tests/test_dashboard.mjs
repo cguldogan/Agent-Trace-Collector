@@ -900,3 +900,150 @@ test('External Dataset Explorer drawer renders SFT/DPO/GRPO safely and enforces 
   assert.equal(blend[0].filters.exclude_infra_errors, true);
   assert.equal(blend[0].filters.exclude_quarantined, true);
 });
+
+test('all 19 coding-agent harnesses are present in filter selects, styled, and XSS-safe', () => {
+  const EXPECTED_AGENTS = {
+    'claude-code': 'Claude Code',
+    'codex': 'Codex',
+    'opencode': 'OpenCode',
+    'kilo': 'Kilo',
+    'antigravity': 'Antigravity',
+    'omp': 'OMP',
+    'copilot-cli': 'Copilot CLI',
+    'hermes': 'Hermes',
+    'zcode': 'ZCode',
+    'cline': 'Cline',
+    'pi': 'Pi',
+    'gemini-cli': 'Gemini CLI',
+    'goose': 'Goose',
+    'crush': 'Crush',
+    'kimi-code': 'Kimi Code',
+    'qwen-code': 'Qwen Code',
+    'mistral-vibe': 'Mistral Vibe',
+    'openhands': 'OpenHands',
+    'openclaw': 'OpenClaw',
+  };
+  const allSlugs = Object.keys(EXPECTED_AGENTS);
+  assert.equal(allSlugs.length, 19);
+
+  // 1. Both Explorer (fAgent) and Dataset Builder (exAgent) <select> filters enumerate all 19 slugs + "all"
+  for (const selectId of ['fAgent', 'exAgent']) {
+    const selRe = new RegExp(`<select[^>]*id="${selectId}"[^>]*>([\\s\\S]*?)<\\/select>`);
+    const selMatch = DASHBOARD_HTML.match(selRe);
+    assert.ok(selMatch, `dashboard.html must contain <select id="${selectId}">`);
+    const optMap = new Map();
+    for (const m of selMatch[1].matchAll(/<option\s+value="([^"]+)">([^<]+)<\/option>/g)) {
+      optMap.set(m[1], m[2].trim());
+    }
+    assert.equal(optMap.get('all'), 'All Agents', `${selectId} must include "all" option`);
+    for (const [slug, label] of Object.entries(EXPECTED_AGENTS)) {
+      assert.equal(
+        optMap.get(slug),
+        label,
+        `${selectId} must include <option value="${slug}">${label}</option>`,
+      );
+    }
+  }
+
+  // 2. Fallback badge CSS rule exists for unknown future agents
+  assert.ok(
+    DASHBOARD_HTML.includes('.b-agent-fallback {'),
+    'dashboard.html must define .b-agent-fallback CSS rule',
+  );
+
+  // 3. Evaluate dashboard script in VM and verify AGENT_LABELS, AGENT_COLORS, agentLabel, agentColor, agentBadge
+  const script = SCRIPT_MATCHES[0][1];
+  const els = {};
+  const sandbox = {
+    console,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    encodeURIComponent,
+    decodeURIComponent,
+    URLSearchParams,
+    Option: function (text, value) {
+      this.text = text;
+      this.value = value;
+    },
+    localStorage: { getItem: () => '2.0.0', setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => '1', setItem() {}, removeItem() {} },
+    navigator: { userAgent: 'Mozilla/5.0', maxTouchPoints: 0 },
+    window: {
+      innerWidth: 1280,
+      location: { protocol: 'https:', host: 'localhost:8430', pathname: '/', search: '', origin: 'https://localhost:8430' },
+      addEventListener() {},
+    },
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+    document: {
+      visibilityState: 'visible',
+      body: { style: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, appendChild() {}, removeChild() {} },
+      documentElement: { classList: { add() {}, remove() {}, toggle() {}, contains: () => false } },
+      activeElement: null,
+      addEventListener() {},
+      querySelectorAll: () => [],
+      querySelector: () => ({ innerHTML: '' }),
+      createElement: () => ({ style: {}, setAttribute() {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }),
+      getElementById: (id) =>
+        els[id] ||
+        (els[id] = {
+          id,
+          innerHTML: '',
+          textContent: '',
+          value: 'all',
+          options: [],
+          add(o) {
+            this.options.push(o);
+          },
+          classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+          style: {},
+        }),
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(script, sandbox);
+
+  const labels = vm.runInContext('AGENT_LABELS', sandbox);
+  const colors = vm.runInContext('AGENT_COLORS', sandbox);
+  const seenClasses = new Set();
+
+  for (const [slug, expectedLabel] of Object.entries(EXPECTED_AGENTS)) {
+    assert.equal(labels[slug], expectedLabel, `AGENT_LABELS['${slug}'] mismatch`);
+    assert.equal(sandbox.agentLabel(slug), expectedLabel, `agentLabel('${slug}') mismatch`);
+    const meta = colors[slug];
+    assert.ok(meta && meta.cls && meta.color && meta.bg, `AGENT_COLORS['${slug}'] must define cls/color/bg`);
+    assert.ok(!seenClasses.has(meta.cls), `Duplicate CSS badge class ${meta.cls} for ${slug}`);
+    seenClasses.add(meta.cls);
+    assert.ok(
+      DASHBOARD_HTML.includes(`.${meta.cls} {`),
+      `dashboard.html missing CSS class .${meta.cls} for ${slug}`,
+    );
+
+    const html = sandbox.agentBadge(slug);
+    assert.ok(html.includes(`class="badge ${meta.cls}"`), `agentBadge('${slug}') must use class ${meta.cls}`);
+    assert.ok(html.includes(`>${expectedLabel}</span>`), `agentBadge('${slug}') must render label ${expectedLabel}`);
+  }
+
+  // 4. Graceful fallback for unknown future agents & prototype-key safety
+  const futureBadge = sandbox.agentBadge('future-agent-x');
+  assert.ok(futureBadge.includes('class="badge b-agent-fallback"'), 'Unknown agent must use .b-agent-fallback');
+  assert.ok(futureBadge.includes('>future-agent-x</span>'));
+
+  const protoBadge = sandbox.agentBadge('constructor');
+  assert.ok(protoBadge.includes('class="badge b-agent-fallback"'), 'Prototype key must not match Object.prototype');
+  assert.ok(protoBadge.includes('>constructor</span>'));
+
+  const emptyBadge = sandbox.agentBadge('');
+  assert.ok(emptyBadge.includes('class="badge b-agent-fallback"'));
+  assert.ok(emptyBadge.includes('>Unknown</span>'));
+
+  // 5. XSS injection attempts in agent slug are escaped and never leak into class attribute or HTML
+  const xss1 = sandbox.agentBadge('<script>alert(1)</script>');
+  assert.ok(xss1.includes('class="badge b-agent-fallback"'));
+  assert.ok(!xss1.includes('<script>'), 'XSS <script> must be escaped');
+
+  const xss2 = sandbox.agentBadge('evil" onclick="alert(1)');
+  assert.ok(xss2.includes('class="badge b-agent-fallback"'), 'XSS must never break out of class attribute');
+  assert.ok(!xss2.includes('onclick="alert(1)"'), 'XSS event handler must be escaped');
+});

@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#131822" />
   <title>Agent Trace Collector — Privacy-Safe Multi-Agent SFT &amp; RL Dataset Platform</title>
-  <meta name="description" content="Privacy-safe multi-agent coding trajectory archive &amp; SFT/DPO/GRPO/RL dataset builder for NVIDIA CUDA and Apple Silicon MLX. Supports Claude Code, Codex, OpenCode, Kilo Code, OMP, Antigravity, and GitHub Copilot CLI." />
-  <meta property="og:title" content="Agent Trace Collector v2.2.0" />
+  <meta name="description" content="Privacy-safe multi-agent coding trajectory archive &amp; SFT/DPO/GRPO/RL dataset builder for NVIDIA CUDA, NeMo, and Apple Silicon MLX. Supports 19 coding agents including Claude Code, Codex, OpenCode, Kilo Code, Hermes, ZCode, Cline, Pi, OMP, Antigravity, Gemini CLI, Goose, Crush, Kimi Code, Qwen Code, Mistral Vibe, OpenHands, OpenClaw, and GitHub Copilot CLI." />
+  <meta property="og:title" content="Agent Trace Collector v2.3.0" />
   <meta property="og:description" content="Pure-Rust coding-agent trajectory archive into PostgreSQL 16 (JSONB) (~5 MiB web RAM), SIMD pre-ingest privacy firewall, and 17 post-training formats + Apache Parquet for NVIDIA CUDA, NeMo &amp; Apple Silicon MLX." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://cguldogan.github.io/Agent-Trace-Collector/" />
@@ -696,7 +696,7 @@
       <a class="brand" href="./">
         <img src="assets/favicon.svg" alt="Agent Trace Collector logo" width="34" height="34" />
         <span>Agent Trace Collector</span>
-        <span class="version-badge"><span class="version-dot"></span>v2.2.0</span>
+        <span class="version-badge"><span class="version-dot"></span>v2.3.0</span>
       </a>
       <nav class="nav-actions" aria-label="Project links">
         <a class="btn btn-primary" href="https://github.com/cguldogan/Agent-Trace-Collector" target="_blank" rel="noopener">
@@ -725,7 +725,7 @@
           Turn Everyday Coding-Agent Sessions into <span class="gradient-accent">Privacy-Safe Post-Training Datasets</span>
         </h1>
         <p class="hero-sub">
-          Continuously archives trajectories from <strong>7 coding agents</strong> before CLIs rotate or delete them on disk, scrubs secrets and PII <em>pre-ingest</em> using format-preserving HMAC surrogates, curates quality with an optional <strong>Local LLM Judge</strong> (or 100% LLM-free deterministic heuristics), and exports validated datasets for <strong>NVIDIA CUDA</strong> &amp; <strong>Apple Silicon MLX</strong>.
+          Continuously archives trajectories from <strong>19 coding agents</strong> before CLIs rotate or delete them on disk, scrubs secrets and PII <em>pre-ingest</em> using format-preserving HMAC surrogates, curates quality with an optional <strong>Local LLM Judge</strong> (or 100% LLM-free deterministic heuristics), and exports validated datasets for <strong>NVIDIA CUDA</strong> &amp; <strong>Apple Silicon MLX</strong>.
         </p>
         <div class="hero-ctas">
           <a class="btn btn-primary" href="#quickstart">30-Second Quick Start</a>
@@ -734,7 +734,7 @@
         </div>
         <div class="pill-strip">
           <span class="pill"><b>Pure Rust</b> ~5 MiB Web RAM &middot; Zero Python</span>
-          <span class="pill"><b>7 Agents</b> Unified to OpenAI Schema</span>
+          <span class="pill"><b>19 Agents</b> Unified to OpenAI Schema</span>
           <span class="pill"><b>Pre-Ingest</b> SIMD Zero-Leak Firewall</span>
           <span class="pill"><b>17 Formats</b> SFT &middot; DPO &middot; GRPO &middot; NeMo &middot; Parquet</span>
           <span class="pill"><b>38 Stacks</b> Outcome-Correlated Detector v3</span>
@@ -780,24 +780,34 @@
         </div>
 
         <div class="feature-grid">
-          <!-- 1. 7 Coding Agents -->
+          <!-- 1. 19 Coding Agents -->
           <article class="card">
             <div class="card-head">
               <span class="card-icon icon-blue">01</span>
               <span class="card-tag">Never-Delete Archive</span>
             </div>
-            <h3>7 Coding Agents Supported + Rescued-from-Disk Retention</h3>
+            <h3>19 Coding Agents Supported + Rescued-from-Disk Retention</h3>
             <p>
-              Ingests JSONL transcripts and SQLite databases across seven coding agents, including delegated subagents. When any CLI rotates or prunes old transcripts on disk, Postgres marks them <strong>Rescued</strong> (<code>source_deleted = TRUE</code>) with monotonic anti-truncation guards and rolling <code>.jsonl.gz</code> snapshots.
+              Ingests JSONL transcripts and WAL-safe SQLite databases across nineteen coding agents, including delegated subagents. When any CLI rotates or prunes old transcripts on disk, Postgres marks them <strong>Rescued</strong> (<code>source_deleted = TRUE</code>) with monotonic anti-truncation guards and rolling <code>.jsonl.gz</code> snapshots.
             </p>
             <div class="chip-list">
               <span class="chip chip-blue">Claude Code</span>
               <span class="chip chip-blue">Codex</span>
               <span class="chip chip-blue">OpenCode</span>
               <span class="chip chip-blue">Kilo Code</span>
-              <span class="chip chip-blue">Oh-My-Pi (omp)</span>
-              <span class="chip chip-blue">Antigravity / Gemini CLI</span>
-              <span class="chip chip-blue">GitHub Copilot CLI</span>
+              <span class="chip chip-blue">Antigravity CLI &amp; Desktop</span>
+              <span class="chip chip-blue">Hermes</span>
+              <span class="chip chip-blue">ZCode</span>
+              <span class="chip chip-blue">Cline</span>
+              <span class="chip chip-blue">Pi / OMP</span>
+              <span class="chip chip-blue">Gemini CLI</span>
+              <span class="chip chip-blue">Goose</span>
+              <span class="chip chip-blue">Crush</span>
+              <span class="chip chip-blue">Kimi / Qwen</span>
+              <span class="chip chip-blue">Mistral Vibe</span>
+              <span class="chip chip-blue">OpenHands</span>
+              <span class="chip chip-blue">OpenClaw</span>
+              <span class="chip chip-blue">Copilot CLI</span>
             </div>
           </article>
 
@@ -971,7 +981,7 @@ docker compose up -d --build</pre>
   <footer>
     <div class="container footer-inner">
       <div>
-        <strong>Agent Trace Collector</strong> <code>v2.2.0</code> &middot; Released under the MIT License &middot; Copyright &copy; 2026 Can Guldogan
+        <strong>Agent Trace Collector</strong> <code>v2.3.0</code> &middot; Released under the MIT License &middot; Copyright &copy; 2026 Can Guldogan
       </div>
       <div class="footer-links">
         <a href="https://github.com/cguldogan/Agent-Trace-Collector" target="_blank" rel="noopener">GitHub</a>

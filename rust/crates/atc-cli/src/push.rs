@@ -106,6 +106,54 @@ pub struct PushArgs {
     /// Override Copilot CLI directory
     #[arg(long)]
     pub copilot_dir: Option<PathBuf>,
+
+    /// Override Hermes directory
+    #[arg(long)]
+    pub hermes_dir: Option<PathBuf>,
+
+    /// Override ZCode directory
+    #[arg(long)]
+    pub zcode_dir: Option<PathBuf>,
+
+    /// Override Cline directory
+    #[arg(long)]
+    pub cline_dir: Option<PathBuf>,
+
+    /// Override Pi directory
+    #[arg(long)]
+    pub pi_dir: Option<PathBuf>,
+
+    /// Override Gemini CLI tmp directory
+    #[arg(long)]
+    pub gemini_cli_dir: Option<PathBuf>,
+
+    /// Override Goose directory
+    #[arg(long)]
+    pub goose_dir: Option<PathBuf>,
+
+    /// Override Crush directory
+    #[arg(long)]
+    pub crush_dir: Option<PathBuf>,
+
+    /// Override Kimi Code directory
+    #[arg(long)]
+    pub kimi_dir: Option<PathBuf>,
+
+    /// Override Qwen Code directory
+    #[arg(long)]
+    pub qwen_dir: Option<PathBuf>,
+
+    /// Override Mistral Vibe directory
+    #[arg(long)]
+    pub vibe_dir: Option<PathBuf>,
+
+    /// Override OpenHands directory
+    #[arg(long)]
+    pub openhands_dir: Option<PathBuf>,
+
+    /// Override OpenClaw directory
+    #[arg(long)]
+    pub openclaw_dir: Option<PathBuf>,
 }
 
 /// Checkpoint state compatible with `laptop/push_traces.py` (`{"files": {path: [mtime_ns, size]}}`).
@@ -362,6 +410,42 @@ fn resolve_roots(args: &PushArgs) -> HashMap<String, PathBuf> {
     }
     if let Some(ref d) = args.copilot_dir {
         roots.insert("copilot-cli".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.hermes_dir {
+        roots.insert("hermes".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.zcode_dir {
+        roots.insert("zcode".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.cline_dir {
+        roots.insert("cline".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.pi_dir {
+        roots.insert("pi".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.gemini_cli_dir {
+        roots.insert("gemini-cli".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.goose_dir {
+        roots.insert("goose".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.crush_dir {
+        roots.insert("crush".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.kimi_dir {
+        roots.insert("kimi-code".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.qwen_dir {
+        roots.insert("qwen-code".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.vibe_dir {
+        roots.insert("mistral-vibe".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.openhands_dir {
+        roots.insert("openhands".to_string(), d.clone());
+    }
+    if let Some(ref d) = args.openclaw_dir {
+        roots.insert("openclaw".to_string(), d.clone());
     }
     roots
 }
@@ -777,6 +861,18 @@ mod tests {
             antigravity_desktop_dir: None,
             omp_dir: None,
             copilot_dir: None,
+            hermes_dir: None,
+            zcode_dir: None,
+            cline_dir: None,
+            pi_dir: None,
+            gemini_cli_dir: None,
+            goose_dir: None,
+            crush_dir: None,
+            kimi_dir: None,
+            qwen_dir: None,
+            vibe_dir: None,
+            openhands_dir: None,
+            openclaw_dir: None,
         };
 
         // First push: 2 sessions across 2 gzipped chunks
